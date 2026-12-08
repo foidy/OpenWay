@@ -1,0 +1,55 @@
+Foidy OpenWay
+Copyright (c) 2026 Foidy Technologies (foidy)
+https://github.com/foidy/OpenWay
+
+This software is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0). See the LICENSE file for the full verbatim license text:
+https://github.com/foidy/OpenWay/blob/main/LICENSE
+
+Additional Terms under Section 7 of GNU AGPL v3.0:
+
+1. Preservation of Attribution (Section 7(b)):
+   All copies, redistributions, and modified versions of this software must
+   retain the copyright notices, author attribution ("Foidy Technologies" /
+   "foidy"), repository link (https://github.com/foidy/OpenWay), and this
+   NOTICE file.
+
+2. No Trademark or Marketing Rights (Section 7(e)):
+   This license does not grant permission to use the trade names, trademarks,
+   service marks, logos, or brand identifiers of Foidy Technologies — including
+   "Foidy", "Foidy OpenWay", "FoidyHub", and "Foidy Technologies" — to endorse,
+   advertise, promote, or market any derived or third-party product or service
+   without prior written permission.
+
+Third-Party Components & Licenses:
+
+- WinDivert (Windows Packet Divert) v2.2.2
+  Copyright (c) basil00
+  https://reqrypt.org/windivert.html
+  Licensed under the GNU Lesser General Public License v3.0 (LGPLv3) or
+  GNU General Public License v2.0 or later (GPLv2+).
+  WinDivert binaries (WinDivert.dll and WinDivert64.sys) are downloaded on
+  demand at runtime from official releases and are not bundled into the
+  Foidy OpenWay executable or installer.
+
+- Tauri v2 and Rust ecosystem crates (MIT / Apache-2.0):
+  Including tauri, tokio, reqwest, rustls, ring, serde, serde_json,
+  windows-rs, sysinfo, semver, sha2, zip, and their transitive dependencies
+  listed in Cargo.toml / Cargo.lock.
+
+- Optional external DNS filter lists (e.g., AdGuard DNS Filter, GPLv3):
+  Fetched on demand only when explicitly enabled by the user.
+
+- Public DNS resolvers (optional encrypted DNS protection):
+  Supports Google Public DNS, Cloudflare, Quad9, AdGuard DNS, and Control D
+  fallback endpoints when DNS protection is enabled by the user.
+
+Disclaimer & Intended Use:
+
+Foidy OpenWay is provided "AS IS", without warranty of any kind, express or
+implied (GNU AGPL v3.0 Sections 15–16). It is a network diagnostics, DNS
+privacy, and packet-level connection reliability utility. All third-party
+trademarks, product names, and domain names referenced for compatibility,
+conflict detection, or routing belong to their respective owners. Users are
+solely responsible for ensuring their use complies with applicable local laws
+and the terms of third-party services.

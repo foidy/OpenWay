@@ -1,0 +1,2810 @@
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::ecosystem::{
+    get_app_data_dir, is_english, loc, normalize_language, normalize_theme,
+    normalize_theme_mode, read_hub_snapshot, set_current_language,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseAction {
+    MinimizeToTray,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterMode {
+    IncludeLists,
+    AllExceptExclude,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuicMode {
+    Desync,
+    CryptoSplit,
+    DropFallbackTcp,
+    Passthrough,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpDesyncMethod {
+    Split,
+    MultiSplit,
+    Disorder,
+    Disorder2,
+    MultiDisorder,
+    FakeSplit,
+    FakeMultiSplit,
+    FakeDisorder,
+    FakeMultiDisorder,
+    SeqOvlSplit,
+    FakeSeqOvl,
+    FakedSplit,
+    #[serde(alias = "fakeddisorder")]
+    FakedDisorder,
+    HostFakeSplit,
+    FakeOnly,
+    TlsRecSplit,
+    FakeTlsRecSplit,
+}
+
+impl TcpDesyncMethod {
+    #[inline]
+    pub fn uses_tlsrec(self) -> bool {
+        matches!(self, Self::TlsRecSplit | Self::FakeTlsRecSplit)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceRouteOverride {
+    pub service_key: String, // "youtube" | "discord"
+    pub strategy_id: String,
+    #[serde(default)]
+    pub strategy_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoolingMode {
+    BadSeq,
+    BadAck,
+    BadSum,
+    BadTs,
+    LowTtl,
+    AutoTtl,
+    Md5Sig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyProfile {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub builtin: bool,
+    #[serde(default)]
+    pub auto_generated: bool,
+    pub source_id: Option<String>,
+    pub tcp_method: TcpDesyncMethod,
+    pub split_positions: Vec<String>,
+    pub fooling: Vec<FoolingMode>,
+    pub fake_ttl: u8,
+    pub auto_ttl_delta: u8,
+    #[serde(default)]
+    pub tspu_hop_ttl: Option<u8>,
+    pub fake_repeats: u8,
+    pub fake_sni: String,
+    pub udp_fake_enabled: bool,
+    pub udp_fake_repeats: u8,
+    pub udp_cutoff: u8,
+    pub http_host_mix: bool,
+    #[serde(default)]
+    pub ip_id_zero: bool,
+    #[serde(default)]
+    pub bad_seq_delta: i32,
+    #[serde(default)]
+    pub send_precursor_zero: bool,
+    #[serde(default)]
+    pub seqovl_len: u16,
+    #[serde(default)]
+    pub dupsid: bool,
+    #[serde(default)]
+    pub syndata_enabled: bool,
+    #[serde(default)]
+    pub quic_override: Option<QuicMode>,
+    #[serde(default)]
+    pub route_overrides: Vec<ServiceRouteOverride>,
+    pub last_score: Option<u8>,
+    pub last_latency_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteListKind {
+    Include,
+    Exclude,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteSubgroup {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteGroup {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon_key: String,
+    pub enabled: bool,
+    pub builtin: bool,
+    pub list_kind: SiteListKind,
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub subgroups: Vec<SiteSubgroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSiteEntry {
+    pub id: String,
+    pub label: String,
+    pub domain: String,
+    pub original_url: Option<String>,
+    pub related_domains: Vec<String>,
+    pub enabled: bool,
+    pub list_kind: SiteListKind,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpRuleEntry {
+    pub id: String,
+    pub cidr: String,
+    pub label: String,
+    pub enabled: bool,
+    pub list_kind: SiteListKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    OpenWayPack,
+    DomainInclude,
+    DomainExclude,
+    IpInclude,
+    IpExclude,
+    MixedInclude,
+    MixedExclude,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub kind: SourceKind,
+    #[serde(default)]
+    pub list_kind: Option<SiteListKind>,
+    #[serde(default)]
+    pub detected_format: Option<String>,
+    pub enabled: bool,
+    pub last_updated: Option<String>,
+    pub item_count: usize,
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub cached_domains: Vec<String>,
+    #[serde(default, skip_serializing)]
+    pub cached_cidrs: Vec<String>,
+    #[serde(default)]
+    pub domain_count: usize,
+    #[serde(default)]
+    pub cidr_count: usize,
+    #[serde(default)]
+    pub skipped_existing: usize,
+}
+
+impl ExternalSource {
+    #[inline]
+    pub fn effective_list_kind(&self) -> SiteListKind {
+        if let Some(kind) = self.list_kind {
+            return kind;
+        }
+        match self.kind {
+            SourceKind::DomainExclude | SourceKind::IpExclude | SourceKind::MixedExclude => {
+                SiteListKind::Exclude
+            }
+            SourceKind::OpenWayPack
+            | SourceKind::DomainInclude
+            | SourceKind::IpInclude
+            | SourceKind::MixedInclude => SiteListKind::Include,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeTarget {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub extra_urls: Vec<String>,
+    pub enabled: bool,
+    pub builtin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdBlockGroup {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub builtin: bool,
+    pub domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdBlockUserRule {
+    pub id: String,
+    pub domain: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub allow: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdBlockSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub last_updated: Option<String>,
+    pub item_count: usize,
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub cached_domains: Vec<String>,
+    #[serde(default)]
+    pub skipped_existing: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdBlockCoverageInfo {
+    pub already_in_user_rules: bool,
+    pub user_rule_allow: bool,
+    pub user_rule_enabled: bool,
+    pub covered_by_group: Option<String>,
+    #[serde(default)]
+    pub covered_by_group_id: Option<String>,
+    pub covered_group_enabled: bool,
+    pub covered_by_source: Option<String>,
+    #[serde(default)]
+    pub covered_by_bypass: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_tg_proxy_port() -> u16 {
+    1080
+}
+
+pub fn default_doh_provider() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub theme: String,
+    pub theme_mode: String,
+    pub language: String,
+    #[serde(default)]
+    pub high_contrast: bool,
+    #[serde(default)]
+    pub sync_with_hub: bool,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    pub first_run_tuned: bool,
+    pub auto_start_bypass: bool,
+    pub start_minimized: bool,
+    pub close_action: CloseAction,
+    pub active_strategy_id: String,
+    pub filter_mode: FilterMode,
+    pub game_filter_enabled: bool,
+    pub game_filter_ports: String,
+    pub auto_hostlist_enabled: bool,
+    #[serde(default = "default_true")]
+    pub doh_enabled: bool,
+    #[serde(default = "default_doh_provider")]
+    pub doh_provider: String,
+    #[serde(default)]
+    pub tg_proxy_enabled: bool,
+    #[serde(default = "default_tg_proxy_port")]
+    pub tg_proxy_port: u16,
+    #[serde(default = "default_true")]
+    pub user_include_enabled: bool,
+    #[serde(default = "default_true")]
+    pub user_exclude_enabled: bool,
+    pub quic_mode: QuicMode,
+    pub strategies: Vec<StrategyProfile>,
+    pub site_groups: Vec<SiteGroup>,
+    pub user_sites: Vec<UserSiteEntry>,
+    pub ip_rules: Vec<IpRuleEntry>,
+    pub sources: Vec<ExternalSource>,
+    pub probe_targets: Vec<ProbeTarget>,
+    #[serde(default)]
+    pub adblock_enabled: bool,
+    #[serde(default = "default_adblock_groups")]
+    pub adblock_groups: Vec<AdBlockGroup>,
+    #[serde(default)]
+    pub adblock_user_rules: Vec<AdBlockUserRule>,
+    #[serde(default)]
+    pub adblock_sources: Vec<AdBlockSource>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: "monochrome".to_string(),
+            theme_mode: "dark".to_string(),
+            language: "ru".to_string(),
+            high_contrast: false,
+            sync_with_hub: false,
+            autostart: false,
+            auto_update: true,
+            first_run_tuned: false,
+            auto_start_bypass: false,
+            start_minimized: false,
+            close_action: CloseAction::MinimizeToTray,
+            active_strategy_id: "ow-fakedsplit-ts".to_string(),
+            filter_mode: FilterMode::IncludeLists,
+            game_filter_enabled: false,
+            game_filter_ports: "1024-65535".to_string(),
+            auto_hostlist_enabled: false,
+            doh_enabled: true,
+            doh_provider: default_doh_provider(),
+            tg_proxy_enabled: false,
+            tg_proxy_port: 1080,
+            user_include_enabled: true,
+            user_exclude_enabled: true,
+            quic_mode: QuicMode::DropFallbackTcp,
+            strategies: default_strategies(),
+            site_groups: default_site_groups(),
+            user_sites: Vec::new(),
+            ip_rules: default_ip_rules(),
+            sources: Vec::new(),
+            probe_targets: default_probe_targets(),
+            adblock_enabled: false,
+            adblock_groups: default_adblock_groups(),
+            adblock_user_rules: Vec::new(),
+            adblock_sources: Vec::new(),
+        }
+    }
+}
+
+pub fn default_strategies() -> Vec<StrategyProfile> {
+    vec![
+        StrategyProfile {
+            id: "ow-fakedsplit-ts".to_string(),
+            name: "OpenWay Гибридный".to_string(),
+            description: "Усиленный обход для YouTube, Discord и строгих провайдеров"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakedSplit,
+            split_positions: vec![
+                "1".to_string(),
+                "sld+1".to_string(),
+                "midsld+1".to_string(),
+            ],
+            fooling: vec![FoolingMode::BadTs],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 6,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 620,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::Desync),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-fakedsplit-tcp".to_string(),
+            name: "OpenWay Стабильный TCP".to_string(),
+            description: "Классический глубокий обход по TCP – стабильно для видео и стримов"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakedSplit,
+            split_positions: vec!["2".to_string()],
+            fooling: vec![FoolingMode::BadTs],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 6,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-fakeddisorder-ts".to_string(),
+            name: "OpenWay Обратный сдвиг".to_string(),
+            description: "Обратный порядок сегментов – если базовый режим режется"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakedDisorder,
+            split_positions: vec![
+                "1".to_string(),
+                "sld+1".to_string(),
+                "midsld+1".to_string(),
+            ],
+            fooling: vec![FoolingMode::BadTs],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 6,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-hostfakesplit".to_string(),
+            name: "OpenWay Подмена хоста".to_string(),
+            description: "Маскирует домен внутри запроса – для современных фильтров"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::HostFakeSplit,
+            split_positions: vec!["midsld-1".to_string()],
+            fooling: vec![FoolingMode::BadTs],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 4,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::Desync),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-fake-seqovl-ts".to_string(),
+            name: "OpenWay Перекрытие Плюс".to_string(),
+            description: "Перекрытие сегментов с маскировкой – для сложных сетей"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakeSeqOvl,
+            split_positions: vec![
+                "1".to_string(),
+                "midsld-1".to_string(),
+                "endhost-1".to_string(),
+            ],
+            fooling: vec![FoolingMode::BadTs],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 6,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: true,
+            seqovl_len: 681,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::Desync),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-seqovl".to_string(),
+            name: "OpenWay Перекрытие".to_string(),
+            description: "Перекрытие сегментов без лишних повторов – быстро и надёжно"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::SeqOvlSplit,
+            split_positions: vec!["1".to_string(), "midsld".to_string()],
+            fooling: Vec::new(),
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 0,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 681,
+            dupsid: false,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-fake-tls-auto".to_string(),
+            name: "OpenWay Авто-маскировка".to_string(),
+            description: "Многоступенчатая маскировка и перестановка для жёсткой фильтрации"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakeMultiDisorder,
+            split_positions: vec![
+                "1".to_string(),
+                "sld+2".to_string(),
+                "midsld+2".to_string(),
+                "endhost-3".to_string(),
+            ],
+            fooling: vec![FoolingMode::BadSeq, FoolingMode::BadAck],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 7,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: -10_000,
+            send_precursor_zero: true,
+            seqovl_len: 0,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-fakedsplit-seq2".to_string(),
+            name: "OpenWay Сдвиг окна".to_string(),
+            description: "Для сетей, которые отсекают стандартные метки времени"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakedSplit,
+            split_positions: vec![
+                "1".to_string(),
+                "sld+2".to_string(),
+                "midsld-1".to_string(),
+            ],
+            fooling: vec![FoolingMode::BadSeq, FoolingMode::BadAck],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 6,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 2,
+            send_precursor_zero: true,
+            seqovl_len: 0,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::Desync),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-fake-only-ts".to_string(),
+            name: "OpenWay Мягкий".to_string(),
+            description: "Не дробит пакеты – для строгих роутеров и мобильной сети"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakeOnly,
+            split_positions: Vec::new(),
+            fooling: vec![FoolingMode::BadTs],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 6,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::Desync),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-turbo-disorder".to_string(),
+            name: "OpenWay Быстрый".to_string(),
+            description: "Баланс минимальной задержки и стабильного обхода".to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakeMultiDisorder,
+            split_positions: vec!["1".to_string(), "midsld".to_string()],
+            fooling: vec![FoolingMode::BadAck],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 2,
+            fake_sni: "www.gosuslugi.ru".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: false,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: false,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-disorder".to_string(),
+            name: "OpenWay Прямой".to_string(),
+            description: "Минимальная задержка без подставных пакетов".to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::MultiDisorder,
+            split_positions: vec!["1".to_string(), "midsld".to_string()],
+            fooling: Vec::new(),
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 0,
+            fake_sni: "ya.ru".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: false,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: false,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-disorder2".to_string(),
+            name: "OpenWay Обратное перекрытие".to_string(),
+            description: "Обратный порядок с перекрытием без дублей – минимальный пинг"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::Disorder2,
+            split_positions: vec!["1".to_string(), "midsld".to_string()],
+            fooling: Vec::new(),
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 0,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 652,
+            dupsid: false,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-multisplit".to_string(),
+            name: "OpenWay Совместимый".to_string(),
+            description: "Простое разделение пакетов для любых роутеров".to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::MultiSplit,
+            split_positions: vec!["1".to_string(), "midsld".to_string()],
+            fooling: Vec::new(),
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 0,
+            fake_sni: "ya.ru".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: false,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: false,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-autottl".to_string(),
+            name: "OpenWay Адаптивный".to_string(),
+            description: "Подстраивается под длину маршрута до серверов".to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakeMultiDisorder,
+            split_positions: vec!["2".to_string(), "midsld".to_string()],
+            fooling: vec![FoolingMode::AutoTtl],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 3,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: false,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-md5sig".to_string(),
+            name: "OpenWay Защищённый".to_string(),
+            description: "Специальный режим для корпоративных сетей и редких фильтров"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakeMultiDisorder,
+            split_positions: vec!["1".to_string(), "midsld".to_string()],
+            fooling: vec![FoolingMode::Md5Sig],
+            fake_ttl: 6,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 3,
+            fake_sni: "ya.ru".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: false,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-tlsrec".to_string(),
+            name: "OpenWay Разделение TLS".to_string(),
+            description: "Делит TLS-заголовок на две записи – пробивает глубокую фильтрацию"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::TlsRecSplit,
+            split_positions: vec!["midsld".to_string()],
+            fooling: Vec::new(),
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 0,
+            fake_sni: "www.gosuslugi.ru".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: false,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: false,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-syndata".to_string(),
+            name: "OpenWay Ранний старт".to_string(),
+            description: "Добавляет маскировку в стартовый пакет – резерв для сложных сетей"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            source_id: None,
+            tcp_method: TcpDesyncMethod::FakedSplit,
+            split_positions: vec!["1".to_string(), "midsld+1".to_string()],
+            fooling: vec![FoolingMode::BadTs],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 4,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 0,
+            dupsid: true,
+            syndata_enabled: true,
+            quic_override: Some(QuicMode::CryptoSplit),
+            route_overrides: Vec::new(),
+            last_score: None,
+            last_latency_ms: None,
+        },
+    ]
+}
+
+pub fn default_adblock_groups() -> Vec<AdBlockGroup> {
+    vec![
+        AdBlockGroup {
+            id: "ab-ads".to_string(),
+            name: "Реклама (Россия и мир)".to_string(),
+            description: "Баннеры, РСЯ, Google Ads, VK/Mail.ru, Ozon и Wildberries Ads".to_string(),
+            enabled: true,
+            builtin: true,
+            domains: vec![
+                "an.yandex.ru".into(),
+                "yabs.yandex.ru".into(),
+                "adfox.ru".into(),
+                "adfox.yandex.ru".into(),
+                "adfstat.yandex.ru".into(),
+                "ads.yandex.ru".into(),
+                "ads.yandex.com".into(),
+                "adsdk.yandex.ru".into(),
+                "adv.yandex.ru".into(),
+                "adv.yandex.com".into(),
+                "amc.yandex.ru".into(),
+                "bs.yandex.ru".into(),
+                "ads.yango.com".into(),
+                "yango-ads.com".into(),
+                "yads.tech".into(),
+                "ad.mail.ru".into(),
+                "ad4.mail.ru".into(),
+                "alt-ad.mail.ru".into(),
+                "an.mail.ru".into(),
+                "b2.mail.ru".into(),
+                "bs.mail.ru".into(),
+                "reklama.mail.ru".into(),
+                "relap.mail.ru".into(),
+                "rs.mail.ru".into(),
+                "whiteline.mail.ru".into(),
+                "ads.vk.ru".into(),
+                "adv.vk.com".into(),
+                "adv.vk.ru".into(),
+                "advk.vk.ru".into(),
+                "adblogger.vk.com".into(),
+                "adblogger.vk.ru".into(),
+                "target.vk.com".into(),
+                "target.vk.ru".into(),
+                "target.my.com".into(),
+                "myadx.net".into(),
+                "r0.mradx.net".into(),
+                "ads.icq.com".into(),
+                "ads.viqeo.tv".into(),
+                "ad.ozone.ru".into(),
+                "adv.ozon.ru".into(),
+                "agency-adv.ozon.ru".into(),
+                "beginners-adv.ozon.ru".into(),
+                "loyalnost-adv.ozon.ru".into(),
+                "new-adv.ozon.ru".into(),
+                "prodvizhenie-adv.ozon.ru".into(),
+                "questions-adv.ozon.ru".into(),
+                "ads.wildberries.ru".into(),
+                "ads-gate.wildberries.ru".into(),
+                "ads-media.wildberries.ru".into(),
+                "marketing-info.wildberries.ru".into(),
+                "2mdn.net".into(),
+                "2mdn-cn.net".into(),
+                "admob.com".into(),
+                "admob-cn.com".into(),
+                "ads.youtube.com".into(),
+                "adsadvisor.io".into(),
+                "adsense.com".into(),
+                "adsensecustomsearchads.com".into(),
+                "adsenseformobileapps.com".into(),
+                "adservice.google.com".into(),
+                "adtrafficquality.google".into(),
+                "adwords.com".into(),
+                "adwordsexpress.com".into(),
+                "doubleclick.net".into(),
+                "doubleclick.com".into(),
+                "doubleclick.cn".into(),
+                "doubleclick-cn.net".into(),
+                "fcmatch.google.com".into(),
+                "googleadapis.com".into(),
+                "googleadapis.l.google.com".into(),
+                "googleads.com".into(),
+                "googleads-cn.com".into(),
+                "googleadservices.com".into(),
+                "googleadservices-cn.com".into(),
+                "googleadsserving.cn".into(),
+                "googlesyndication.com".into(),
+                "googlesyndication-cn.com".into(),
+                "googletagservices.com".into(),
+                "googletagservices-cn.com".into(),
+                "googletraveladservices.com".into(),
+                "googletraveladservices-cn.com".into(),
+                "googlevads-cn.com".into(),
+                "mail-ads.google.com".into(),
+                "mobileads.google.com".into(),
+                "pagead.l.google.com".into(),
+                "partnerad.l.google.com".into(),
+                "microsoftads.com".into(),
+                "msads.net".into(),
+                "facebookads.com".into(),
+                "adstudio-assets.scdn.co".into(),
+                "ad.xiaomi.com".into(),
+                "ad1.xiaomi.com".into(),
+                "ad.intl.xiaomi.com".into(),
+                "ad.mi.com".into(),
+                "admob.xiaomi.com".into(),
+                "a.market.xiaomi.com".into(),
+                "admetrica.ru".into(),
+            ],
+        },
+        AdBlockGroup {
+            id: "ab-trackers".to_string(),
+            name: "Трекеры и аналитика".to_string(),
+            description: "Счётчики, метрики, вебвизор и рекламные пиксели на сайтах".to_string(),
+            enabled: true,
+            builtin: true,
+            domains: vec![
+                "mc.yandex.ru".into(),
+                "mc.yandex.com".into(),
+                "mc.yandex.net".into(),
+                "mc.yango.com".into(),
+                "metrika.yandex.ru".into(),
+                "metrika.yandex.com".into(),
+                "metrika.yandex.net".into(),
+                "yandex-metrica.ru".into(),
+                "yandexmetrica.com".into(),
+                "appmetrica.yandex.ru".into(),
+                "appmetrica.yandex.com".into(),
+                "appmetrica.yandex.net".into(),
+                "appmetrica.yango.com".into(),
+                "analytics.mobile.yandex.net".into(),
+                "counter.yandex.ru".into(),
+                "informer.yandex.ru".into(),
+                "pixel.yandex.com".into(),
+                "report.ap.yandex-net.ru".into(),
+                "webvisor.com".into(),
+                "webvisor.org".into(),
+                "google-analytics.com".into(),
+                "google-analytics-cn.com".into(),
+                "googleanalytics.com".into(),
+                "analytics-alv.google.com".into(),
+                "app-analytics-services.com".into(),
+                "app-analytics-services-att.com".into(),
+                "app-measurement.com".into(),
+                "app-measurement-cn.com".into(),
+                "googleoptimize.com".into(),
+                "googleoptimize-cn.com".into(),
+                "googletagmanager.com".into(),
+                "googletagmanager-cn.com".into(),
+                "marketingplatform.google.com".into(),
+                "urchin.com".into(),
+                "1l-hit.mail.ru".into(),
+                "1l-hit.vkplay.ru".into(),
+                "r.mail.ru".into(),
+                "r0.mail.ru".into(),
+                "r1.mail.ru".into(),
+                "t.mail.ru".into(),
+                "top-fwz1.mail.ru".into(),
+                "top-staging.mail.ru".into(),
+                "radar.imgsmail.ru".into(),
+                "xray.mail.ru".into(),
+                "alt-r.my.com".into(),
+                "tracker.my.com".into(),
+                "tracker-api.my.com".into(),
+                "mytrk.link".into(),
+                "analytics.vk.com".into(),
+                "vk-analytics.ru".into(),
+                "ms.vk.com".into(),
+                "ms.vk.ru".into(),
+                "stacks.vk-portal.net".into(),
+                "stats.vk-portal.net".into(),
+                "analytics-adv.ozon.ru".into(),
+                "google-analytics-suite.ozon.ru".into(),
+                "analytics.wildberries.ru".into(),
+                "analytics-stage.wildberries.ru".into(),
+                "web-analytics.wildberries.ru".into(),
+                "apptracer.ru".into(),
+                "metrics.viqeo.tv".into(),
+                "clarity.ms".into(),
+                "pixel.facebook.com".into(),
+                "analytics.facebook.com".into(),
+                "adeventtracker.spotify.com".into(),
+                "bloodhound.spotify.com".into(),
+                "nelreports.net".into(),
+            ],
+        },
+        AdBlockGroup {
+            id: "ab-telemetry".to_string(),
+            name: "Телеметрия ОС и устройств".to_string(),
+            description: "Фоновый сбор диагностики Windows, Xiaomi и сторонних SDK".to_string(),
+            enabled: false,
+            builtin: true,
+            domains: vec![
+                "telemetry.microsoft.com".into(),
+                "vortex.data.microsoft.com".into(),
+                "vortex-win.data.microsoft.com".into(),
+                "telecommand.telemetry.microsoft.com".into(),
+                "oca.telemetry.microsoft.com".into(),
+                "sqm.telemetry.microsoft.com".into(),
+                "watson.telemetry.microsoft.com".into(),
+                "watson.ppe.telemetry.microsoft.com".into(),
+                "telemetry.appex.bing.net".into(),
+                "telemetry.urs.microsoft.com".into(),
+                "settings-win.data.microsoft.com".into(),
+                "v10.events.data.microsoft.com".into(),
+                "v20.events.data.microsoft.com".into(),
+                "data.mistat.xiaomi.com".into(),
+                "data.mistat.intl.xiaomi.com".into(),
+                "data.mistat.rus.xiaomi.com".into(),
+                "data.mistat.india.xiaomi.com".into(),
+                "adv.sec.miui.com".into(),
+                "adv.sec.intl.miui.com".into(),
+                "tracking.miui.com".into(),
+                "tracker.ai.xiaomi.com".into(),
+                "tracker.xiaomixiaoai.com".into(),
+                "logupdate.avlyun.sec.miui.com".into(),
+                "stats.music.xiaomi.com".into(),
+                "misc.in.duokanbox.com".into(),
+                "srch-telemeter10.g.smailru.net".into(),
+                "sentry.d.mi.com".into(),
+                "sentry.d.xiaomi.net".into(),
+                "sentry.dev-my.com".into(),
+                "sentry.dev-my.games".into(),
+                "sentry-ng.g.smailru.net".into(),
+                "sentry.viqeo.tv".into(),
+                "marketplace-sentry.wb.ru".into(),
+                "tjqonline.cn".into(),
+            ],
+        },
+    ]
+}
+
+pub fn default_site_groups() -> Vec<SiteGroup> {
+    vec![
+        SiteGroup {
+            id: "grp-youtube".to_string(),
+            name: "YouTube и Google".to_string(),
+            description: "Видео, превью, плеер и сервисы Google".to_string(),
+            icon_key: "video".to_string(),
+            enabled: true,
+            builtin: true,
+            list_kind: SiteListKind::Include,
+            domains: Vec::new(),
+            subgroups: vec![
+                SiteSubgroup {
+                    id: "sub-youtube".into(),
+                    name: "YouTube".into(),
+                    enabled: true,
+                    domains: vec![
+                        "youtube.com".into(),
+                        "youtu.be".into(),
+                        "googlevideo.com".into(),
+                        "ytimg.com".into(),
+                        "ytimg.l.google.com".into(),
+                        "ggpht.com".into(),
+                        "yt3.ggpht.com".into(),
+                        "yt4.ggpht.com".into(),
+                        "yt3.googleusercontent.com".into(),
+                        "youtubei.googleapis.com".into(),
+                        "youtube.googleapis.com".into(),
+                        "youtubeembeddedplayer.googleapis.com".into(),
+                        "youtube-nocookie.com".into(),
+                        "youtubekids.com".into(),
+                        "wide-youtube.l.google.com".into(),
+                        "youtube-ui.l.google.com".into(),
+                        "yt-video-upload.l.google.com".into(),
+                        "jnn-pa.googleapis.com".into(),
+                        "withyoutube.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-google".into(),
+                    name: "Сервисы Google".into(),
+                    enabled: true,
+                    domains: vec![
+                        "google.com".into(),
+                        "google.ru".into(),
+                        "google.dev".into(),
+                        "labs.google".into(),
+                        "gemini.google".into(),
+                        "dns.google".into(),
+                        "googleapis.com".into(),
+                        "fonts.googleapis.com".into(),
+                        "gstatic.com".into(),
+                        "googleusercontent.com".into(),
+                        "gvt1.com".into(),
+                        "gvt2.com".into(),
+                        "play.google.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+            ],
+        },
+        SiteGroup {
+            id: "grp-discord".to_string(),
+            name: "Discord".to_string(),
+            description: "Чаты, голос, звонки, обновления и медиа Discord".to_string(),
+            icon_key: "message".to_string(),
+            enabled: true,
+            builtin: true,
+            list_kind: SiteListKind::Include,
+            domains: Vec::new(),
+            subgroups: vec![
+                SiteSubgroup {
+                    id: "sub-discord-core".into(),
+                    name: "Discord (чаты, голос, обновления)".into(),
+                    enabled: true,
+                    domains: vec![
+                        "discord.com".into(),
+                        "discord.gg".into(),
+                        "discord.app".into(),
+                        "discordapp.com".into(),
+                        "discordapp.net".into(),
+                        "stable.dl2.discordapp.net".into(),
+                        "discord.media".into(),
+                        "discordcdn.com".into(),
+                        "discord.co".into(),
+                        "discord.status".into(),
+                        "discordstatus.com".into(),
+                        "dis.gd".into(),
+                        "discord.new".into(),
+                        "discord.gift".into(),
+                        "discord.gifts".into(),
+                        "discord.design".into(),
+                        "discord.dev".into(),
+                        "discord.store".into(),
+                        "discord.tools".into(),
+                        "discord-activities.com".into(),
+                        "discordactivities.com".into(),
+                        "discordsays.com".into(),
+                        "discordsez.com".into(),
+                        "discordpartygames.com".into(),
+                        "discordmerch.com".into(),
+                        "discord-attachments-uploads-prd.storage.googleapis.com".into(),
+                        "storage.googleapis.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-discord-cdn".into(),
+                    name: "CDN, GIF и клиенты (Tenor, Giphy, Vencord)".into(),
+                    enabled: true,
+                    domains: vec![
+                        "cloudflare-ech.com".into(),
+                        "encryptedsni.com".into(),
+                        "cloudflaressl.com".into(),
+                        "cloudflareinsights.com".into(),
+                        "challenges.cloudflare.com".into(),
+                        "cloudflarestorage.com".into(),
+                        "cloudflarestream.com".into(),
+                        "cloudflare-dns.com".into(),
+                        "cloudfront.net".into(),
+                        "fastly.net".into(),
+                        "tenor.com".into(),
+                        "media.tenor.com".into(),
+                        "giphy.com".into(),
+                        "klipy.com".into(),
+                        "zendesk.com".into(),
+                        "vencord.dev".into(),
+                        "equicord.org".into(),
+                        "sentry.io".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+            ],
+        },
+        SiteGroup {
+            id: "grp-telegram".to_string(),
+            name: "Telegram Web".to_string(),
+            description: "Веб-клиент, ссылки t.me и Telegraph".to_string(),
+            icon_key: "send".to_string(),
+            enabled: true,
+            builtin: true,
+            list_kind: SiteListKind::Include,
+            domains: Vec::new(),
+            subgroups: vec![
+                SiteSubgroup {
+                    id: "sub-telegram-web".into(),
+                    name: "Telegram Web и ссылки t.me".into(),
+                    enabled: true,
+                    domains: vec![
+                        "telegram.org".into(),
+                        "t.me".into(),
+                        "telegram.me".into(),
+                        "telegram.dog".into(),
+                        "telegram.space".into(),
+                        "telesco.pe".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-telegram-extra".into(),
+                    name: "Telegraph, TDesktop и Fragment".into(),
+                    enabled: true,
+                    domains: vec![
+                        "telegra.ph".into(),
+                        "tdesktop.com".into(),
+                        "tg.dev".into(),
+                        "fragment.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+            ],
+        },
+        SiteGroup {
+            id: "grp-social-media".to_string(),
+            name: "Соцсети".to_string(),
+            description: "Instagram, X, Facebook, Threads, Pinterest, Medium".to_string(),
+            icon_key: "globe".to_string(),
+            enabled: true,
+            builtin: true,
+            list_kind: SiteListKind::Include,
+            domains: Vec::new(),
+            subgroups: vec![
+                SiteSubgroup {
+                    id: "sub-x".into(),
+                    name: "X (Twitter)".into(),
+                    enabled: true,
+                    domains: vec![
+                        "x.com".into(),
+                        "twitter.com".into(),
+                        "twimg.com".into(),
+                        "t.co".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-instagram".into(),
+                    name: "Instagram и Threads".into(),
+                    enabled: true,
+                    domains: vec![
+                        "instagram.com".into(),
+                        "cdninstagram.com".into(),
+                        "threads.net".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-facebook".into(),
+                    name: "Facebook и Messenger".into(),
+                    enabled: true,
+                    domains: vec![
+                        "facebook.com".into(),
+                        "fbcdn.net".into(),
+                        "fb.com".into(),
+                        "messenger.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-pinterest".into(),
+                    name: "Pinterest".into(),
+                    enabled: true,
+                    domains: vec!["pinterest.com".into(), "pinimg.com".into()],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-medium".into(),
+                    name: "Medium".into(),
+                    enabled: true,
+                    domains: vec!["medium.com".into()],
+                    cidrs: Vec::new(),
+                },
+            ],
+        },
+        SiteGroup {
+            id: "grp-streaming".to_string(),
+            name: "Стриминг и музыка".to_string(),
+            description: "Twitch, Spotify, SoundCloud, Vimeo".to_string(),
+            icon_key: "play".to_string(),
+            enabled: true,
+            builtin: true,
+            list_kind: SiteListKind::Include,
+            domains: Vec::new(),
+            subgroups: vec![
+                SiteSubgroup {
+                    id: "sub-twitch".into(),
+                    name: "Twitch".into(),
+                    enabled: true,
+                    domains: vec![
+                        "twitch.tv".into(),
+                        "ttvnw.net".into(),
+                        "jtvnw.net".into(),
+                        "twitchcdn.net".into(),
+                        "ext-twitch.tv".into(),
+                        "live-video.net".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-twitch-ext".into(),
+                    name: "Расширения Twitch (7TV, BTTV, FFZ)".into(),
+                    enabled: true,
+                    domains: vec![
+                        "7tv.app".into(),
+                        "7tv.io".into(),
+                        "betterttv.net".into(),
+                        "frankerfacez.com".into(),
+                        "ffzap.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-spotify".into(),
+                    name: "Spotify".into(),
+                    enabled: true,
+                    domains: vec![
+                        "spotify.com".into(),
+                        "open.spotify.com".into(),
+                        "scdn.co".into(),
+                        "pscdn.co".into(),
+                        "spotifycdn.com".into(),
+                        "spotifycdn.net".into(),
+                        "spoti.fi".into(),
+                        "byspotify.com".into(),
+                        "spotify.app.link".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-soundcloud".into(),
+                    name: "SoundCloud".into(),
+                    enabled: true,
+                    domains: vec!["soundcloud.com".into(), "sndcdn.com".into()],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-vimeo".into(),
+                    name: "Vimeo".into(),
+                    enabled: true,
+                    domains: vec!["vimeo.com".into(), "vimeocdn.com".into()],
+                    cidrs: Vec::new(),
+                },
+            ],
+        },
+        SiteGroup {
+            id: "grp-ai-dev".to_string(),
+            name: "ИИ и разработка".to_string(),
+            description: "Gemini, Cursor, Cline, GitHub, Figma, Hugging Face, Vercel, Docker"
+                .to_string(),
+            icon_key: "code".to_string(),
+            enabled: true,
+            builtin: true,
+            list_kind: SiteListKind::Include,
+            domains: Vec::new(),
+            subgroups: vec![
+                SiteSubgroup {
+                    id: "sub-github".into(),
+                    name: "GitHub".into(),
+                    enabled: true,
+                    domains: vec![
+                        "github.com".into(),
+                        "githubusercontent.com".into(),
+                        "githubassets.com".into(),
+                        "github.io".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-cursor-ai".into(),
+                    name: "Cursor и Cline".into(),
+                    enabled: true,
+                    domains: vec![
+                        "cursor.sh".into(),
+                        "cursor.com".into(),
+                        "cline.bot".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-gemini".into(),
+                    name: "Google Gemini и Labs".into(),
+                    enabled: true,
+                    domains: vec![
+                        "google.dev".into(),
+                        "labs.google".into(),
+                        "gemini.google".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-dev-tools".into(),
+                    name: "Figma, Hugging Face, Vercel, Docker".into(),
+                    enabled: true,
+                    domains: vec![
+                        "figma.com".into(),
+                        "huggingface.co".into(),
+                        "vercel.com".into(),
+                        "docker.com".into(),
+                        "docker.io".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+            ],
+        },
+        SiteGroup {
+            id: "grp-games".to_string(),
+            name: "Игры".to_string(),
+            description: "Photon (Phasmophobia, R.E.P.O., PEAK), Steam, Riot, Roblox, Epic, EA, Blizzard и моды".to_string(),
+            icon_key: "gamepad".to_string(),
+            enabled: false,
+            builtin: true,
+            list_kind: SiteListKind::Include,
+            domains: Vec::new(),
+            subgroups: vec![
+                SiteSubgroup {
+                    id: "sub-photon".into(),
+                    name: "Photon (Phasmophobia, R.E.P.O., PEAK, VRChat)".into(),
+                    enabled: true,
+                    domains: vec![
+                        "photonengine.io".into(),
+                        "ns.exitgames.com".into(),
+                        "exitgames.com".into(),
+                        "photonindustries.io".into(),
+                        "photonengine.com".into(),
+                        "exitgamescloud.com".into(),
+                        "playfabapi.com".into(),
+                        "kineticgames.co.uk".into(),
+                    ],
+                    cidrs: vec![
+                        "216.120.180.0/23".into(),
+                        "80.93.214.0/24".into(),
+                        "87.120.167.0/24".into(),
+                        "92.223.80.0/20".into(),
+                        "5.188.120.0/22".into(),
+                    ],
+                },
+                SiteSubgroup {
+                    id: "sub-steam".into(),
+                    name: "Steam".into(),
+                    enabled: true,
+                    domains: vec![
+                        "steamcommunity.com".into(),
+                        "steampowered.com".into(),
+                        "steamstatic.com".into(),
+                        "steamcontent.com".into(),
+                        "steamusercontent.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-riot".into(),
+                    name: "Riot Games".into(),
+                    enabled: true,
+                    domains: vec![
+                        "riotgames.com".into(),
+                        "leagueoflegends.com".into(),
+                        "valorant.com".into(),
+                        "rgpub.io".into(),
+                        "pvp.net".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-roblox".into(),
+                    name: "Roblox".into(),
+                    enabled: true,
+                    domains: vec![
+                        "roblox.com".into(),
+                        "rbxcdn.com".into(),
+                        "rbxcdn.net".into(),
+                        "rbxcdn.site".into(),
+                        "rbx.com".into(),
+                        "rblx.com".into(),
+                        "rblx.co".into(),
+                        "rblx.org".into(),
+                        "robloxapp.com".into(),
+                        "robloxgames.com".into(),
+                        "robloxlabs.com".into(),
+                        "rbxlabs.com".into(),
+                        "rbxinfra.net".into(),
+                        "rbxtrk.com".into(),
+                        "roblox-api.arkoselabs.com".into(),
+                        "cdn.arkoselabs.com".into(),
+                        "d1unuk07s6td74.cloudfront.net".into(),
+                        "roblox-load-generator-configuration.s3.us-east-2.amazonaws.com".into(),
+                        "roblox-poc.global.ssl.fastly.net".into(),
+                        "robloxcorp.s.llnwi.net".into(),
+                        "s3.amazonaws.com".into(),
+                    ],
+                    cidrs: vec![
+                        "128.116.0.0/17".into(),
+                        "103.140.28.0/23".into(),
+                        "141.193.3.0/24".into(),
+                        "205.201.62.0/24".into(),
+                    ],
+                },
+                SiteSubgroup {
+                    id: "sub-epic".into(),
+                    name: "Epic Games / EAC".into(),
+                    enabled: true,
+                    domains: vec![
+                        "epicgames.com".into(),
+                        "unrealengine.com".into(),
+                        "easy.ac".into(),
+                        "eac-cdn.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-ea".into(),
+                    name: "EA / Apex Legends".into(),
+                    enabled: true,
+                    domains: vec![
+                        "ea.com".into(),
+                        "origin.com".into(),
+                        "respawn.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-blizzard".into(),
+                    name: "Blizzard".into(),
+                    enabled: true,
+                    domains: vec!["blizzard.com".into(), "battle.net".into(), "battlenet.com".into()],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-ubisoft-faceit".into(),
+                    name: "Ubisoft, Faceit и DBD".into(),
+                    enabled: true,
+                    domains: vec![
+                        "ubisoft.com".into(),
+                        "ubi.com".into(),
+                        "faceit.com".into(),
+                        "bhvrdbd.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-mods".into(),
+                    name: "Minecraft и моды".into(),
+                    enabled: true,
+                    domains: vec![
+                        "minecraft.net".into(),
+                        "mojang.com".into(),
+                        "nexusmods.com".into(),
+                        "curseforge.com".into(),
+                        "modrinth.com".into(),
+                        "thunderstore.io".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-cloudflare".into(),
+                    name: "Cloudflare".into(),
+                    enabled: false,
+                    domains: vec![
+                        "cloudflare.com".into(),
+                        "cloudflare-dns.com".into(),
+                        "cloudflare-ech.com".into(),
+                        "cloudflareclient.com".into(),
+                        "cloudflareaccess.com".into(),
+                        "cloudflareapps.com".into(),
+                        "cloudflarebolt.com".into(),
+                        "cloudflareinsights.com".into(),
+                        "cloudflareok.com".into(),
+                        "cloudflarepartners.com".into(),
+                        "cloudflareportal.com".into(),
+                        "cloudflarepreview.com".into(),
+                        "cloudflareresolve.com".into(),
+                        "cloudflaressl.com".into(),
+                        "cloudflarestatus.com".into(),
+                        "cloudflarestorage.com".into(),
+                        "cloudflarestream.com".into(),
+                        "cloudflaretest.com".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+            ],
+        },
+        SiteGroup {
+            id: "grp-exclude-ru".to_string(),
+            name: "Российские сервисы и банки".to_string(),
+            description: "Всегда работают напрямую без обхода".to_string(),
+            icon_key: "shield".to_string(),
+            enabled: true,
+            builtin: true,
+            list_kind: SiteListKind::Exclude,
+            domains: Vec::new(),
+            subgroups: vec![
+                SiteSubgroup {
+                    id: "sub-ru-banks".into(),
+                    name: "Банки и госсервисы".into(),
+                    enabled: true,
+                    domains: vec![
+                        "gosuslugi.ru".into(),
+                        "sberbank.ru".into(),
+                        "online.sberbank.ru".into(),
+                        "tbank.ru".into(),
+                        "tinkoff.ru".into(),
+                        "vtb.ru".into(),
+                        "alfabank.ru".into(),
+                        "gazprombank.ru".into(),
+                        "raiffeisen.ru".into(),
+                        "nalog.gov.ru".into(),
+                        "mos.ru".into(),
+                        "pochta.ru".into(),
+                        "rzd.ru".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-ru-services".into(),
+                    name: "Яндекс, VK и маркетплейсы".into(),
+                    enabled: true,
+                    domains: vec![
+                        "yandex.ru".into(),
+                        "ya.ru".into(),
+                        "yandex.net".into(),
+                        "yastatic.net".into(),
+                        "vk.com".into(),
+                        "vk.ru".into(),
+                        "vkvideo.ru".into(),
+                        "userapi.com".into(),
+                        "ozon.ru".into(),
+                        "wildberries.ru".into(),
+                        "wb.ru".into(),
+                        "avito.ru".into(),
+                        "mail.ru".into(),
+                        "ok.ru".into(),
+                        "2gis.ru".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+                SiteSubgroup {
+                    id: "sub-ru-media-isp".into(),
+                    name: "Медиа и операторы связи".into(),
+                    enabled: true,
+                    domains: vec![
+                        "kinopoisk.ru".into(),
+                        "rutube.ru".into(),
+                        "dzen.ru".into(),
+                        "mts.ru".into(),
+                        "megafon.ru".into(),
+                        "beeline.ru".into(),
+                        "rt.ru".into(),
+                        "domru.ru".into(),
+                    ],
+                    cidrs: Vec::new(),
+                },
+            ],
+        },
+    ]
+}
+
+pub fn default_ip_rules() -> Vec<IpRuleEntry> {
+    vec![
+        IpRuleEntry {
+            id: "ip-ex-local-1".to_string(),
+            cidr: "127.0.0.0/8".to_string(),
+            label: "Loopback".to_string(),
+            enabled: true,
+            list_kind: SiteListKind::Exclude,
+        },
+        IpRuleEntry {
+            id: "ip-ex-local-2".to_string(),
+            cidr: "10.0.0.0/8".to_string(),
+            label: "LAN (10.x)".to_string(),
+            enabled: true,
+            list_kind: SiteListKind::Exclude,
+        },
+        IpRuleEntry {
+            id: "ip-ex-local-3".to_string(),
+            cidr: "192.168.0.0/16".to_string(),
+            label: "LAN (192.168.x)".to_string(),
+            enabled: true,
+            list_kind: SiteListKind::Exclude,
+        },
+        IpRuleEntry {
+            id: "ip-ex-local-4".to_string(),
+            cidr: "172.16.0.0/12".to_string(),
+            label: "LAN (172.16.x)".to_string(),
+            enabled: true,
+            list_kind: SiteListKind::Exclude,
+        },
+    ]
+}
+
+pub fn default_probe_targets() -> Vec<ProbeTarget> {
+    vec![
+        ProbeTarget {
+            id: "probe-youtube".to_string(),
+            name: "YouTube".to_string(),
+            url: "https://i.ytimg.com/generate_204".to_string(),
+            extra_urls: Vec::new(),
+            enabled: true,
+            builtin: true,
+        },
+        ProbeTarget {
+            id: "probe-google".to_string(),
+            name: "Google".to_string(),
+            url: "https://www.google.com/generate_204".to_string(),
+            extra_urls: Vec::new(),
+            enabled: true,
+            builtin: true,
+        },
+        ProbeTarget {
+            id: "probe-discord".to_string(),
+            name: "Discord".to_string(),
+            url: "https://discord.com/api/v10/gateway".to_string(),
+            extra_urls: vec![
+                "https://cdn.discordapp.com/embed/avatars/0.png".to_string(),
+                "https://gateway.discord.gg/".to_string(),
+            ],
+            enabled: true,
+            builtin: true,
+        },
+        ProbeTarget {
+            id: "probe-telegram".to_string(),
+            name: "Telegram".to_string(),
+            url: "https://telegram.org/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: true,
+            builtin: true,
+        },
+        ProbeTarget {
+            id: "probe-twitch".to_string(),
+            name: "Twitch".to_string(),
+            url: "https://www.twitch.tv/".to_string(),
+            extra_urls: vec!["https://usher.ttvnw.net/".to_string()],
+            enabled: true,
+            builtin: true,
+        },
+        ProbeTarget {
+            id: "probe-spotify".to_string(),
+            name: "Spotify".to_string(),
+            url: "https://open.spotify.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: true,
+            builtin: true,
+        },
+        ProbeTarget {
+            id: "probe-x".to_string(),
+            name: "X (Twitter)".to_string(),
+            url: "https://x.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: true,
+            builtin: true,
+        },
+        ProbeTarget {
+            id: "probe-cloudflare".to_string(),
+            name: "Cloudflare".to_string(),
+            url: "https://1.1.1.1/cdn-cgi/trace".to_string(),
+            extra_urls: Vec::new(),
+            enabled: true,
+            builtin: true,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedSiteInfo {
+    pub domain: String,
+    pub label: String,
+    pub original_url: Option<String>,
+    pub related_domains: Vec<String>,
+}
+
+pub fn parse_site_input(raw: &str) -> Result<ParsedSiteInfo, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(loc("Введите ссылку или домен", "Enter a URL or domain").to_string());
+    }
+
+    let original_url = if trimmed.contains("://") || trimmed.contains('/') {
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
+
+    let mut host = trimmed;
+    if let Some(idx) = host.find("://") {
+        host = &host[idx + 3..];
+    }
+    if let Some(idx) = host.find(['/', '?', '#']) {
+        host = &host[..idx];
+    }
+    if let Some(idx) = host.rfind('@') {
+        host = &host[idx + 1..];
+    }
+    if let Some(idx) = host.rfind(':') {
+        if !host.starts_with('[') {
+            host = &host[..idx];
+        }
+    }
+
+    let mut clean = host.trim().to_ascii_lowercase();
+    while let Some(stripped) = clean.strip_prefix("*.") {
+        clean = stripped.to_string();
+    }
+    while let Some(stripped) = clean.strip_prefix("www.") {
+        clean = stripped.to_string();
+    }
+    clean = clean.trim_matches('.').to_string();
+
+    if clean.is_empty()
+        || !clean.contains('.')
+        || clean.len() > 253
+        || clean
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+        || clean.split('.').any(|part| {
+            part.is_empty() || part.starts_with('-') || part.ends_with('-') || part.len() > 63
+        })
+    {
+        return Err(if is_english() {
+            format!("Invalid domain or URL: {trimmed}")
+        } else {
+            format!("Некорректный домен или ссылка: {trimmed}")
+        });
+    }
+
+    let (canonical, label, related) = enrich_known_site(&clean);
+    Ok(ParsedSiteInfo {
+        domain: canonical,
+        label,
+        original_url,
+        related_domains: related,
+    })
+}
+
+fn enrich_known_site(domain: &str) -> (String, String, Vec<String>) {
+    let matches_suffix = |suffix: &str| -> bool {
+        domain == suffix || domain.ends_with(&format!(".{suffix}"))
+    };
+
+    if matches_suffix("youtube.com") || matches_suffix("youtu.be") {
+        return (
+            "youtube.com".into(),
+            "YouTube".into(),
+            vec![
+                "youtu.be".into(),
+                "googlevideo.com".into(),
+                "ytimg.com".into(),
+                "ggpht.com".into(),
+            ],
+        );
+    }
+    if matches_suffix("discord.com")
+        || matches_suffix("discord.gg")
+        || matches_suffix("discordapp.com")
+    {
+        return (
+            "discord.com".into(),
+            "Discord".into(),
+            vec![
+                "discord.gg".into(),
+                "discordapp.com".into(),
+                "discordapp.net".into(),
+                "discord.media".into(),
+                "discordcdn.com".into(),
+            ],
+        );
+    }
+    if matches_suffix("instagram.com") || matches_suffix("cdninstagram.com") {
+        return (
+            "instagram.com".into(),
+            "Instagram".into(),
+            vec!["cdninstagram.com".into(), "fbcdn.net".into()],
+        );
+    }
+    if matches_suffix("x.com") || matches_suffix("twitter.com") {
+        return (
+            "x.com".into(),
+            "X (Twitter)".into(),
+            vec!["twitter.com".into(), "twimg.com".into(), "t.co".into()],
+        );
+    }
+    if matches_suffix("soundcloud.com") {
+        return (
+            "soundcloud.com".into(),
+            "SoundCloud".into(),
+            vec!["sndcdn.com".into()],
+        );
+    }
+    if matches_suffix("spotify.com") {
+        return (
+            "spotify.com".into(),
+            "Spotify".into(),
+            vec![
+                "scdn.co".into(),
+                "pscdn.co".into(),
+                "spotifycdn.com".into(),
+                "spotifycdn.net".into(),
+                "spoti.fi".into(),
+            ],
+        );
+    }
+    if matches_suffix("chatgpt.com") || matches_suffix("openai.com") {
+        return (
+            "chatgpt.com".into(),
+            "ChatGPT".into(),
+            vec![
+                "openai.com".into(),
+                "oaistatic.com".into(),
+                "oaiusercontent.com".into(),
+            ],
+        );
+    }
+    if matches_suffix("claude.ai")
+        || matches_suffix("claude.com")
+        || matches_suffix("anthropic.com")
+    {
+        return (
+            "claude.ai".into(),
+            "Claude".into(),
+            vec![
+                "claude.com".into(),
+                "claude.site".into(),
+                "claudeusercontent.com".into(),
+                "anthropic.com".into(),
+            ],
+        );
+    }
+    if matches_suffix("cursor.sh") || matches_suffix("cursor.com") {
+        return (
+            "cursor.sh".into(),
+            "Cursor".into(),
+            vec!["cursor.com".into()],
+        );
+    }
+    if matches_suffix("twitch.tv") {
+        return (
+            "twitch.tv".into(),
+            "Twitch".into(),
+            vec!["ttvnw.net".into(), "jtvnw.net".into()],
+        );
+    }
+    if matches_suffix("telegram.org") || matches_suffix("t.me") {
+        return (
+            "telegram.org".into(),
+            "Telegram".into(),
+            vec!["t.me".into(), "telegra.ph".into(), "telesco.pe".into()],
+        );
+    }
+    if matches_suffix("github.com") {
+        return (
+            "github.com".into(),
+            "GitHub".into(),
+            vec!["githubusercontent.com".into(), "githubassets.com".into()],
+        );
+    }
+    if matches_suffix("notion.so") || matches_suffix("notion.site") {
+        return (
+            "notion.so".into(),
+            "Notion".into(),
+            vec!["notion.site".into(), "notion-static.com".into()],
+        );
+    }
+    if matches_suffix("roblox.com") {
+        return (
+            "roblox.com".into(),
+            "Roblox".into(),
+            vec![
+                "rbxcdn.com".into(),
+                "rbx.com".into(),
+                "rblx.com".into(),
+                "roblox-api.arkoselabs.com".into(),
+            ],
+        );
+    }
+    if matches_suffix("steampowered.com") || matches_suffix("steamcommunity.com") {
+        return (
+            "steamcommunity.com".into(),
+            "Steam".into(),
+            vec![
+                "steampowered.com".into(),
+                "steamstatic.com".into(),
+                "steamcontent.com".into(),
+            ],
+        );
+    }
+
+    let parts: Vec<&str> = domain.split('.').collect();
+    let label_base = if parts.len() >= 2 {
+        parts[parts.len() - 2]
+    } else {
+        domain
+    };
+    let mut chars = label_base.chars();
+    let nice_label = match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => domain.to_string(),
+    };
+
+    (domain.to_string(), nice_label, Vec::new())
+}
+
+pub fn create_user_site_entry(
+    raw_input: &str,
+    custom_label: Option<&str>,
+    list_kind: SiteListKind,
+) -> Result<UserSiteEntry, String> {
+    let parsed = parse_site_input(raw_input)?;
+    let label = custom_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(parsed.label);
+
+    Ok(UserSiteEntry {
+        id: format!("site-{}", Uuid::new_v4().simple()),
+        label,
+        domain: parsed.domain,
+        original_url: parsed.original_url,
+        related_domains: parsed.related_domains,
+        enabled: true,
+        list_kind,
+        tags: Vec::new(),
+        note: String::new(),
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SiteCoverageInfo {
+    pub already_in_user_sites: bool,
+    pub user_site_label: Option<String>,
+    pub user_site_enabled: bool,
+    pub covered_by_group: Option<String>,
+    #[serde(default)]
+    pub covered_by_group_id: Option<String>,
+    pub covered_group_enabled: bool,
+    pub covered_by_source: Option<String>,
+    #[serde(default)]
+    pub blocked_by_adblock: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SitePreviewResponse {
+    pub domain: String,
+    pub label: String,
+    pub original_url: Option<String>,
+    pub related_domains: Vec<String>,
+    pub coverage: SiteCoverageInfo,
+}
+
+fn domain_matches_rule(candidate: &str, rule_domain: &str) -> bool {
+    let r = rule_domain
+        .trim()
+        .to_ascii_lowercase();
+    let r = r.strip_prefix("*.").unwrap_or(&r).trim_matches('.');
+    if r.is_empty() {
+        return false;
+    }
+    candidate == r || candidate.ends_with(&format!(".{r}"))
+}
+
+pub fn find_domain_coverage(
+    cfg: &AppConfig,
+    raw_domain: &str,
+    list_kind: SiteListKind,
+) -> SiteCoverageInfo {
+    let mut info = SiteCoverageInfo::default();
+    let cand = raw_domain.trim().to_ascii_lowercase();
+    let cand = cand.strip_prefix("*.").unwrap_or(&cand).trim_matches('.');
+    if cand.is_empty() {
+        return info;
+    }
+
+    for site in &cfg.user_sites {
+        if site.list_kind != list_kind {
+            continue;
+        }
+        let matches = domain_matches_rule(cand, &site.domain)
+            || site
+                .related_domains
+                .iter()
+                .any(|d| domain_matches_rule(cand, d));
+        if matches {
+            info.already_in_user_sites = true;
+            info.user_site_label = Some(site.label.clone());
+            info.user_site_enabled = site.enabled;
+            break;
+        }
+    }
+
+    let mut disabled_group_match: Option<(String, String)> = None;
+    for group in &cfg.site_groups {
+        if group.list_kind != list_kind {
+            continue;
+        }
+        let in_root = group.domains.iter().any(|d| domain_matches_rule(cand, d));
+        let mut matched_sub_enabled = false;
+        let mut matched_sub_any = false;
+        for sub in &group.subgroups {
+            if sub.domains.iter().any(|d| domain_matches_rule(cand, d)) {
+                matched_sub_any = true;
+                if sub.enabled {
+                    matched_sub_enabled = true;
+                }
+            }
+        }
+        if in_root || matched_sub_any {
+            let effective_enabled = group.enabled && (in_root || matched_sub_enabled);
+            if effective_enabled {
+                info.covered_by_group = Some(group.name.clone());
+                info.covered_by_group_id = Some(group.id.clone());
+                info.covered_group_enabled = true;
+                break;
+            } else if disabled_group_match.is_none() {
+                disabled_group_match = Some((group.name.clone(), group.id.clone()));
+            }
+        }
+    }
+    if info.covered_by_group.is_none() {
+        if let Some((name, gid)) = disabled_group_match {
+            info.covered_by_group = Some(name);
+            info.covered_by_group_id = Some(gid);
+            info.covered_group_enabled = false;
+        }
+    }
+
+    for src in &cfg.sources {
+        if !src.enabled {
+            continue;
+        }
+        if src.effective_list_kind() != list_kind {
+            continue;
+        }
+        let matched = if !src.cached_domains.is_empty() {
+            src.cached_domains
+                .iter()
+                .any(|d| domain_matches_rule(cand, d))
+        } else {
+            let cached = crate::sources::load_external_source_cache_arc(&src.id);
+            cached.domains.iter().any(|d| domain_matches_rule(cand, d))
+        };
+        if matched {
+            info.covered_by_source = Some(src.name.clone());
+            break;
+        }
+    }
+
+    if list_kind == SiteListKind::Include && cfg.adblock_enabled {
+        let ab = find_adblock_domain_coverage(cfg, cand, false);
+        if ab.already_in_user_rules && ab.user_rule_enabled {
+            info.blocked_by_adblock =
+                Some(loc("Мои правила антирекламы", "My AdBlock Rules").to_string());
+        } else if ab.covered_group_enabled {
+            info.blocked_by_adblock = ab.covered_by_group;
+        } else if ab.covered_by_source.is_some() {
+            info.blocked_by_adblock = ab.covered_by_source;
+        }
+    }
+
+    info
+}
+
+pub fn find_adblock_domain_coverage(
+    cfg: &AppConfig,
+    raw_domain: &str,
+    allow: bool,
+) -> AdBlockCoverageInfo {
+    let mut info = AdBlockCoverageInfo::default();
+    let cand = raw_domain.trim().to_ascii_lowercase();
+    let cand = cand.strip_prefix("*.").unwrap_or(&cand).trim_matches('.');
+    if cand.is_empty() {
+        return info;
+    }
+
+    for rule in &cfg.adblock_user_rules {
+        if rule.allow == allow && domain_matches_rule(cand, &rule.domain) {
+            info.already_in_user_rules = true;
+            info.user_rule_allow = rule.allow;
+            info.user_rule_enabled = rule.enabled;
+            break;
+        }
+    }
+
+    if !allow {
+        let mut disabled_group: Option<(String, String)> = None;
+        for group in &cfg.adblock_groups {
+            if group.domains.iter().any(|d| domain_matches_rule(cand, d)) {
+                if group.enabled {
+                    info.covered_by_group = Some(group.name.clone());
+                    info.covered_by_group_id = Some(group.id.clone());
+                    info.covered_group_enabled = true;
+                    break;
+                } else if disabled_group.is_none() {
+                    disabled_group = Some((group.name.clone(), group.id.clone()));
+                }
+            }
+        }
+        if info.covered_by_group.is_none() {
+            if let Some((name, gid)) = disabled_group {
+                info.covered_by_group = Some(name);
+                info.covered_by_group_id = Some(gid);
+                info.covered_group_enabled = false;
+            }
+        }
+
+        for src in &cfg.adblock_sources {
+            if !src.enabled {
+                continue;
+            }
+            let matched = if !src.cached_domains.is_empty() {
+                src.cached_domains
+                    .iter()
+                    .any(|d| domain_matches_rule(cand, d))
+            } else {
+                let cached = crate::sources::load_adblock_source_cache_arc(&src.id);
+                cached.iter().any(|d| domain_matches_rule(cand, d))
+            };
+            if matched {
+                info.covered_by_source = Some(src.name.clone());
+                break;
+            }
+        }
+
+        info.covered_by_bypass = find_domain_coverage_only_bypass(cfg, cand);
+    }
+
+    info
+}
+
+fn find_domain_coverage_only_bypass(cfg: &AppConfig, cand: &str) -> Option<String> {
+    if cfg.user_include_enabled {
+        for site in &cfg.user_sites {
+            if site.list_kind == SiteListKind::Include
+                && site.enabled
+                && (domain_matches_rule(cand, &site.domain)
+                    || site
+                        .related_domains
+                        .iter()
+                        .any(|d| domain_matches_rule(cand, d)))
+            {
+                return Some(site.label.clone());
+            }
+        }
+    }
+    for group in &cfg.site_groups {
+        if group.list_kind != SiteListKind::Include || !group.enabled {
+            continue;
+        }
+        if group.domains.iter().any(|d| domain_matches_rule(cand, d)) {
+            return Some(group.name.clone());
+        }
+        for sub in &group.subgroups {
+            if sub.enabled && sub.domains.iter().any(|d| domain_matches_rule(cand, d)) {
+                return Some(format!("{} / {}", group.name, sub.name));
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_exact_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ',' | ';'));
+    if trimmed.is_empty() || trimmed.contains('<') || trimmed.contains('>') {
+        return Err(loc("Введите корректный домен", "Enter a valid domain").to_string());
+    }
+
+    let mut host = trimmed;
+    if let Some(idx) = host.find("://") {
+        host = &host[idx + 3..];
+    }
+    if let Some(idx) = host.find(['/', '?', '#']) {
+        host = &host[..idx];
+    }
+    if let Some(idx) = host.rfind('@') {
+        host = &host[idx + 1..];
+    }
+    if let Some(idx) = host.rfind(':') {
+        if !host.starts_with('[') {
+            host = &host[..idx];
+        }
+    }
+
+    let mut clean = host.trim().to_ascii_lowercase();
+    while let Some(stripped) = clean.strip_prefix("*.") {
+        clean = stripped.to_string();
+    }
+    clean = clean.trim_matches('.').to_string();
+
+    if clean.is_empty()
+        || !clean.contains('.')
+        || clean.len() > 253
+        || clean
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+        || clean.split('.').any(|part| {
+            part.is_empty() || part.starts_with('-') || part.ends_with('-') || part.len() > 63
+        })
+    {
+        return Err(if is_english() {
+            format!("Invalid domain: {trimmed}")
+        } else {
+            format!("Некорректный домен: {trimmed}")
+        });
+    }
+
+    Ok(clean)
+}
+
+pub fn parse_bulk_exact_domains(raw: &str) -> (Vec<String>, usize) {
+    let mut valid = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut invalid = 0usize;
+
+    for line in raw.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() || stripped.starts_with("//") || stripped.starts_with('!') {
+            continue;
+        }
+        for segment in stripped.split([',', ';']) {
+            let seg = segment.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = seg.split_whitespace().collect();
+            let candidates: Vec<&str> = if tokens.len() >= 2
+                && matches!(tokens[0], "0.0.0.0" | "127.0.0.1" | "::" | "::1")
+            {
+                tokens[1..].to_vec()
+            } else {
+                tokens
+            };
+            for tok in candidates {
+                let mut t = tok.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+                if let Some(rest) = t.strip_prefix("||") {
+                    t = rest.split(['^', '$']).next().unwrap_or("").trim();
+                }
+                if t.is_empty() {
+                    continue;
+                }
+                match parse_exact_domain(t) {
+                    Ok(domain) => {
+                        if seen.insert(domain.clone()) {
+                            valid.push(domain);
+                        }
+                    }
+                    Err(_) => {
+                        invalid += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (valid, invalid)
+}
+
+pub fn parse_bulk_site_inputs(raw: &str) -> (Vec<ParsedSiteInfo>, usize) {
+    let mut valid = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut invalid = 0usize;
+
+    for line in raw.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() || stripped.starts_with("//") {
+            continue;
+        }
+        for segment in stripped.split([',', ';']) {
+            let seg = segment.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = seg.split_whitespace().collect();
+            let candidates: Vec<&str> = if tokens.len() >= 2
+                && (tokens[0] == "0.0.0.0" || tokens[0] == "127.0.0.1" || tokens[0] == "::1")
+            {
+                tokens[1..].to_vec()
+            } else {
+                tokens
+            };
+            for tok in candidates {
+                let t = tok.trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>');
+                if t.is_empty() {
+                    continue;
+                }
+                match parse_site_input(t) {
+                    Ok(info) => {
+                        if seen.insert(info.domain.clone()) {
+                            valid.push(info);
+                        }
+                    }
+                    Err(_) => {
+                        invalid += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (valid, invalid)
+}
+
+pub fn get_config_path() -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            let portable = dir.join("settings.json");
+            if portable.exists() {
+                return portable;
+            }
+        }
+    }
+    get_app_data_dir().join("settings.json")
+}
+
+pub fn load_config() -> AppConfig {
+    let path = get_config_path();
+    let mut cfg = if path.exists() {
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        AppConfig::default()
+    };
+
+    ensure_builtin_defaults(&mut cfg);
+    if cfg.sync_with_hub && !crate::ecosystem::is_foidy_hub_installed() {
+        cfg.sync_with_hub = false;
+        let _ = save_config(&cfg);
+    }
+    apply_hub_sync(&mut cfg);
+
+    for src in &mut cfg.sources {
+        if !src.cached_domains.is_empty() || !src.cached_cidrs.is_empty() {
+            src.domain_count = src.cached_domains.len();
+            src.cidr_count = src.cached_cidrs.len();
+            crate::sources::save_external_source_cache(
+                &src.id,
+                &src.cached_domains,
+                &src.cached_cidrs,
+            );
+            src.cached_domains.clear();
+            src.cached_cidrs.clear();
+        } else if src.domain_count == 0 && src.cidr_count == 0 && src.item_count > 0 {
+            let cached = crate::sources::load_external_source_cache_arc(&src.id);
+            src.domain_count = cached.domains.len();
+            src.cidr_count = cached.cidrs.len();
+        }
+    }
+
+    cfg
+}
+
+pub fn apply_hub_sync(cfg: &mut AppConfig) {
+    let snap = read_hub_snapshot();
+    if cfg.sync_with_hub && snap.hub_installed {
+        if let Some(t) = snap.theme {
+            cfg.theme = normalize_theme(&t);
+        } else {
+            cfg.theme = normalize_theme(&cfg.theme);
+        }
+        if let Some(m) = snap.theme_mode {
+            cfg.theme_mode = normalize_theme_mode(&m);
+        } else {
+            cfg.theme_mode = normalize_theme_mode(&cfg.theme_mode);
+        }
+        if let Some(l) = snap.language {
+            cfg.language = normalize_language(&l);
+        } else {
+            cfg.language = normalize_language(&cfg.language);
+        }
+        if let Some(hc) = snap.high_contrast {
+            cfg.high_contrast = hc;
+        }
+    } else {
+        cfg.theme = normalize_theme(&cfg.theme);
+        cfg.theme_mode = normalize_theme_mode(&cfg.theme_mode);
+        cfg.language = normalize_language(&cfg.language);
+    }
+    set_current_language(&cfg.language);
+}
+
+fn ensure_builtin_defaults(cfg: &mut AppConfig) {
+    let preserved: Vec<StrategyProfile> = cfg
+        .strategies
+        .iter()
+        .filter(|s| !s.builtin && s.auto_generated && s.source_id.is_none())
+        .cloned()
+        .collect();
+
+    let mut fresh = default_strategies();
+    for old in &cfg.strategies {
+        if let Some(target) = fresh.iter_mut().find(|s| s.id == old.id) {
+            target.last_score = old.last_score;
+            target.last_latency_ms = old.last_latency_ms;
+        }
+    }
+    for mut extra in preserved {
+        if extra.id == "ow-auto-isp" {
+            extra.name = "Авто-профиль (мой провайдер)".to_string();
+            extra.description = "Автоматически подобран для вашего провайдера".to_string();
+        }
+        if !fresh.iter().any(|s| s.id == extra.id) {
+            fresh.insert(0, extra);
+        }
+    }
+    cfg.strategies = fresh;
+
+    if !cfg
+        .strategies
+        .iter()
+        .any(|s| s.id == cfg.active_strategy_id)
+    {
+        if let Some(first) = cfg.strategies.first() {
+            cfg.active_strategy_id = first.id.clone();
+        }
+    }
+    let defaults_groups = default_site_groups();
+    let mut merged_groups = Vec::with_capacity(defaults_groups.len());
+    for mut def_g in defaults_groups {
+        if let Some(old_g) = cfg.site_groups.iter().find(|g| g.id == def_g.id) {
+            def_g.enabled = old_g.enabled;
+            for def_sub in &mut def_g.subgroups {
+                if let Some(old_sub) = old_g.subgroups.iter().find(|s| s.id == def_sub.id) {
+                    def_sub.enabled = old_sub.enabled;
+                }
+            }
+        }
+        merged_groups.push(def_g);
+    }
+    for custom_g in &cfg.site_groups {
+        if !custom_g.builtin && !merged_groups.iter().any(|g| g.id == custom_g.id) {
+            merged_groups.push(custom_g.clone());
+        }
+    }
+    cfg.site_groups = merged_groups;
+
+    let default_probes = default_probe_targets();
+    let custom_probes: Vec<ProbeTarget> = cfg
+        .probe_targets
+        .iter()
+        .filter(|p| !p.builtin)
+        .cloned()
+        .collect();
+    let mut merged_probes = default_probes;
+    merged_probes.extend(custom_probes);
+    cfg.probe_targets = merged_probes;
+
+    let defaults_ab = default_adblock_groups();
+    let mut merged_ab = Vec::with_capacity(defaults_ab.len());
+    for mut def_g in defaults_ab {
+        if let Some(old_g) = cfg.adblock_groups.iter().find(|g| g.id == def_g.id) {
+            def_g.enabled = old_g.enabled;
+        }
+        merged_ab.push(def_g);
+    }
+    for custom_g in &cfg.adblock_groups {
+        if !custom_g.builtin && !merged_ab.iter().any(|g| g.id == custom_g.id) {
+            merged_ab.push(custom_g.clone());
+        }
+    }
+    cfg.adblock_groups = merged_ab;
+
+    if !matches!(
+        cfg.doh_provider.as_str(),
+        "google" | "auto" | "cloudflare" | "quad9" | "adguard"
+    ) {
+        cfg.doh_provider = default_doh_provider();
+    }
+}
+
+pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+    let mut to_save = cfg.clone();
+    apply_hub_sync(&mut to_save);
+
+    let path = get_config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            if is_english() {
+                format!("Failed to create settings folder: {e}")
+            } else {
+                format!("Не удалось создать папку настроек: {e}")
+            }
+        })?;
+    }
+
+    let serialized = serde_json::to_string_pretty(&to_save).map_err(|e| {
+        if is_english() {
+            format!("Failed to serialize settings: {e}")
+        } else {
+            format!("Ошибка сериализации настроек: {e}")
+        }
+    })?;
+
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, serialized.as_bytes()).map_err(|e| {
+        if is_english() {
+            format!("Failed to write temporary settings file: {e}")
+        } else {
+            format!("Не удалось записать временный файл настроек: {e}")
+        }
+    })?;
+
+    if fs::rename(&tmp_path, &path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(&path, serialized.as_bytes()).map_err(|e| {
+            if is_english() {
+                format!("Failed to save settings: {e}")
+            } else {
+                format!("Не удалось сохранить настройки: {e}")
+            }
+        })?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_youtube_url() {
+        let info = parse_site_input("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s")
+            .expect("should parse");
+        assert_eq!(info.domain, "youtube.com");
+        assert_eq!(info.label, "YouTube");
+        assert!(info.related_domains.iter().any(|d| d == "googlevideo.com"));
+    }
+
+    #[test]
+    fn parses_wildcard_and_port() {
+        let info = parse_site_input("https://*.sub.example.org:8443/path?a=1#frag")
+            .expect("should parse");
+        assert_eq!(info.domain, "sub.example.org");
+        assert_eq!(info.label, "Example");
+    }
+
+    #[test]
+    fn rejects_invalid_input() {
+        assert!(parse_site_input("").is_err());
+        assert!(parse_site_input("not a domain").is_err());
+        assert!(parse_site_input("localhost").is_err());
+    }
+
+    #[test]
+    fn detects_duplicate_coverage_in_builtin_groups() {
+        let cfg = AppConfig::default();
+        let yt = find_domain_coverage(&cfg, "youtu.be", SiteListKind::Include);
+        assert!(yt.covered_by_group.is_some());
+        assert!(yt.covered_group_enabled);
+
+        let sub = find_domain_coverage(&cfg, "m.youtube.com", SiteListKind::Include);
+        assert!(sub.covered_by_group.is_some());
+        assert!(sub.covered_group_enabled);
+
+        let bank = find_domain_coverage(&cfg, "online.sberbank.ru", SiteListKind::Exclude);
+        assert!(bank.covered_by_group.is_some());
+        assert!(bank.covered_group_enabled);
+
+        let unknown = find_domain_coverage(&cfg, "my-custom-app.example", SiteListKind::Include);
+        assert!(unknown.covered_by_group.is_none());
+        assert!(!unknown.already_in_user_sites);
+    }
+
+    #[test]
+    fn parses_bulk_text_imports() {
+        let raw = "# comment\nhttps://notion.so/page\n0.0.0.0 example.org\nfigma.com, linear.app\nnot-a-domain\nnotion.so";
+        let (items, invalid) = parse_bulk_site_inputs(raw);
+        let domains: Vec<&str> = items.iter().map(|i| i.domain.as_str()).collect();
+        assert_eq!(domains, vec!["notion.so", "example.org", "figma.com", "linear.app"]);
+        assert_eq!(invalid, 1);
+    }
+}

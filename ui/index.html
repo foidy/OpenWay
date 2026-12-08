@@ -1,0 +1,1318 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark" data-theme="monochrome" data-mode="dark" data-resolved-mode="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Foidy OpenWay</title>
+  <script>
+    (function () {
+      try {
+        var m = localStorage.getItem('foidy_theme_mode') || 'dark';
+        var t = localStorage.getItem('foidy_theme_preset') || 'monochrome';
+        if (t === 'foidy') t = 'purple';
+        else if (t === 'midnight') t = 'oled';
+
+        var resolved = m;
+        if (m === 'system') {
+          resolved = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+            ? 'dark'
+            : 'light';
+        } else if (m !== 'light') {
+          resolved = 'dark';
+        }
+
+        var hc = localStorage.getItem('foidy_high_contrast') === 'true';
+        if (resolved === 'dark') {
+          document.documentElement.classList.add('dark');
+        } else {
+          document.documentElement.classList.remove('dark');
+        }
+        document.documentElement.classList.toggle('high-contrast', hc);
+        document.documentElement.setAttribute('data-mode', m);
+        document.documentElement.setAttribute('data-resolved-mode', resolved);
+        document.documentElement.setAttribute('data-theme', t);
+        document.documentElement.setAttribute('data-contrast', hc ? 'high' : 'normal');
+      } catch (e) { }
+    })();
+  </script>
+  <link rel="stylesheet" href="themes.css" />
+  <link rel="stylesheet" href="style.css" />
+  <script src="theme-manager.js"></script>
+  <script src="locales.js"></script>
+  <script src="i18n-manager.js"></script>
+</head>
+<body style="background-color: #191919;" oncontextmenu="return false;">
+  <div class="app-window-frame">
+    <header id="app-titlebar" class="app-titlebar" data-tauri-drag-region>
+      <div class="titlebar-brand" data-tauri-drag-region>
+        <img src="icon.png" alt="" class="titlebar-icon" draggable="false" data-tauri-drag-region />
+        <span class="titlebar-title" data-i18n="app.name" data-tauri-drag-region>Foidy OpenWay</span>
+        <span id="titlebar-version-tag" class="titlebar-version-tag" data-i18n="app.version" data-tauri-drag-region>v1.0.0</span>
+      </div>
+
+      <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
+
+      <div class="titlebar-actions no-drag">
+        <button
+          id="btn-open-settings"
+          class="titlebar-icon-btn"
+          type="button"
+          data-tooltip="Настройки"
+          data-i18n-tooltip="titlebar.settings"
+          aria-label="Настройки"
+          data-i18n-aria="titlebar.settings"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" class="svg-icon">
+            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="titlebar-separator"></div>
+
+      <div class="window-controls no-drag">
+        <button
+          id="btn-win-min"
+          class="win-btn win-btn-minimize"
+          type="button"
+          data-tooltip="Свернуть"
+          data-i18n-tooltip="titlebar.minimize"
+          aria-label="Свернуть"
+          data-i18n-aria="titlebar.minimize"
+        >
+          <svg width="10" height="10" viewBox="0 0 10 10">
+            <path d="M0.5,5.5 L9.5,5.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+          </svg>
+        </button>
+
+        <button
+          id="btn-win-max"
+          class="win-btn win-btn-maximize"
+          type="button"
+          data-tooltip="Развернуть"
+          data-i18n-tooltip="titlebar.maximize"
+          aria-label="Развернуть"
+          data-i18n-aria="titlebar.maximize"
+        >
+          <svg class="icon-maximize" width="10" height="10" viewBox="0 0 10 10">
+            <rect x="1" y="1" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2" />
+          </svg>
+          <svg class="icon-restore hidden" width="10" height="10" viewBox="0 0 10 10">
+            <path d="M3,2 L3,1 C3,0.5 3.5,0.5 4,0.5 L9,0.5 C9.5,0.5 9.5,0.5 9.5,1 L9.5,6 C9.5,6.5 9.5,6.5 9,6.5 L8,6.5" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
+            <rect x="0.5" y="3" width="6.5" height="6.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.1" />
+          </svg>
+        </button>
+
+        <button
+          id="btn-win-close"
+          class="win-btn win-btn-close"
+          type="button"
+          data-tooltip="Закрыть"
+          data-i18n-tooltip="titlebar.close"
+          aria-label="Закрыть"
+          data-i18n-aria="titlebar.close"
+        >
+          <svg width="10" height="10" viewBox="0 0 10 10">
+            <path d="M1.2,1.2 L8.8,8.8 M8.8,1.2 L1.2,8.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <nav id="main-nav" class="main-nav" aria-label="Main navigation">
+      <button class="nav-tab active" data-tab="home" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+          <line x1="12" y1="2" x2="12" y2="12"></line>
+        </svg>
+        <span data-i18n="tabs.home">Главная</span>
+      </button>
+      <button class="nav-tab" data-tab="strategies" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+        </svg>
+        <span data-i18n="tabs.strategies">Стратегии</span>
+      </button>
+      <button class="nav-tab" data-tab="lists" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="2" y1="12" x2="22" y2="12"></line>
+          <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+        </svg>
+        <span data-i18n="tabs.lists">Списки</span>
+      </button>
+      <button class="nav-tab" data-tab="adblock" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          <line x1="8" y1="8" x2="16" y2="16"></line>
+        </svg>
+        <span data-i18n="tabs.adblock">Антиреклама</span>
+      </button>
+      <button class="nav-tab" data-tab="sources" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="7 10 12 15 17 10"></polyline>
+          <line x1="12" y1="15" x2="12" y2="3"></line>
+        </svg>
+        <span data-i18n="tabs.sources">Источники</span>
+      </button>
+      <button class="nav-tab" data-tab="diagnostics" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+        </svg>
+        <span data-i18n="tabs.diagnostics">Диагностика</span>
+      </button>
+    </nav>
+
+    <div id="app-update-banner" class="app-update-banner hidden" role="status">
+      <div class="app-update-banner-left">
+        <div class="app-update-banner-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+        </div>
+        <div class="app-update-banner-text">
+          <span class="app-update-banner-title">
+            <span data-i18n="update.bannerTitle">Доступна новая версия:</span>
+            <strong id="update-banner-version"></strong>
+          </span>
+          <span class="app-update-banner-sub" data-i18n="update.bannerSub">Новая версия готова к установке</span>
+        </div>
+      </div>
+      <div class="app-update-banner-actions">
+        <button id="btn-open-update-modal" class="btn-primary btn-sm" type="button" data-i18n="update.bannerBtn">Обновить</button>
+        <button id="btn-dismiss-update-banner" class="btn-icon" type="button" data-i18n-tooltip="update.later" data-i18n-aria="update.later">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <main id="app-content" class="app-content">
+      <section id="tab-home" class="tab-pane active">
+        <div id="banner-admin" class="notice-banner notice-warn hidden" role="alert">
+          <div class="notice-banner-left">
+            <div class="notice-warn-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                <line x1="12" y1="9" x2="12" y2="13"></line>
+                <line x1="12" y1="17" x2="12.01" y2="17"></line>
+              </svg>
+            </div>
+            <div class="notice-banner-text">
+              <strong data-i18n="home.adminWarningTitle">Служба Foidy OpenWay не запущена</strong>
+              <p data-i18n="home.adminWarning">Для работы сетевого драйвера установите и запустите фоновую службу OpenWay.</p>
+            </div>
+          </div>
+          <button id="btn-restart-admin" class="btn-hosts-reset" type="button" data-i18n="home.restartAdminBtn">Установить службу</button>
+        </div>
+
+        <div id="banner-driver-error" class="notice-banner notice-warn hidden">
+          <div class="notice-banner-text">
+            <strong data-i18n="home.statusDriverFailed">Не удалось установить сетевой драйвер</strong>
+            <p id="driver-error-detail"></p>
+          </div>
+          <button id="btn-home-retry-driver" class="btn-secondary btn-sm" type="button" data-i18n="home.retryDriver">Повторить установку</button>
+        </div>
+
+        <div id="banner-hosts-conflict" class="hosts-conflict-banner hidden" role="alert">
+          <div class="hosts-conflict-left">
+            <div class="hosts-conflict-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                <line x1="12" y1="9" x2="12" y2="13"></line>
+                <line x1="12" y1="17" x2="12.01" y2="17"></line>
+              </svg>
+            </div>
+            <div class="hosts-conflict-body">
+              <div class="hosts-conflict-title-row">
+                <strong id="hosts-conflict-title" data-i18n="home.hostsBannerTitle">Обнаружен нестандартный файл hosts</strong>
+                <span id="hosts-conflict-badge" class="badge badge-warn"></span>
+              </div>
+              <p id="hosts-conflict-desc" class="hosts-conflict-desc"></p>
+            </div>
+          </div>
+          <button id="btn-home-reset-hosts" class="btn-hosts-reset" type="button" data-i18n="home.hostsResetBtn">Заменить на стандартный</button>
+        </div>
+
+        <div id="banner-vpn-conflict" class="hosts-conflict-banner hidden" role="alert">
+          <div class="hosts-conflict-left">
+            <div class="hosts-conflict-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                <line x1="12" y1="8" x2="12" y2="12"></line>
+                <line x1="12" y1="16" x2="12.01" y2="16"></line>
+              </svg>
+            </div>
+            <div class="hosts-conflict-body">
+              <div class="hosts-conflict-title-row">
+                <strong id="vpn-conflict-title" data-i18n="home.vpnBannerTitle">Обнаружен активный VPN</strong>
+                <span id="vpn-conflict-badge" class="badge badge-warn"></span>
+              </div>
+              <p id="vpn-conflict-desc" class="hosts-conflict-desc"></p>
+            </div>
+          </div>
+          <div class="banner-actions">
+            <button id="btn-stop-dpi-conflict" class="btn-hosts-reset hidden" type="button" data-i18n="home.stopConflictBtn">Остановить конфликт</button>
+            <button id="btn-vpn-pause-bypass" class="btn-hosts-reset" type="button" data-i18n="home.vpnPauseBtn">Приостановить обход</button>
+            <button id="btn-vpn-dismiss" class="btn-secondary btn-sm" type="button" data-i18n="home.vpnDismissBtn">Скрыть</button>
+          </div>
+        </div>
+
+        <div class="home-grid">
+          <div id="hero-card" class="card hero-card">
+            <div class="hero-power-wrap">
+              <button id="btn-power" class="power-btn" type="button" aria-pressed="false">
+                <span class="power-halo" aria-hidden="true"></span>
+                <span class="power-pulse" aria-hidden="true"></span>
+                <svg class="power-ring-svg" viewBox="0 0 128 128" aria-hidden="true">
+                  <circle class="power-ring-track" cx="64" cy="64" r="59"></circle>
+                  <circle class="power-ring-progress" cx="64" cy="64" r="59"></circle>
+                </svg>
+                <span class="power-core">
+                  <span class="power-core-sheen" aria-hidden="true"></span>
+                  <svg class="power-glyph" viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+                    <line x1="12" y1="2" x2="12" y2="12"></line>
+                  </svg>
+                </span>
+              </button>
+            </div>
+
+            <div class="hero-status-block">
+              <h1 id="hero-status-title" class="hero-status-title" data-i18n="home.statusStopped">Отключено</h1>
+              <p id="hero-status-sub" class="hero-status-sub" data-i18n="home.statusSubStopped">Интернет работает в обычном режиме</p>
+            </div>
+
+            <div id="home-benchmark-bar" class="benchmark-progress-strip hidden">
+              <div class="benchmark-progress-text" id="home-benchmark-text"></div>
+              <div class="benchmark-track">
+                <div class="benchmark-fill" id="home-benchmark-fill" style="width: 0%;"></div>
+              </div>
+            </div>
+
+            <div class="hero-stats-row">
+              <div class="stat-cell">
+                <span class="stat-value" id="stat-desynced">0</span>
+                <span class="stat-label" data-i18n="home.statsDesynced">Обработано</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-value" id="stat-domains">0</span>
+                <span class="stat-label" data-i18n="home.statsDomains">Доменов</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-value" id="stat-uptime">00:00</span>
+                <span class="stat-label" data-i18n="home.statsUptime">Время работы</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="home-side-col">
+            <div class="card panel-card">
+              <div class="panel-header">
+                <span class="panel-title" data-i18n="home.strategyLabel">Активная стратегия</span>
+                <button
+                  id="btn-home-autopick"
+                  class="btn-secondary btn-sm"
+                  type="button"
+                  data-i18n-tooltip="home.autoPickTooltip"
+                >
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+                  </svg>
+                  <span data-i18n="home.autoPick">Подобрать под провайдера</span>
+                </button>
+              </div>
+
+              <div class="custom-dropdown" id="dd-home-strategy">
+                <button class="dropdown-trigger" type="button">
+                  <span class="dropdown-label" id="dd-home-strategy-label">OpenWay MultiSplit</span>
+                  <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </div>
+              <p class="strategy-quick-desc" id="home-strategy-desc"></p>
+            </div>
+
+            <div class="card panel-card">
+              <div class="panel-header">
+                <span class="panel-title" data-i18n="home.quickControls">Быстрые параметры</span>
+              </div>
+
+              <div class="compact-row">
+                <div class="compact-row-info">
+                  <span class="compact-label" data-i18n="home.gameFilter">Игровой фильтр</span>
+                  <span class="compact-sub" data-i18n="home.gameFilterDesc">Расширить обход на порты игр и голосовых серверов</span>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" id="toggle-home-game-filter" />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+
+              <div class="compact-row">
+                <div class="compact-row-info">
+                  <span class="compact-label" data-i18n="home.filterMode">Режим фильтрации</span>
+                </div>
+                <div class="custom-dropdown custom-dropdown-compact" id="dd-home-filter-mode">
+                  <button class="dropdown-trigger" type="button">
+                    <span class="dropdown-label" id="dd-home-filter-mode-label">Только списки</span>
+                    <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="compact-row">
+                <div class="compact-row-info">
+                  <span class="compact-label" data-i18n="home.tgProxy">Прокси для Telegram Desktop</span>
+                  <span class="compact-sub" id="home-tg-proxy-status" data-i18n="home.tgProxyStopped">Выключен</span>
+                </div>
+                <div class="compact-row-actions">
+                  <button
+                    id="btn-home-tg-connect"
+                    class="btn-secondary btn-sm"
+                    type="button"
+                    data-i18n="home.tgProxyConnect"
+                    data-i18n-tooltip="home.tgProxyTooltip"
+                  >Подключить</button>
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="toggle-home-tg-proxy" />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card panel-card services-card">
+          <div class="panel-header">
+            <span class="panel-title" data-i18n="home.servicesTitle">Доступность сервисов</span>
+            <button id="btn-probe-services" class="btn-secondary btn-sm" type="button">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+              </svg>
+              <span data-i18n="home.checkServices">Проверить</span>
+            </button>
+          </div>
+          <div id="services-grid" class="services-grid"></div>
+        </div>
+      </section>
+
+      <section id="tab-strategies" class="tab-pane">
+        <div class="page-head">
+          <div>
+            <h2 class="page-title" data-i18n="strategies.title">Стратегии обхода</h2>
+            <p class="page-sub" data-i18n="strategies.subtitle"></p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-strat-benchmark" class="btn-primary" type="button">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+              <span data-i18n="strategies.runBenchmark">Подобрать под моего провайдера</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="strat-benchmark-bar" class="benchmark-progress-strip hidden">
+          <div class="benchmark-progress-text" id="strat-benchmark-text"></div>
+          <div class="benchmark-track">
+            <div class="benchmark-fill" id="strat-benchmark-fill" style="width: 0%;"></div>
+          </div>
+        </div>
+
+        <div id="strategies-list" class="strategies-list"></div>
+      </section>
+
+      <section id="tab-lists" class="tab-pane">
+        <div class="page-head">
+          <div>
+            <h2 class="page-title" data-i18n="lists.title">Сайты и списки обхода</h2>
+            <p class="page-sub" data-i18n="lists.subtitle"></p>
+          </div>
+          <div class="segmented-tabs" id="lists-kind-tabs">
+            <button class="seg-btn active" data-list-view="include" type="button" data-i18n="lists.tabInclude">Обход</button>
+            <button class="seg-btn" data-list-view="exclude" type="button" data-i18n="lists.tabExclude">Исключения</button>
+            <button class="seg-btn" data-list-view="ip" type="button" data-i18n="lists.tabIp">IP / Подсети</button>
+          </div>
+        </div>
+
+        <div class="guide-card collapsed" id="lists-guide">
+          <button class="guide-header" id="btn-toggle-lists-guide" type="button" aria-expanded="false">
+            <div class="guide-title-wrap">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"></circle>
+                <line x1="12" y1="16" x2="12" y2="12"></line>
+                <line x1="12" y1="8" x2="12.01" y2="8"></line>
+              </svg>
+              <span data-i18n="lists.guideTitle">Как добавлять свои сайты</span>
+            </div>
+            <svg class="guide-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+          <div class="guide-body">
+            <div class="guide-body-inner">
+              <ul class="guide-steps">
+                <li data-i18n="lists.guideStep1"></li>
+                <li data-i18n="lists.guideStep2"></li>
+                <li data-i18n="lists.guideStep3"></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div id="lists-add-site-box" class="card add-bar-card">
+          <div class="add-bar-row add-bar-row-top">
+            <textarea
+              id="input-site-url"
+              class="text-input text-input-multiline flex-grow"
+              rows="1"
+              data-i18n-placeholder="lists.sitePlaceholder"
+              autocomplete="off"
+              spellcheck="false"
+            ></textarea>
+            <input
+              type="text"
+              id="input-site-label"
+              class="text-input input-label-narrow"
+              data-i18n-placeholder="lists.labelPlaceholder"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="btn-add-site" class="btn-primary" type="button">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="12" y1="5" x2="12" y2="19"></line>
+                <line x1="5" y1="12" x2="19" y2="12"></line>
+              </svg>
+              <span id="btn-add-site-label" data-i18n="lists.addBtn">Добавить</span>
+            </button>
+          </div>
+          <div id="site-live-preview" class="site-live-preview hidden"></div>
+          <div id="clipboard-site-bar" class="clipboard-site-bar hidden">
+            <button id="btn-clipboard-add-site" class="clipboard-site-chip" type="button">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span id="clipboard-site-label"></span>
+            </button>
+            <button id="btn-clipboard-dismiss" class="clipboard-dismiss-btn" type="button" aria-label="Скрыть" data-i18n-aria="home.vpnDismissBtn">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="lists-add-ip-box" class="card add-bar-card hidden">
+          <div class="add-bar-row">
+            <input
+              type="text"
+              id="input-ip-cidr"
+              class="text-input flex-grow"
+              data-i18n-placeholder="lists.ipPlaceholder"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <input
+              type="text"
+              id="input-ip-label"
+              class="text-input input-label-narrow"
+              data-i18n-placeholder="lists.ipLabelPlaceholder"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <div class="custom-dropdown custom-dropdown-compact" id="dd-ip-kind">
+              <button class="dropdown-trigger" type="button">
+                <span class="dropdown-label" id="dd-ip-kind-label">Обход</span>
+                <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+            </div>
+            <button id="btn-add-ip" class="btn-primary" type="button" data-i18n="lists.addBtn">Добавить</button>
+          </div>
+        </div>
+
+        <div class="search-wrap" data-i18n-tooltip="lists.quickSearch" data-tooltip-hotkey="Ctrl + F">
+          <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input
+            type="text"
+            id="input-lists-search"
+            class="text-input search-input"
+            data-i18n-placeholder="lists.searchPlaceholder"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button
+            id="btn-clear-lists-search"
+            class="search-clear-btn hidden"
+            type="button"
+            data-i18n-tooltip="lists.clearSearch"
+            data-tooltip-hotkey="Esc"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+
+        <div id="lists-dynamic-body"></div>
+      </section>
+
+      <section id="tab-adblock" class="tab-pane">
+        <div class="page-head">
+          <div>
+            <h2 class="page-title" data-i18n="adblock.title">Антиреклама и приватность</h2>
+            <p class="page-sub" data-i18n="adblock.subtitle"></p>
+          </div>
+          <div class="segmented-tabs" id="adblock-view-tabs">
+            <button class="seg-btn active" data-ab-view="categories" type="button" data-i18n="adblock.tabCategories">Категории</button>
+            <button class="seg-btn" data-ab-view="rules" type="button" data-i18n="adblock.tabRules">Мои правила</button>
+            <button class="seg-btn" data-ab-view="sources" type="button" data-i18n="adblock.tabSources">Базы</button>
+          </div>
+        </div>
+
+        <div id="adblock-master-card" class="card adblock-master-card">
+          <div class="adblock-master-left">
+            <div class="site-icon-box tone-shield" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                <line x1="8" y1="8" x2="16" y2="16"></line>
+              </svg>
+            </div>
+            <div class="site-info">
+              <div class="site-title-row">
+                <span class="site-title" data-i18n="adblock.masterTitle">Встроенная антиреклама</span>
+                <span id="adblock-blocked-badge" class="badge badge-success">Заблокировано: 0</span>
+                <span id="adblock-rules-badge" class="badge">Правил: 0</span>
+              </div>
+              <div class="site-sub" data-i18n="adblock.masterDesc"></div>
+            </div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="toggle-adblock-master" />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div id="adblock-bypass-hint" class="notice-banner notice-warn hidden">
+          <div class="notice-banner-left">
+            <div class="notice-banner-text">
+              <p data-i18n="adblock.bypassOffHint"></p>
+            </div>
+          </div>
+        </div>
+
+        <div id="adblock-pane-categories">
+          <div id="adblock-groups-list" class="sites-grid"></div>
+        </div>
+
+        <div id="adblock-pane-rules" class="hidden">
+          <div class="card add-bar-card">
+            <div class="add-bar-row add-bar-row-top">
+              <textarea
+                id="input-adblock-rule"
+                class="text-input text-input-multiline flex-grow"
+                rows="1"
+                data-i18n-placeholder="adblock.rulePlaceholder"
+                autocomplete="off"
+                spellcheck="false"
+              ></textarea>
+              <div class="custom-dropdown custom-dropdown-compact" id="dd-adblock-rule-kind">
+                <button class="dropdown-trigger" type="button">
+                  <span class="dropdown-label" id="dd-adblock-rule-kind-label" data-i18n="adblock.modeBlock">Заблокировать</span>
+                  <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </div>
+              <button id="btn-add-adblock-rule" class="btn-primary" type="button">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="12" y1="5" x2="12" y2="19"></line>
+                  <line x1="5" y1="12" x2="19" y2="12"></line>
+                </svg>
+                <span id="btn-add-adblock-rule-label" data-i18n="adblock.addRuleBtn">Добавить</span>
+              </button>
+            </div>
+            <div id="adblock-rule-preview" class="site-live-preview hidden"></div>
+          </div>
+
+          <div id="adblock-user-rules-body"></div>
+        </div>
+
+        <div id="adblock-pane-sources" class="hidden">
+          <div class="section-row-head adblock-section-head">
+            <h3 class="section-heading" data-i18n="adblock.presetsHeading">Открытая база фильтров</h3>
+          </div>
+          <div id="adblock-presets-grid" class="adblock-presets-grid"></div>
+
+          <div class="section-row-head adblock-section-head">
+            <h3 class="section-heading" data-i18n="adblock.customSourceHeading">Своя внешняя база</h3>
+          </div>
+          <div class="card add-bar-card">
+            <div class="add-bar-row">
+              <input
+                type="text"
+                id="input-ab-source-name"
+                class="text-input input-label-narrow"
+                data-i18n-placeholder="adblock.sourceNamePlaceholder"
+                autocomplete="off"
+              />
+              <input
+                type="text"
+                id="input-ab-source-url"
+                class="text-input flex-grow"
+                data-i18n-placeholder="adblock.sourceUrlPlaceholder"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="btn-add-ab-source" class="btn-primary" type="button">
+                <span data-i18n="sources.addSource">Подключить</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="section-row-head adblock-section-head">
+            <h3 class="section-heading" data-i18n="adblock.connectedSourcesHeading">Подключённые базы</h3>
+          </div>
+          <div id="adblock-sources-list" class="sites-grid"></div>
+        </div>
+      </section>
+
+      <section id="tab-sources" class="tab-pane">
+        <div class="page-head">
+          <div>
+            <h2 class="page-title" data-i18n="sources.title">Внешние источники и подписки</h2>
+            <p class="page-sub" data-i18n="sources.subtitle"></p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-sources-refresh-all" class="btn-secondary" type="button">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+              </svg>
+              <span data-i18n="sources.refreshAll">Обновить все</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="guide-card guide-static">
+          <div class="guide-title-wrap">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="12" y1="16" x2="12" y2="12"></line>
+              <line x1="12" y1="8" x2="12.01" y2="8"></line>
+            </svg>
+            <span data-i18n="sources.guideTitle">Форматы источников OpenWay</span>
+          </div>
+          <p class="guide-inline-text" data-i18n="sources.guideText"></p>
+        </div>
+
+        <div class="card add-bar-card">
+          <div class="add-bar-row">
+            <input
+              type="text"
+              id="input-source-name"
+              class="text-input input-label-narrow"
+              data-i18n-placeholder="sources.namePlaceholder"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <input
+              type="text"
+              id="input-source-url"
+              class="text-input flex-grow"
+              data-i18n-placeholder="sources.urlPlaceholder"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <div class="custom-dropdown custom-dropdown-compact" id="dd-source-kind">
+              <button class="dropdown-trigger" type="button">
+                <span class="dropdown-label" id="dd-source-kind-label">В обход</span>
+                <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+            </div>
+            <button id="btn-add-source" class="btn-primary" type="button" data-i18n="sources.addSource">Подключить</button>
+          </div>
+        </div>
+
+        <div id="sources-list" class="sources-list"></div>
+      </section>
+
+      <section id="tab-diagnostics" class="tab-pane">
+        <div class="page-head">
+          <div>
+            <h2 class="page-title" data-i18n="diagnostics.title">Диагностика и журнал</h2>
+            <p class="page-sub" data-i18n="diagnostics.subtitle"></p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-diag-refresh" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.runCheck">Проверить</button>
+            <button
+              id="btn-diag-emergency"
+              class="btn-danger-chip btn-sm"
+              type="button"
+              data-i18n="diagnostics.emergencyReset"
+              data-i18n-tooltip="diagnostics.emergencyTooltip"
+            >Сброс драйвера</button>
+          </div>
+        </div>
+
+        <h3 class="section-heading" data-i18n="diagnostics.sectionChecks">Состояние системы</h3>
+        <div id="diag-checks-grid" class="diag-checks-grid"></div>
+
+        <div class="diag-stack">
+          <div class="diag-panel-col">
+            <div class="section-row-head">
+              <div class="section-heading-group">
+                <h3 class="section-heading" data-i18n="diagnostics.sectionRecent">Сетевая активность</h3>
+                <span id="recent-domains-count" class="badge hidden">0</span>
+              </div>
+              <div class="page-actions">
+                <button id="btn-recent-copy" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.copyRecent">Копировать</button>
+                <button id="btn-recent-save" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.saveRecent">Сохранить .txt</button>
+                <button id="btn-recent-clear" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.clearRecent">Очистить</button>
+              </div>
+            </div>
+            <div class="card scroll-card">
+              <div id="diag-recent-domains" class="recent-domains-box"></div>
+            </div>
+          </div>
+
+          <div class="diag-panel-col">
+            <div class="section-row-head">
+              <div class="section-heading-group">
+                <h3 class="section-heading" data-i18n="diagnostics.sectionLogs">Журнал событий</h3>
+                <span id="logs-count" class="badge hidden">0</span>
+              </div>
+              <div class="page-actions">
+                <button id="btn-logs-copy" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.copyLogs">Копировать</button>
+                <button id="btn-logs-clear" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.clearLogs">Очистить</button>
+              </div>
+            </div>
+            <div class="card scroll-card">
+              <div id="diag-logs-box" class="logs-box"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="modal-settings" class="overlay-backdrop hidden" aria-hidden="true">
+    <div class="overlay-container modal-settings-container" role="dialog" aria-modal="true">
+      <div class="overlay-header">
+        <h2 class="overlay-title" data-i18n="settings.title">Настройки</h2>
+        <button
+          id="btn-close-settings"
+          class="btn-close-overlay"
+          type="button"
+          data-tooltip="Закрыть"
+          data-i18n-tooltip="titlebar.close"
+          data-tooltip-hotkey="Esc"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="settings-tabs-bar">
+        <button class="settings-tab-btn active" data-settings-tab="general" type="button" data-i18n="settings.tabGeneral">Настройки</button>
+        <button class="settings-tab-btn" data-settings-tab="about" type="button" data-i18n="settings.tabAbout">О программе</button>
+      </div>
+
+      <div class="overlay-body">
+        <div id="tab-general" class="settings-pane active">
+          <div class="settings-section">
+            <h3 class="settings-section-title" data-i18n="settings.appearanceSection">Внешний вид</h3>
+
+            <div class="setting-row" id="row-sync-with-hub">
+              <div class="setting-info">
+                <span class="setting-label">
+                  <span data-i18n="settings.syncWithHubPrefix">Синхронизировать с</span>
+                  <a href="#" class="foidy-link sync-hub-link" data-external-url="https://github.com/foidy/FoidyHub">FoidyHub</a>
+                </span>
+                <span class="setting-subtext" id="sync-with-hub-desc" data-i18n="settings.syncWithHubDesc">Автоматически применять язык, тему и контрастность из FoidyHub</span>
+              </div>
+              <label class="toggle-switch" id="toggle-wrap-sync-with-hub">
+                <input type="checkbox" id="set-sync-with-hub" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row" id="row-appearance-lang">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.languageLabel">Язык интерфейса</span>
+                <span class="setting-subtext" data-i18n="settings.languageDesc">Язык меню, подсказок и уведомлений</span>
+              </div>
+              <div class="theme-mode-segmented" id="lang-switcher">
+                <button type="button" class="mode-seg-btn active" data-lang-val="ru" data-i18n-tooltip="settings.langRuTooltip">
+                  <span data-i18n="settings.langRu">Русский</span>
+                </button>
+                <button type="button" class="mode-seg-btn" data-lang-val="en" data-i18n-tooltip="settings.langEnTooltip">
+                  <span data-i18n="settings.langEn">English</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-appearance-theme">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.themeLabel">Цветовая тема</span>
+                <span class="setting-subtext" data-i18n="settings.themeDesc">Палитра интерфейса приложения</span>
+              </div>
+              <div class="custom-dropdown custom-dropdown-compact" id="dd-theme-preset">
+                <button class="dropdown-trigger" type="button">
+                  <span class="dropdown-label" id="dd-theme-preset-label" data-i18n="settings.themeMonochrome">Монохром</span>
+                  <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-appearance-mode">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.modeLabel">Режим оформления</span>
+                <span class="setting-subtext" data-i18n="settings.modeDesc">Тёмный, светлый или как в Windows</span>
+              </div>
+              <div class="theme-mode-segmented" id="theme-mode-switcher">
+                <button type="button" class="mode-seg-btn active" data-mode-val="dark" data-i18n-tooltip="settings.modeDarkTooltip">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                  </svg>
+                  <span data-i18n="settings.modeDark">Тёмная</span>
+                </button>
+                <button type="button" class="mode-seg-btn" data-mode-val="light" data-i18n-tooltip="settings.modeLightTooltip">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="4" />
+                    <path d="M12 2v2" /><path d="M12 20v2" />
+                    <path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" />
+                    <path d="M2 12h2" /><path d="M20 12h2" />
+                    <path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+                  </svg>
+                  <span data-i18n="settings.modeLight">Светлая</span>
+                </button>
+                <button type="button" class="mode-seg-btn" data-mode-val="system" data-i18n-tooltip="settings.modeSystemTooltip">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="20" height="14" x="2" y="3" rx="2" />
+                    <line x1="8" x2="16" y1="21" y2="21" />
+                    <line x1="12" x2="12" y1="17" y2="21" />
+                  </svg>
+                  <span data-i18n="settings.modeSystem">Авто</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-appearance-hc">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.highContrast">Высокий контраст</span>
+                <span class="setting-subtext" data-i18n="settings.highContrastDesc">Усиленная контрастность текста и границ</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-high-contrast" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <h3 class="settings-section-title" data-i18n="settings.startupSection">Запуск и поведение</h3>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.autoUpdate">Автоматическое обновление</span>
+                <span class="setting-subtext" data-i18n="settings.autoUpdateDesc">Самостоятельно скачивать и устанавливать новые версии при запуске</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-auto-update" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.autostartWindows">Автозапуск с Windows</span>
+                <span class="setting-subtext" data-i18n="settings.autostartWindowsDesc">Запускать Foidy OpenWay при входе в систему</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-autostart" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.autoStartBypass">Автозапуск обхода при старте</span>
+                <span class="setting-subtext" data-i18n="settings.autoStartBypassDesc">Сразу включать выбранную стратегию при запуске OpenWay</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-auto-start-bypass" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.minimizeToTray">Сворачивать в трей</span>
+                <span class="setting-subtext" data-i18n="settings.minimizeToTrayDesc">Оставлять приложение в трее при закрытии окна</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-minimize-to-tray" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row" id="row-start-minimized">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.startMinimized">Запускать свёрнутым в трей</span>
+                <span class="setting-subtext" data-i18n="settings.startMinimizedDesc">Сразу скрывать окно в область уведомлений при запуске</span>
+              </div>
+              <label class="toggle-switch" id="toggle-wrap-start-minimized">
+                <input type="checkbox" id="set-start-minimized" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <h3 class="settings-section-title" data-i18n="settings.engineSection">Сеть и обход</h3>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.quicMode">Режим QUIC</span>
+                <span class="setting-subtext" data-i18n="settings.quicModeDesc">Рекомендуется «Переключать в TCP» для стабильного видео и звонков</span>
+              </div>
+              <div class="custom-dropdown custom-dropdown-compact" id="dd-quic-mode">
+                <button class="dropdown-trigger" type="button">
+                  <span class="dropdown-label" id="dd-quic-mode-label">Переключать в TCP</span>
+                  <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.dohEnabled">Защита DNS</span>
+                <span class="setting-subtext" data-i18n="settings.dohEnabledDesc">Ускоряет и защищает открытие сайтов без смены настроек Windows</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-doh-enabled" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row" id="row-doh-provider">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.dohProvider">Сервер DNS</span>
+                <span class="setting-subtext" data-i18n="settings.dohProviderDesc">Выбор DNS для зарубежных сайтов (российские открываются напрямую)</span>
+              </div>
+              <div class="custom-dropdown custom-dropdown-compact" id="dd-doh-provider">
+                <button class="dropdown-trigger" type="button">
+                  <span class="dropdown-label" id="dd-doh-provider-label">Авто (Google + Cloudflare)</span>
+                  <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.autoHostlist">Автодобавление сайтов</span>
+                <span class="setting-subtext" data-i18n="settings.autoHostlistDesc">Автоматически обходить сайт при обрыве соединения</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-auto-hostlist" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.gamePorts">Игровые порты</span>
+                <span class="setting-subtext" data-i18n="settings.gamePortsDesc">Диапазон портов для режима «Игровой фильтр»</span>
+              </div>
+              <input type="text" id="set-game-ports" class="text-input input-ports" value="1024-65535" spellcheck="false" />
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.tgProxyPort">Порт Telegram-прокси</span>
+                <span class="setting-subtext" data-i18n="settings.tgProxyPortDesc">Если порт занят, OpenWay сам выберет свободный</span>
+              </div>
+              <div class="custom-spin-wrap num-port">
+                <input type="number" id="set-tg-proxy-port" class="text-input" min="1024" max="65535" value="1080" />
+                <div class="spin-arrows">
+                  <button type="button" id="btn-tg-port-up" class="spin-arrow spin-up" tabindex="-1" aria-label="+1">
+                    <svg width="7" height="7" viewBox="0 0 24 24" fill="currentColor"><path d="M12 7l-7 10h14z"/></svg>
+                  </button>
+                  <button type="button" id="btn-tg-port-down" class="spin-arrow spin-down" tabindex="-1" aria-label="-1">
+                    <svg width="7" height="7" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17l7-10H5z"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <h3 class="settings-section-title" data-i18n="settings.resetSection">Сброс параметров</h3>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label" data-i18n="settings.resetLabel">Сброс настроек по умолчанию</span>
+                <span class="setting-subtext" data-i18n="settings.resetDesc">Восстановить параметры настроек и режим работы (списки, стратегии и антиреклама сохранятся)</span>
+              </div>
+              <button id="btn-request-reset" class="btn-reset-action" type="button" data-i18n-tooltip="settings.resetTooltip">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                  <path d="M3 3v5h5" />
+                </svg>
+                <span data-i18n="settings.resetBtn">Сбросить</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-about" class="settings-pane">
+          <div class="about-hero">
+            <div class="about-brand-row">
+              <img src="icon.png" alt="" class="about-icon" draggable="false" />
+              <div class="about-title">
+                <span data-i18n="app.name">Foidy OpenWay</span>
+                <span id="about-version-tag" class="version-tag" data-i18n="app.version">v1.0.0</span>
+              </div>
+            </div>
+            <div class="about-desc" data-i18n="settings.aboutDesc"></div>
+          </div>
+
+          <div class="about-actions-row">
+            <button id="btn-check-app-update" class="btn-primary-hub" type="button">
+              <span id="btn-check-app-update-label" data-i18n="update.checkBtn">Проверить обновления</span>
+            </button>
+            <span id="about-update-status" class="about-update-status"></span>
+          </div>
+
+          <div class="about-links">
+            <a href="#" class="foidy-link" data-external-url="https://github.com/foidy/OpenWay" data-i18n="settings.linkGithub">GitHub</a>
+            <span>•</span>
+            <a href="#" class="foidy-link" data-external-url="https://github.com/foidy/OpenWay/blob/main/LICENSE" data-i18n="settings.linkLicense">Лицензия (AGPL-3.0)</a>
+            <span>•</span>
+            <a href="#" class="foidy-link" data-external-url="https://foidytech.github.io" data-i18n="settings.linkSite">Официальный сайт</a>
+            <span>•</span>
+            <a href="#" class="foidy-link" data-external-url="https://telegram.me/+9cPwSK-KIUIyODky" data-i18n="settings.linkTelegram">Telegram</a>
+          </div>
+
+          <div class="about-privacy-card">
+            <div class="about-privacy-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                <path d="m9 12 2 2 4-4"></path>
+              </svg>
+            </div>
+            <div class="about-privacy-body">
+              <div class="about-privacy-title" data-i18n="settings.privacyTitle">Без телеметрии и слежки</div>
+              <div class="about-privacy-desc" data-i18n="settings.privacyDesc"></div>
+            </div>
+          </div>
+
+          <div class="about-driver-note">
+            <span data-i18n="settings.windivertPrefix">Сетевой драйвер:</span>
+            <a href="#" class="foidy-link" data-external-url="https://reqrypt.org/windivert.html">WinDivert</a>
+            <span>(LGPLv3)</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-confirm" class="overlay-backdrop hidden" aria-hidden="true">
+    <div class="overlay-container modal-confirm-container" role="dialog" aria-modal="true">
+      <div class="overlay-header">
+        <h2 class="overlay-title" data-i18n="confirm.resetTitle">Сброс настроек</h2>
+        <button
+          id="btn-close-confirm"
+          class="btn-close-overlay"
+          type="button"
+          data-tooltip="Закрыть"
+          data-i18n-tooltip="titlebar.close"
+          data-tooltip-hotkey="Esc"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="overlay-body confirm-body">
+        <div class="confirm-content">
+          <div class="confirm-icon-box">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+            </svg>
+          </div>
+          <div class="confirm-text-group">
+            <p class="confirm-message" data-i18n="confirm.resetQuestion">Сбросить настройки по умолчанию?</p>
+          </div>
+        </div>
+      </div>
+      <div class="overlay-footer confirm-footer">
+        <button id="btn-confirm-cancel" class="btn-cancel-action" type="button" data-i18n="confirm.cancel">Отмена</button>
+        <button id="btn-confirm-ok" class="btn-confirm-ok" type="button" data-i18n="confirm.confirmReset">Сбросить</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-app-update" class="overlay-backdrop hidden" aria-hidden="true">
+    <div class="overlay-container modal-update-container" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
+      <div class="overlay-header">
+        <div class="update-modal-title-wrap">
+          <h2 id="update-modal-title" class="overlay-title" data-i18n="update.modalTitle">Обновление Foidy OpenWay</h2>
+          <span id="update-mandatory-badge" class="badge badge-warn hidden" data-i18n="update.mandatoryBadge">Обязательно</span>
+        </div>
+        <button
+          id="btn-close-update-modal"
+          class="btn-close-overlay"
+          type="button"
+          data-tooltip="Закрыть"
+          data-i18n-tooltip="titlebar.close"
+          data-tooltip-hotkey="Esc"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="overlay-body update-modal-body">
+        <div class="update-version-row">
+          <span id="update-cur-ver" class="update-ver-pill current">v1.0.0</span>
+          <svg class="update-ver-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+            <polyline points="12 5 19 12 12 19"></polyline>
+          </svg>
+          <span id="update-new-ver" class="update-ver-pill latest">v1.0.1</span>
+        </div>
+
+        <p id="update-modal-desc" class="update-modal-desc" data-i18n="update.modalDesc">
+          OpenWay скачает и установит новую версию, после чего перезапустится.
+        </p>
+
+        <div id="update-progress-wrap" class="update-progress-wrap hidden">
+          <div class="update-progress-meta">
+            <span id="update-progress-stage">Скачивание обновления…</span>
+            <span id="update-progress-stats" class="update-progress-stats">0%</span>
+          </div>
+          <div class="update-progress-track">
+            <div id="update-progress-fill" class="update-progress-fill" style="width: 0%;"></div>
+          </div>
+        </div>
+
+        <div id="update-error-box" class="update-error-box hidden"></div>
+      </div>
+      <div class="overlay-footer update-modal-footer">
+        <a id="update-github-link" href="#" class="foidy-link update-gh-link" data-i18n="update.githubLink">Релиз на GitHub</a>
+        <div class="update-modal-footer-btns">
+          <button id="btn-update-later" class="btn-cancel-action" type="button" data-i18n="update.later">Позже</button>
+          <button id="btn-start-app-update" class="btn-primary" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span id="btn-start-update-text" data-i18n="update.updateBtn">Обновить и перезапустить</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-site-meta" class="overlay-backdrop hidden" aria-hidden="true">
+    <div class="overlay-container modal-site-meta-container" role="dialog" aria-modal="true">
+      <div class="overlay-header">
+        <div class="site-meta-modal-head">
+          <h2 class="overlay-title" data-i18n="siteMeta.title">Теги и заметка</h2>
+          <span id="site-meta-domain-badge" class="badge"></span>
+        </div>
+        <button
+          id="btn-close-site-meta"
+          class="btn-close-overlay"
+          type="button"
+          data-tooltip="Закрыть"
+          data-i18n-tooltip="titlebar.close"
+          data-tooltip-hotkey="Esc"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="overlay-body site-meta-body">
+        <div class="site-meta-field">
+          <label class="site-meta-label" data-i18n="siteMeta.tagsLabel">Теги</label>
+          <div id="site-meta-preset-tags" class="site-meta-tags-row"></div>
+          <div class="site-meta-custom-tag-row">
+            <input
+              type="text"
+              id="input-site-meta-tag"
+              class="text-input flex-grow"
+              data-i18n-placeholder="siteMeta.tagPlaceholder"
+              maxlength="24"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="btn-add-custom-tag" class="btn-secondary btn-sm" type="button" data-i18n="lists.addBtn">Добавить</button>
+          </div>
+        </div>
+        <div class="site-meta-field">
+          <label class="site-meta-label" for="input-site-meta-note" data-i18n="siteMeta.noteLabel">Заметка</label>
+          <input
+            type="text"
+            id="input-site-meta-note"
+            class="text-input"
+            data-i18n-placeholder="siteMeta.notePlaceholder"
+            maxlength="160"
+            autocomplete="off"
+          />
+        </div>
+      </div>
+      <div class="overlay-footer confirm-footer">
+        <button id="btn-site-meta-cancel" class="btn-cancel-action" type="button" data-i18n="siteMeta.cancel">Отмена</button>
+        <button id="btn-site-meta-save" class="btn-primary" type="button" data-i18n="siteMeta.save">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="app-context-menu" class="context-menu-popup hidden" role="menu" aria-hidden="true"></div>
+
+  <div id="dropdown-portal"></div>
+
+  <div id="toast-shelf" class="toast-shelf" aria-live="polite"></div>
+
+  <div id="rich-tooltip" class="rich-tooltip hidden" aria-hidden="true">
+    <span class="tooltip-text"></span>
+    <kbd class="tooltip-kbd hidden"></kbd>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
