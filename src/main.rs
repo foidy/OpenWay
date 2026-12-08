@@ -1,0 +1,2363 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod autostart;
+mod benchmark;
+mod config;
+mod diagnostics;
+mod driver;
+mod ecosystem;
+mod engine;
+mod service;
+mod sources;
+mod tg_proxy;
+mod updater;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use benchmark::{probe_services, run_strategy_benchmark, BenchmarkSummary, ServiceProbeResult};
+use config::{
+    apply_hub_sync, create_user_site_entry, find_adblock_domain_coverage, find_domain_coverage,
+    load_config, parse_bulk_exact_domains, parse_bulk_site_inputs, parse_exact_domain,
+    parse_site_input, save_config, AdBlockCoverageInfo,
+    AdBlockSource, AdBlockUserRule, AppConfig, CloseAction, ExternalSource, IpRuleEntry,
+    ProbeTarget, SiteListKind, SitePreviewResponse, SourceKind, UserSiteEntry,
+};
+use diagnostics::{
+    detect_active_vpn, inspect_hosts_file, run_diagnostics, DiagnosticsReport, HostsResetResult,
+    HostsStatus, VpnStatus,
+};
+use driver::{check_driver_status, DriverStatus};
+use ecosystem::{
+    is_english, is_foidy_hub_installed, loc, read_hub_sync_fast, set_current_language,
+    HubSyncFastPayload,
+};
+use updater::{
+    apply_update_and_relaunch, check_app_update, download_update_file, AppUpdateInfo,
+    CURRENT_APP_VERSION,
+};
+use engine::matcher::is_valid_cidr_string;
+use engine::{EngineSnapshot, LogEntry, RecentDomainEntry};
+use service::{EngineBridge, ServiceStatusInfo};
+use sources::{
+    delete_adblock_source_cache, delete_external_source_cache, load_external_source_cache_arc,
+    reconcile_source_against_config, save_external_source_cache, sync_adblock_source,
+    sync_external_source,
+};
+use tg_proxy::{TgProxyManager, TgProxySnapshot};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DriverInstallEvent {
+    installing: bool,
+    installed: bool,
+    error: Option<String>,
+}
+
+struct TrayHandles {
+    status_item: MenuItem<Wry>,
+    open_item: MenuItem<Wry>,
+    toggle_bypass_item: MenuItem<Wry>,
+    game_filter_item: CheckMenuItem<Wry>,
+    tg_proxy_item: CheckMenuItem<Wry>,
+    quit_item: MenuItem<Wry>,
+    tray_icon: TrayIcon<Wry>,
+}
+
+struct AppState {
+    config: Mutex<AppConfig>,
+    engine: Arc<EngineBridge>,
+    tg_proxy: Arc<TgProxyManager>,
+    driver_installing: Arc<AtomicBool>,
+    adblock_configured_rules: AtomicUsize,
+    tray: std::sync::Mutex<Option<TrayHandles>>,
+}
+
+fn refresh_adblock_configured_rules(state: &AppState, cfg: &AppConfig) {
+    let count = engine::matcher::AdBlockMatcher::count_configured_rules(cfg);
+    state
+        .adblock_configured_rules
+        .store(count, Ordering::Relaxed);
+}
+
+struct TrayLabels {
+    status: &'static str,
+    open: &'static str,
+    toggle_bypass: &'static str,
+    game_filter: &'static str,
+    tg_proxy: &'static str,
+    quit: &'static str,
+    tooltip: &'static str,
+}
+
+fn tray_labels(running: bool, is_en: bool) -> TrayLabels {
+    if is_en {
+        TrayLabels {
+            status: if running {
+                "Status: Bypass Active"
+            } else {
+                "Status: Bypass Off"
+            },
+            open: "Open Foidy OpenWay",
+            toggle_bypass: if running {
+                "Disable Bypass"
+            } else {
+                "Enable Bypass"
+            },
+            game_filter: "Game Filter",
+            tg_proxy: "Telegram Desktop Proxy",
+            quit: "Quit",
+            tooltip: if running {
+                "Foidy OpenWay – Bypass Active"
+            } else {
+                "Foidy OpenWay – Bypass Off"
+            },
+        }
+    } else {
+        TrayLabels {
+            status: if running {
+                "Статус: Обход включён"
+            } else {
+                "Статус: Обход выключен"
+            },
+            open: "Открыть Foidy OpenWay",
+            toggle_bypass: if running {
+                "Выключить обход"
+            } else {
+                "Включить обход"
+            },
+            game_filter: "Игровой фильтр",
+            tg_proxy: "Прокси для Telegram Desktop",
+            quit: "Выход",
+            tooltip: if running {
+                "Foidy OpenWay – Обход включён"
+            } else {
+                "Foidy OpenWay – Обход выключен"
+            },
+        }
+    }
+}
+
+fn sync_tray_ui(state: &AppState, cfg: &AppConfig) {
+    let running = state.engine.is_running();
+    let labels = tray_labels(running, cfg.language == "en");
+    if let Ok(guard) = state.tray.lock() {
+        if let Some(ref handles) = *guard {
+            let _ = handles.status_item.set_text(labels.status);
+            let _ = handles.open_item.set_text(labels.open);
+            let _ = handles.toggle_bypass_item.set_text(labels.toggle_bypass);
+            let _ = handles.game_filter_item.set_text(labels.game_filter);
+            let _ = handles.tg_proxy_item.set_text(labels.tg_proxy);
+            let _ = handles.quit_item.set_text(labels.quit);
+            let _ = handles.game_filter_item.set_checked(cfg.game_filter_enabled);
+            let _ = handles.tg_proxy_item.set_checked(cfg.tg_proxy_enabled);
+            let _ = handles.tray_icon.set_tooltip(Some(labels.tooltip));
+        }
+    }
+}
+
+static JUST_UPDATED: AtomicBool = AtomicBool::new(false);
+static START_HIDDEN_IN_TRAY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+static SINGLE_INSTANCE_MUTEX: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn acquire_named_app_mutex() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = OsStr::new("FoidyOpenWay_Rust_SingleInstance")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        if let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            if !handle.is_invalid() {
+                if let Ok(mut guard) = SINGLE_INSTANCE_MUTEX.lock() {
+                    *guard = Some(handle.0 as isize);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn release_named_app_mutex() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    if let Ok(mut guard) = SINGLE_INSTANCE_MUTEX.lock() {
+        if let Some(raw) = guard.take() {
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw as *mut std::ffi::c_void));
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn acquire_named_app_mutex() {}
+
+#[cfg(not(windows))]
+fn release_named_app_mutex() {}
+
+#[cfg(windows)]
+fn is_windows_11() -> bool {
+    #[repr(C)]
+    struct OsVersionInfoExW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+        w_service_pack_major: u16,
+        w_service_pack_minor: u16,
+        w_suite_mask: u16,
+        w_product_type: u8,
+        w_reserved: u8,
+    }
+
+    extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfoExW) -> u32;
+    }
+
+    unsafe {
+        let mut info = std::mem::zeroed::<OsVersionInfoExW>();
+        info.dw_os_version_info_size = std::mem::size_of::<OsVersionInfoExW>() as u32;
+        if RtlGetVersion(&mut info) == 0 {
+            return info.dw_build_number >= 22000;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn is_windows_11() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn apply_window_effects(window: &tauri::WebviewWindow, is_dark: bool, high_contrast: bool) {
+    if let Ok(hwnd_raw) = window.hwnd() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+
+        let hwnd = HWND(hwnd_raw.0 as _);
+        let dark: i32 = if is_dark { 1 } else { 0 };
+
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(20),
+                &dark as *const _ as _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(19),
+                &dark as *const _ as _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+
+        if is_windows_11() {
+            let round: u32 = 2;
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(33),
+                    &round as *const _ as _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+
+            let border_color: u32 = if is_dark && high_contrast {
+                0x00A0_A0A0
+            } else if is_dark {
+                0x0033_3333
+            } else {
+                0x00D0_D0D0
+            };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(34),
+                    &border_color as *const _ as _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_window_effects(_window: &tauri::WebviewWindow, _is_dark: bool, _high_contrast: bool) {}
+
+#[cfg(windows)]
+fn apply_native_window_icon(window: &tauri::WebviewWindow) {
+    if let Ok(hwnd_raw) = window.hwnd() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+            LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+        };
+
+        const APP_ICON_RESOURCE_ID: u16 = 32512;
+        let hwnd = HWND(hwnd_raw.0 as _);
+        let res_id = PCWSTR(APP_ICON_RESOURCE_ID as usize as *const u16);
+
+        unsafe {
+            let Ok(module) = GetModuleHandleW(None) else {
+                return;
+            };
+            let hinst: HINSTANCE = module.into();
+
+            let sm_w = match GetSystemMetrics(SM_CXSMICON) {
+                n if n > 0 => n,
+                _ => 16,
+            };
+            let sm_h = match GetSystemMetrics(SM_CYSMICON) {
+                n if n > 0 => n,
+                _ => 16,
+            };
+            let big_w = match GetSystemMetrics(SM_CXICON) {
+                n if n > 0 => n,
+                _ => 32,
+            };
+            let big_h = match GetSystemMetrics(SM_CYICON) {
+                n if n > 0 => n,
+                _ => 32,
+            };
+
+            if let Ok(hicon_sm) = LoadImageW(hinst, res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_SMALL as usize),
+                    LPARAM(hicon_sm.0 as isize),
+                );
+            }
+            if let Ok(hicon_big) = LoadImageW(hinst, res_id, IMAGE_ICON, big_w, big_h, LR_SHARED) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_BIG as usize),
+                    LPARAM(hicon_big.0 as isize),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_native_window_icon(_window: &tauri::WebviewWindow) {}
+
+#[cfg(windows)]
+fn harden_webview(window: &tauri::WebviewWindow, is_dark: bool) {
+    let _ = window.with_webview(move |wv| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Controller2, ICoreWebView2Settings3, COREWEBVIEW2_COLOR,
+        };
+        use windows_core::Interface;
+
+        unsafe {
+            let controller = wv.controller();
+            if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+                let color = if is_dark {
+                    COREWEBVIEW2_COLOR {
+                        A: 255,
+                        R: 25,
+                        G: 25,
+                        B: 25,
+                    }
+                } else {
+                    COREWEBVIEW2_COLOR {
+                        A: 255,
+                        R: 255,
+                        G: 255,
+                        B: 255,
+                    }
+                };
+                let _ = c2.SetDefaultBackgroundColor(color);
+            }
+
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(settings) = core.Settings() {
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    #[cfg(not(debug_assertions))]
+                    let _ = settings.SetAreDevToolsEnabled(false);
+                    let _ = settings.SetIsZoomControlEnabled(false);
+                    if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                        let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn harden_webview(_window: &tauri::WebviewWindow, _is_dark: bool) {}
+
+#[tauri::command]
+fn get_app_version_cmd() -> String {
+    CURRENT_APP_VERSION.to_string()
+}
+
+#[tauri::command]
+fn was_just_updated_cmd() -> bool {
+    JUST_UPDATED.swap(false, Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn get_hub_installed_cmd() -> bool {
+    is_foidy_hub_installed()
+}
+
+#[tauri::command]
+async fn set_autostart_cmd(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || autostart::set_autostart_enabled(enabled))
+        .await
+        .map_err(|e| e.to_string())??;
+    let actual = autostart::is_autostart_enabled();
+    let mut cfg = state.config.lock().await;
+    cfg.autostart = actual;
+    save_config(&cfg)?;
+    Ok(actual)
+}
+
+#[tauri::command]
+async fn check_app_update_cmd() -> Result<AppUpdateInfo, String> {
+    check_app_update().await
+}
+
+#[tauri::command]
+async fn install_app_update_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    is_installer: bool,
+) -> Result<(), String> {
+    let app_for_progress = app.clone();
+    let downloaded_path = download_update_file(&download_url, is_installer, move |ev| {
+        let _ = app_for_progress.emit("app-update-progress", ev);
+    })
+    .await?;
+
+    let _ = state.engine.stop();
+    state.tg_proxy.stop();
+    release_named_app_mutex();
+
+    if let Err(err) = apply_update_and_relaunch(&downloaded_path, is_installer) {
+        acquire_named_app_mutex();
+        return Err(err);
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn window_show(window: tauri::WebviewWindow, _start_minimized: bool) {
+    if !START_HIDDEN_IN_TRAY.load(Ordering::SeqCst) || JUST_UPDATED.load(Ordering::SeqCst) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn update_window_theme(window: tauri::WebviewWindow, is_dark: bool, high_contrast: Option<bool>) {
+    apply_window_effects(&window, is_dark, high_contrast.unwrap_or(false));
+    harden_webview(&window, is_dark);
+}
+
+#[tauri::command]
+fn is_win11_cmd() -> bool {
+    is_windows_11()
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        open::that(&url).map_err(|e| {
+            if is_english() {
+                format!("Failed to open link: {e}")
+            } else {
+                format!("Не удалось открыть ссылку: {e}")
+            }
+        })
+    } else {
+        Err(loc(
+            "Разрешены только HTTP/HTTPS ссылки",
+            "Only HTTP/HTTPS links are allowed",
+        )
+        .to_string())
+    }
+}
+
+#[tauri::command]
+async fn get_hub_sync(state: State<'_, AppState>) -> Result<HubSyncFastPayload, String> {
+    let payload = read_hub_sync_fast();
+    let mut cfg = state.config.lock().await;
+    if cfg.sync_with_hub && payload.hub_installed {
+        let mut lang_changed = false;
+        if let Some(ref t) = payload.theme {
+            cfg.theme = t.clone();
+        }
+        if let Some(ref m) = payload.theme_mode {
+            cfg.theme_mode = m.clone();
+        }
+        if let Some(hc) = payload.high_contrast {
+            cfg.high_contrast = hc;
+        }
+        if let Some(ref l) = payload.language {
+            if cfg.language != *l {
+                cfg.language = l.clone();
+                set_current_language(&cfg.language);
+                lang_changed = true;
+            }
+        }
+        if lang_changed {
+            sync_tray_ui(&state, &cfg);
+        }
+    }
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let actual_autostart = tokio::task::spawn_blocking(autostart::is_autostart_enabled)
+        .await
+        .unwrap_or(false);
+    let mut cfg = state.config.lock().await;
+    let prev_lang = cfg.language.clone();
+    cfg.autostart = actual_autostart;
+    apply_hub_sync(&mut cfg);
+    if cfg.language != prev_lang {
+        sync_tray_ui(&state, &cfg);
+    }
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+async fn save_config_cmd(
+    state: State<'_, AppState>,
+    mut new_config: AppConfig,
+) -> Result<AppConfig, String> {
+    apply_hub_sync(&mut new_config);
+    save_config(&new_config)?;
+    let mut guard = state.config.lock().await;
+    for old_src in &guard.sources {
+        if !new_config.sources.iter().any(|s| s.id == old_src.id) {
+            delete_external_source_cache(&old_src.id);
+        }
+    }
+    let needs_restart = guard.game_filter_enabled != new_config.game_filter_enabled
+        || guard.game_filter_ports != new_config.game_filter_ports
+        || guard.doh_enabled != new_config.doh_enabled
+        || guard.adblock_enabled != new_config.adblock_enabled
+        || engine::config_has_include_cidrs(&guard)
+            != engine::config_has_include_cidrs(&new_config)
+        || engine::config_needs_roblox_udp(&guard)
+            != engine::config_needs_roblox_udp(&new_config);
+    *guard = new_config.clone();
+    refresh_adblock_configured_rules(&state, &guard);
+
+    if state.engine.is_running() {
+        if needs_restart {
+            let _ = state.engine.start(&guard, None);
+        } else {
+            state.engine.hot_reload_config(&guard);
+        }
+    }
+    if guard.tg_proxy_enabled {
+        let _ = state.tg_proxy.start(guard.tg_proxy_port).await;
+    } else {
+        state.tg_proxy.stop();
+    }
+    sync_tray_ui(&state, &guard);
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn reset_config_cmd(state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let defaults = AppConfig::default();
+    let mut guard = state.config.lock().await;
+    let prev_filter_mode = guard.filter_mode;
+    let prev_quic_mode = guard.quic_mode;
+    let prev_doh = guard.doh_enabled;
+    let prev_game_ports = guard.game_filter_ports.clone();
+    let prev_tg_port = guard.tg_proxy_port;
+
+    guard.theme = defaults.theme;
+    guard.theme_mode = defaults.theme_mode;
+    guard.high_contrast = defaults.high_contrast;
+    guard.sync_with_hub = defaults.sync_with_hub;
+    guard.auto_update = defaults.auto_update;
+    guard.auto_start_bypass = defaults.auto_start_bypass;
+    guard.start_minimized = defaults.start_minimized;
+    guard.close_action = defaults.close_action;
+    guard.quic_mode = defaults.quic_mode;
+    guard.doh_enabled = defaults.doh_enabled;
+    guard.doh_provider = defaults.doh_provider;
+    guard.auto_hostlist_enabled = defaults.auto_hostlist_enabled;
+    guard.game_filter_ports = defaults.game_filter_ports;
+    guard.tg_proxy_port = defaults.tg_proxy_port;
+    guard.filter_mode = defaults.filter_mode;
+
+    apply_hub_sync(&mut guard);
+    save_config(&guard)?;
+
+    let needs_engine_restart = prev_filter_mode != guard.filter_mode
+        || prev_quic_mode != guard.quic_mode
+        || prev_doh != guard.doh_enabled
+        || prev_game_ports != guard.game_filter_ports;
+    if state.engine.is_running() {
+        if needs_engine_restart {
+            let _ = state.engine.start(&guard, None);
+        } else {
+            state.engine.hot_reload_config(&guard);
+        }
+    }
+    if guard.tg_proxy_enabled && prev_tg_port != guard.tg_proxy_port {
+        let _ = state.tg_proxy.start(guard.tg_proxy_port).await;
+    }
+    sync_tray_ui(&state, &guard);
+    refresh_adblock_configured_rules(&state, &guard);
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn get_tg_proxy_snapshot_cmd(state: State<'_, AppState>) -> TgProxySnapshot {
+    state.tg_proxy.snapshot()
+}
+
+#[tauri::command]
+fn open_tg_proxy_link_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    let snap = state.tg_proxy.snapshot();
+    let port = if snap.port == 0 { 1080 } else { snap.port };
+    let uri = format!("tg://socks?server=127.0.0.1&port={port}");
+    open::that(&uri).map_err(|e| {
+        if is_english() {
+            format!("Failed to open Telegram Desktop: {e}")
+        } else {
+            format!("Не удалось открыть Telegram Desktop: {e}")
+        }
+    })
+}
+
+#[tauri::command]
+fn get_adblock_rule_count_cmd(state: State<'_, AppState>) -> usize {
+    state.adblock_configured_rules.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn get_engine_snapshot(state: State<'_, AppState>) -> EngineSnapshot {
+    state.engine.snapshot()
+}
+
+#[tauri::command]
+async fn start_bypass(app: AppHandle, state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+    let eng = Arc::clone(&state.engine);
+    let svc = tokio::task::spawn_blocking(move || eng.ensure_service_connected(true))
+        .await
+        .map_err(|e| e.to_string())??;
+    let _ = app.emit("service-status-changed", &svc);
+
+    if !svc.connected && !svc.fallback_elevated {
+        return Err(loc(
+            "Служба Foidy OpenWay не запущена. Подтвердите одноразовую установку службы, чтобы включить обход.",
+            "Foidy OpenWay service is not running. Approve the one-time service setup to enable bypass.",
+        )
+        .to_string());
+    }
+
+    if !check_driver_status().installed {
+        return Err(loc(
+            "Сетевой драйвер ещё устанавливается",
+            "Network driver is still installing",
+        )
+        .to_string());
+    }
+    let cfg = state.config.lock().await.clone();
+    let res = state.engine.start(&cfg, None);
+    sync_tray_ui(&state, &cfg);
+    res
+}
+
+#[tauri::command]
+async fn stop_bypass(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+    let snap = state.engine.stop();
+    let cfg = state.config.lock().await.clone();
+    sync_tray_ui(&state, &cfg);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn get_engine_logs(state: State<'_, AppState>) -> Vec<LogEntry> {
+    state.engine.get_logs()
+}
+
+#[tauri::command]
+fn clear_engine_logs(state: State<'_, AppState>) {
+    state.engine.clear_logs();
+}
+
+#[tauri::command]
+fn get_recent_domains(state: State<'_, AppState>) -> Vec<RecentDomainEntry> {
+    state.engine.get_recent_domains()
+}
+
+#[tauri::command]
+fn clear_recent_domains(state: State<'_, AppState>) {
+    state.engine.clear_recent_domains();
+}
+
+fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> String {
+    let snap = engine.snapshot();
+    let recent = engine.get_recent_domains();
+    let logs = engine.get_logs();
+    let filter_summary = engine.get_filter_summary();
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+
+    let mut out = String::with_capacity(8192);
+    out.push_str("=== Foidy OpenWay Network Diagnostic Report ===\n");
+    out.push_str(&format!("Generated: {now} | App: v{}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!(
+        "Engine: {} | Uptime: {}s | Inspected: {} | Desynced: {} | AdBlock: {}\n",
+        if snap.running { "RUNNING" } else { "STOPPED" },
+        snap.uptime_secs,
+        snap.packets_inspected,
+        snap.packets_desynced,
+        snap.adblock_blocked,
+    ));
+
+    if let Some(strat) = cfg.strategies.iter().find(|s| s.id == cfg.active_strategy_id) {
+        out.push_str(&format!(
+            "Strategy: {} ({}) | method={:?} splits={:?} fooling={:?} repeats={} fake_sni={} dupsid={} syndata={} udp_cutoff={} quic_override={:?}\n",
+            strat.name,
+            strat.id,
+            strat.tcp_method,
+            strat.split_positions,
+            strat.fooling,
+            strat.fake_repeats,
+            strat.fake_sni,
+            strat.dupsid,
+            strat.syndata_enabled,
+            strat.udp_cutoff,
+            strat.quic_override,
+        ));
+    }
+
+    if !filter_summary.is_empty() {
+        out.push_str(&format!("WinDivert Filters: {filter_summary}\n"));
+    }
+    out.push_str(&format!(
+        "Settings: filter_mode={:?} quic_mode={:?} game_filter={} ({}) doh={} ({}) adblock={} auto_hostlist={}\n",
+        cfg.filter_mode,
+        cfg.quic_mode,
+        cfg.game_filter_enabled,
+        cfg.game_filter_ports,
+        cfg.doh_enabled,
+        cfg.doh_provider,
+        cfg.adblock_enabled,
+        cfg.auto_hostlist_enabled,
+    ));
+
+    let enabled_groups: Vec<String> = cfg
+        .site_groups
+        .iter()
+        .filter(|g| g.enabled)
+        .map(|g| {
+            if g.subgroups.is_empty() {
+                format!("{}({})", g.id, g.domains.len())
+            } else {
+                let subs: Vec<String> = g
+                    .subgroups
+                    .iter()
+                    .filter(|s| s.enabled)
+                    .map(|s| format!("{}({}d/{}ip)", s.id, s.domains.len(), s.cidrs.len()))
+                    .collect();
+                format!("{}[{}]", g.id, subs.join(", "))
+            }
+        })
+        .collect();
+    out.push_str(&format!("Active Groups: {}\n", enabled_groups.join(" | ")));
+
+    out.push_str(&format!("\n--- Network Activity ({} entries, newest first) ---\n", recent.len()));
+    if recent.is_empty() {
+        out.push_str("(no entries captured)\n");
+    } else {
+        out.push_str("TIME     | PROTO     | ACTION     | HITS | DOMAIN -> IP:PORT (DETAIL)\n");
+        for item in &recent {
+            let endpoint = if !item.dst_ip.is_empty() && item.dst_port > 0 {
+                format!("{}:{}", item.dst_ip, item.dst_port)
+            } else if !item.dst_ip.is_empty() {
+                item.dst_ip.clone()
+            } else {
+                "-".to_string()
+            };
+            let action = if item.action.is_empty() {
+                if item.desynced { "bypass" } else { "direct" }
+            } else {
+                item.action.as_str()
+            };
+            let detail_part = if item.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", item.detail)
+            };
+            out.push_str(&format!(
+                "{} | {:<9} | {:<10} | {:>4} | {} -> {}{}\n",
+                item.last_seen,
+                item.protocol,
+                action,
+                item.hits,
+                item.domain,
+                endpoint,
+                detail_part,
+            ));
+        }
+    }
+
+    out.push_str(&format!("\n--- Engine Event Log ({} entries) ---\n", logs.len()));
+    if logs.is_empty() {
+        out.push_str("(empty)\n");
+    } else {
+        for entry in &logs {
+            out.push_str(&format!(
+                "[{}] [{}] {}\n",
+                entry.time,
+                entry.level.to_ascii_uppercase(),
+                entry.message,
+            ));
+        }
+    }
+
+    out
+}
+
+#[tauri::command]
+async fn export_network_report_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = state.config.lock().await.clone();
+    Ok(build_network_diagnostic_report(&cfg, &state.engine))
+}
+
+#[tauri::command]
+async fn save_network_report_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = state.config.lock().await.clone();
+    let report = build_network_diagnostic_report(&cfg, &state.engine);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let filename = format!("FoidyOpenWay-network-{stamp}.txt");
+
+    let target_dir = dirs::desktop_dir()
+        .or_else(dirs::document_dir)
+        .unwrap_or_else(crate::ecosystem::get_app_data_dir);
+    let _ = std::fs::create_dir_all(&target_dir);
+    let full_path = target_dir.join(&filename);
+
+    std::fs::write(&full_path, report.as_bytes()).map_err(|e| {
+        if is_english() {
+            format!("Failed to save diagnostic report: {e}")
+        } else {
+            format!("Не удалось сохранить журнал: {e}")
+        }
+    })?;
+
+    Ok(full_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn get_driver_status(state: State<'_, AppState>) -> DriverStatus {
+    state.engine.check_driver_with_service_state()
+}
+
+#[tauri::command]
+async fn ensure_service_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ServiceStatusInfo, String> {
+    let eng = Arc::clone(&state.engine);
+    let svc = tokio::task::spawn_blocking(move || eng.ensure_service_connected(true))
+        .await
+        .map_err(|e| e.to_string())??;
+    let _ = app.emit("service-status-changed", &svc);
+
+    if (svc.connected || svc.fallback_elevated)
+        && !check_driver_status().installed
+        && !state.driver_installing.swap(true, Ordering::SeqCst)
+    {
+        let app_h = app.clone();
+        let eng_ref = Arc::clone(&state.engine);
+        let flag = Arc::clone(&state.driver_installing);
+        tauri::async_runtime::spawn(async move {
+            let _ = app_h.emit(
+                "driver-install-state",
+                DriverInstallEvent {
+                    installing: true,
+                    installed: false,
+                    error: None,
+                },
+            );
+            let res = eng_ref.install_driver().await;
+            flag.store(false, Ordering::SeqCst);
+            match res {
+                Ok(st) => {
+                    let _ = app_h.emit(
+                        "driver-install-state",
+                        DriverInstallEvent {
+                            installing: false,
+                            installed: st.installed,
+                            error: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    let _ = app_h.emit(
+                        "driver-install-state",
+                        DriverInstallEvent {
+                            installing: false,
+                            installed: false,
+                            error: Some(err),
+                        },
+                    );
+                }
+            }
+        });
+    }
+    Ok(svc)
+}
+
+#[tauri::command]
+fn is_driver_installing(state: State<'_, AppState>) -> bool {
+    state.driver_installing.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+async fn install_driver_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DriverStatus, String> {
+    if state.driver_installing.swap(true, Ordering::SeqCst) {
+        return Ok(state.engine.check_driver_with_service_state());
+    }
+    let _ = app.emit(
+        "driver-install-state",
+        DriverInstallEvent {
+            installing: true,
+            installed: false,
+            error: None,
+        },
+    );
+    state.engine.push_log(
+        "info",
+        loc(
+            "Загрузка сетевого драйвера...",
+            "Downloading network driver...",
+        ),
+    );
+    let res = state.engine.install_driver().await;
+    state.driver_installing.store(false, Ordering::SeqCst);
+
+    match res {
+        Ok(status) => {
+            state.engine.push_log(
+                "success",
+                loc(
+                    "Сетевой драйвер успешно установлен",
+                    "Network driver installed successfully",
+                ),
+            );
+            let _ = app.emit(
+                "driver-install-state",
+                DriverInstallEvent {
+                    installing: false,
+                    installed: status.installed,
+                    error: None,
+                },
+            );
+            Ok(status)
+        }
+        Err(err) => {
+            state.engine.push_log("error", &err);
+            let _ = app.emit(
+                "driver-install-state",
+                DriverInstallEvent {
+                    installing: false,
+                    installed: false,
+                    error: Some(err.clone()),
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BulkPreviewResult {
+    valid_count: usize,
+    invalid_count: usize,
+    already_in_list_count: usize,
+    covered_by_groups_count: usize,
+    sample_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BulkAddResult {
+    added: usize,
+    skipped_existing: usize,
+    invalid: usize,
+}
+
+#[cfg(windows)]
+fn read_windows_clipboard_text() -> Option<String> {
+    use std::ffi::c_void;
+
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CLIPBOARD_U16: usize = 4096;
+
+    extern "system" {
+        fn OpenClipboard(hwnd: isize) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn GlobalLock(hmem: *mut c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..4 {
+            if OpenClipboard(0) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !opened {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < MAX_CLIPBOARD_U16 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(handle);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn read_windows_clipboard_text() -> Option<String> {
+    None
+}
+
+#[tauri::command]
+fn read_clipboard_text_cmd() -> Option<String> {
+    read_windows_clipboard_text()
+}
+
+#[tauri::command]
+async fn preview_site_input(
+    state: State<'_, AppState>,
+    raw_input: String,
+    list_kind: Option<SiteListKind>,
+) -> Result<SitePreviewResponse, String> {
+    let info = parse_site_input(&raw_input)?;
+    let kind = list_kind.unwrap_or(SiteListKind::Include);
+    let cfg = state.config.lock().await;
+    let coverage = find_domain_coverage(&cfg, &info.domain, kind);
+    Ok(SitePreviewResponse {
+        domain: info.domain,
+        label: info.label,
+        original_url: info.original_url,
+        related_domains: info.related_domains,
+        coverage,
+    })
+}
+
+#[tauri::command]
+async fn preview_bulk_sites_cmd(
+    state: State<'_, AppState>,
+    raw_input: String,
+    list_kind: SiteListKind,
+) -> Result<BulkPreviewResult, String> {
+    let (items, invalid_count) = parse_bulk_site_inputs(&raw_input);
+    let cfg = state.config.lock().await;
+    let mut already_in_list_count = 0usize;
+    let mut covered_by_groups_count = 0usize;
+    for item in &items {
+        let cov = find_domain_coverage(&cfg, &item.domain, list_kind);
+        if cov.already_in_user_sites {
+            already_in_list_count += 1;
+        } else if cov.covered_by_group.is_some() && cov.covered_group_enabled {
+            covered_by_groups_count += 1;
+        }
+    }
+    let sample_domains = items.iter().take(4).map(|i| i.domain.clone()).collect();
+    Ok(BulkPreviewResult {
+        valid_count: items.len(),
+        invalid_count,
+        already_in_list_count,
+        covered_by_groups_count,
+        sample_domains,
+    })
+}
+
+fn insert_bulk_parsed_sites(
+    cfg: &mut AppConfig,
+    items: Vec<config::ParsedSiteInfo>,
+    list_kind: SiteListKind,
+) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut skipped_existing = 0usize;
+
+    for info in items.into_iter().rev() {
+        if let Some(existing) = cfg
+            .user_sites
+            .iter_mut()
+            .find(|s| s.domain == info.domain && s.list_kind == list_kind)
+        {
+            if !existing.enabled {
+                existing.enabled = true;
+            }
+            skipped_existing += 1;
+            continue;
+        }
+        cfg.user_sites.insert(
+            0,
+            UserSiteEntry {
+                id: format!("site-{}", Uuid::new_v4().simple()),
+                label: info.label,
+                domain: info.domain,
+                original_url: info.original_url,
+                related_domains: info.related_domains,
+                enabled: true,
+                list_kind,
+                tags: Vec::new(),
+                note: String::new(),
+            },
+        );
+        added += 1;
+    }
+
+    (added, skipped_existing)
+}
+
+#[tauri::command]
+async fn add_user_sites_bulk_cmd(
+    state: State<'_, AppState>,
+    raw_input: String,
+    list_kind: SiteListKind,
+) -> Result<BulkAddResult, String> {
+    let (items, invalid) = parse_bulk_site_inputs(&raw_input);
+    if items.is_empty() {
+        return Err(loc(
+            "Не найдено корректных доменов или ссылок",
+            "No valid domains or URLs found",
+        )
+        .to_string());
+    }
+    let mut cfg = state.config.lock().await;
+    let (added, skipped_existing) = insert_bulk_parsed_sites(&mut cfg, items, list_kind);
+    save_config(&cfg)?;
+    refresh_adblock_configured_rules(&state, &cfg);
+    state.engine.hot_reload_config(&cfg);
+    Ok(BulkAddResult {
+        added,
+        skipped_existing,
+        invalid,
+    })
+}
+
+#[tauri::command]
+async fn add_user_site(
+    state: State<'_, AppState>,
+    raw_input: String,
+    custom_label: Option<String>,
+    list_kind: SiteListKind,
+) -> Result<UserSiteEntry, String> {
+    let entry = create_user_site_entry(&raw_input, custom_label.as_deref(), list_kind)?;
+    let mut cfg = state.config.lock().await;
+
+    if let Some(existing) = cfg
+        .user_sites
+        .iter_mut()
+        .find(|s| s.domain == entry.domain && s.list_kind == entry.list_kind)
+    {
+        existing.enabled = true;
+        if let Some(lbl) = custom_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            existing.label = lbl.to_string();
+        }
+        let cloned = existing.clone();
+        save_config(&cfg)?;
+        refresh_adblock_configured_rules(&state, &cfg);
+        state.engine.hot_reload_config(&cfg);
+        return Ok(cloned);
+    }
+
+    cfg.user_sites.insert(0, entry.clone());
+    save_config(&cfg)?;
+    refresh_adblock_configured_rules(&state, &cfg);
+    state.engine.hot_reload_config(&cfg);
+    Ok(entry)
+}
+
+#[tauri::command]
+async fn add_ip_rule(
+    state: State<'_, AppState>,
+    cidr: String,
+    label: String,
+    list_kind: SiteListKind,
+) -> Result<IpRuleEntry, String> {
+    let clean = cidr.trim().to_string();
+    if !is_valid_cidr_string(&clean) {
+        return Err(if is_english() {
+            format!("Invalid IP or CIDR: {clean}")
+        } else {
+            format!("Некорректный IP или CIDR: {clean}")
+        });
+    }
+    let entry = IpRuleEntry {
+        id: format!("ip-{}", Uuid::new_v4().simple()),
+        cidr: clean.clone(),
+        label: if label.trim().is_empty() {
+            clean
+        } else {
+            label.trim().to_string()
+        },
+        enabled: true,
+        list_kind,
+    };
+    let mut cfg = state.config.lock().await;
+    if let Some(existing) = cfg
+        .ip_rules
+        .iter_mut()
+        .find(|r| r.cidr.eq_ignore_ascii_case(&entry.cidr) && r.list_kind == entry.list_kind)
+    {
+        existing.enabled = true;
+        if !label.trim().is_empty() {
+            existing.label = label.trim().to_string();
+        }
+        let cloned = existing.clone();
+        save_config(&cfg)?;
+        state.engine.hot_reload_config(&cfg);
+        return Ok(cloned);
+    }
+    cfg.ip_rules.insert(0, entry.clone());
+    save_config(&cfg)?;
+    state.engine.hot_reload_config(&cfg);
+    Ok(entry)
+}
+
+#[tauri::command]
+fn get_external_source_preview_cmd(source_id: String, limit: Option<usize>) -> Vec<String> {
+    let cap = limit.unwrap_or(80).clamp(1, 500);
+    let cached = load_external_source_cache_arc(&source_id);
+    cached
+        .domains
+        .iter()
+        .chain(cached.cidrs.iter())
+        .take(cap)
+        .cloned()
+        .collect()
+}
+
+#[tauri::command]
+async fn add_and_sync_source(
+    state: State<'_, AppState>,
+    name: String,
+    url: String,
+    list_kind: Option<SiteListKind>,
+    kind: Option<SourceKind>,
+) -> Result<ExternalSource, String> {
+    let clean_url = url.trim().to_string();
+    if clean_url.is_empty() {
+        return Err(loc(
+            "Укажите URL или локальный путь к файлу источника",
+            "Enter a source URL or local file path",
+        )
+        .to_string());
+    }
+    let user_provided_name = !name.trim().is_empty();
+    let clean_name = if user_provided_name {
+        name.trim().to_string()
+    } else {
+        clean_url
+            .trim_matches('"')
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(loc("Источник", "Source"))
+            .to_string()
+    };
+
+    let target_list_kind = list_kind.unwrap_or(match kind {
+        Some(SourceKind::DomainExclude | SourceKind::IpExclude | SourceKind::MixedExclude) => {
+            SiteListKind::Exclude
+        }
+        _ => SiteListKind::Include,
+    });
+    let initial_kind = kind.unwrap_or(match target_list_kind {
+        SiteListKind::Include => SourceKind::DomainInclude,
+        SiteListKind::Exclude => SourceKind::DomainExclude,
+    });
+
+    let mut src = ExternalSource {
+        id: format!("src-{}", Uuid::new_v4().simple()),
+        name: clean_name,
+        url: clean_url,
+        kind: initial_kind,
+        list_kind: Some(target_list_kind),
+        detected_format: None,
+        enabled: true,
+        last_updated: None,
+        item_count: 0,
+        last_error: None,
+        cached_domains: Vec::new(),
+        cached_cidrs: Vec::new(),
+        domain_count: 0,
+        cidr_count: 0,
+        skipped_existing: 0,
+    };
+
+    if let Err(err) = sync_external_source(&mut src, !user_provided_name).await {
+        src.last_error = Some(err.clone());
+        return Err(err);
+    }
+
+    let mut cfg = state.config.lock().await;
+    reconcile_source_against_config(&mut src, &cfg);
+    if src.item_count == 0 {
+        return Err(if is_english() {
+            format!(
+                "All entries from this source ({}) are already covered by built-in groups or your lists",
+                src.skipped_existing
+            )
+        } else {
+            format!(
+                "Все записи из этого источника ({}) уже покрыты встроенными группами или вашими списками",
+                src.skipped_existing
+            )
+        });
+    }
+    save_external_source_cache(&src.id, &src.cached_domains, &src.cached_cidrs);
+    src.cached_domains.clear();
+    src.cached_cidrs.clear();
+    cfg.sources.insert(0, src.clone());
+    save_config(&cfg)?;
+    state.engine.hot_reload_config(&cfg);
+    Ok(src)
+}
+
+#[tauri::command]
+async fn refresh_source_cmd(
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<ExternalSource, String> {
+    let mut src = {
+        let cfg = state.config.lock().await;
+        cfg.sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .cloned()
+            .ok_or_else(|| loc("Источник не найден", "Source not found").to_string())?
+    };
+
+    let sync_res = sync_external_source(&mut src, false).await;
+    if let Err(ref e) = sync_res {
+        src.last_error = Some(e.clone());
+    }
+
+    let mut cfg = state.config.lock().await;
+    if sync_res.is_ok() {
+        reconcile_source_against_config(&mut src, &cfg);
+        save_external_source_cache(&src.id, &src.cached_domains, &src.cached_cidrs);
+        src.cached_domains.clear();
+        src.cached_cidrs.clear();
+    }
+    if let Some(slot) = cfg.sources.iter_mut().find(|s| s.id == source_id) {
+        *slot = src.clone();
+    }
+    save_config(&cfg)?;
+    state.engine.hot_reload_config(&cfg);
+
+    sync_res?;
+    Ok(src)
+}
+
+#[tauri::command]
+async fn probe_services_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<ServiceProbeResult>, String> {
+    let targets: Vec<ProbeTarget> = {
+        let cfg = state.config.lock().await;
+        cfg.probe_targets.clone()
+    };
+    Ok(probe_services(&targets).await)
+}
+
+#[tauri::command]
+async fn run_benchmark_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BenchmarkSummary, String> {
+    if !check_driver_status().installed {
+        return Err(loc(
+            "Сетевой драйвер ещё не установлен",
+            "Network driver is not installed yet",
+        )
+        .to_string());
+    }
+    let mut cfg_copy = state.config.lock().await.clone();
+    let summary = run_strategy_benchmark(&app, Arc::clone(&state.engine), &mut cfg_copy).await?;
+    let mut cfg = state.config.lock().await;
+    *cfg = cfg_copy;
+    save_config(&cfg)?;
+    sync_tray_ui(&state, &cfg);
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn get_hosts_status_cmd() -> Result<HostsStatus, String> {
+    tokio::task::spawn_blocking(inspect_hosts_file)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reset_hosts_to_default_cmd(
+    state: State<'_, AppState>,
+) -> Result<HostsResetResult, String> {
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.reset_hosts())
+        .await
+        .map_err(|e| e.to_string())??;
+    state.engine.push_log(
+        "success",
+        if is_english() {
+            format!(
+                "hosts file reset to default. Backup saved to: {}",
+                res.backup_path
+            )
+        } else {
+            format!(
+                "Файл hosts сброшен на стандартный. Резервная копия сохранена: {}",
+                res.backup_path
+            )
+        },
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+async fn get_vpn_status_cmd() -> Result<VpnStatus, String> {
+    tokio::task::spawn_blocking(detect_active_vpn)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stop_conflicting_dpi_tools_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let eng = Arc::clone(&state.engine);
+    let stopped = tokio::task::spawn_blocking(move || eng.stop_conflicting_dpi_tools())
+        .await
+        .map_err(|e| e.to_string())??;
+    if !stopped.is_empty() {
+        state.engine.push_log(
+            "info",
+            if is_english() {
+                format!("Stopped conflicting tools: {}", stopped.join(", "))
+            } else {
+                format!("Остановлены конфликтующие утилиты: {}", stopped.join(", "))
+            },
+        );
+    }
+    Ok(stopped)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AdBlockPreviewResponse {
+    domain: String,
+    coverage: AdBlockCoverageInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AdBlockBulkAddResult {
+    config: AppConfig,
+    added: usize,
+    skipped_existing: usize,
+    invalid: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AdBlockSourceSyncResult {
+    config: AppConfig,
+    source: AdBlockSource,
+    added_count: usize,
+    skipped_existing: usize,
+}
+
+#[tauri::command]
+async fn preview_adblock_domain_cmd(
+    raw_input: String,
+    allow: bool,
+    state: State<'_, AppState>,
+) -> Result<AdBlockPreviewResponse, String> {
+    let domain = parse_exact_domain(&raw_input)?;
+    let cfg = state.config.lock().await;
+    let coverage = find_adblock_domain_coverage(&cfg, &domain, allow);
+    Ok(AdBlockPreviewResponse { domain, coverage })
+}
+
+#[tauri::command]
+async fn add_adblock_user_rules_cmd(
+    raw_input: String,
+    allow: bool,
+    state: State<'_, AppState>,
+) -> Result<AdBlockBulkAddResult, String> {
+    let (items, invalid) = parse_bulk_exact_domains(&raw_input);
+    if items.is_empty() {
+        return Err(loc(
+            "Введите корректный домен (например, ads.example.com)",
+            "Enter a valid domain (e.g. ads.example.com)",
+        )
+        .to_string());
+    }
+
+    let mut cfg = state.config.lock().await;
+    let mut added = 0usize;
+    let mut skipped_existing = 0usize;
+    let mut rejected_protected = 0usize;
+
+    for domain in items {
+        if !allow && engine::matcher::is_protected_update_domain(&domain) {
+            rejected_protected += 1;
+            continue;
+        }
+        let cov = find_adblock_domain_coverage(&cfg, &domain, allow);
+        if cov.already_in_user_rules
+            || (!allow && (cov.covered_by_group.is_some() || cov.covered_by_source.is_some()))
+        {
+            skipped_existing += 1;
+            continue;
+        }
+        cfg.adblock_user_rules.insert(
+            0,
+            AdBlockUserRule {
+                id: format!("ab-rule-{}", Uuid::new_v4().simple()),
+                domain,
+                enabled: true,
+                allow,
+            },
+        );
+        added += 1;
+    }
+
+    if added == 0 && skipped_existing == 0 && rejected_protected > 0 {
+        return Err(loc(
+            "Домены обновлений Foidy OpenWay защищены и не могут быть заблокированы",
+            "Foidy OpenWay update domains are protected and cannot be blocked",
+        )
+        .to_string());
+    }
+
+    if added > 0 {
+        save_config(&cfg)?;
+        refresh_adblock_configured_rules(&state, &cfg);
+        if state.engine.is_running() {
+            state.engine.hot_reload_config(&cfg);
+        }
+    }
+
+    Ok(AdBlockBulkAddResult {
+        config: cfg.clone(),
+        added,
+        skipped_existing,
+        invalid,
+    })
+}
+
+#[tauri::command]
+async fn add_and_sync_adblock_source_cmd(
+    name: String,
+    url: String,
+    state: State<'_, AppState>,
+) -> Result<AdBlockSourceSyncResult, String> {
+    let clean_url = url.trim().to_string();
+    if clean_url.is_empty() {
+        return Err(loc(
+            "Укажите ссылку на список антирекламы",
+            "Enter a filter list URL or file path",
+        )
+        .to_string());
+    }
+
+    let cfg_snapshot = state.config.lock().await.clone();
+    if cfg_snapshot
+        .adblock_sources
+        .iter()
+        .any(|s| s.url.eq_ignore_ascii_case(&clean_url))
+    {
+        return Err(loc(
+            "Этот источник антирекламы уже подключён",
+            "This filter list is already connected",
+        )
+        .to_string());
+    }
+
+    let clean_name = if name.trim().is_empty() {
+        clean_url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(loc("Внешняя база", "External Filter List"))
+            .to_string()
+    } else {
+        name.trim().to_string()
+    };
+
+    let mut src = AdBlockSource {
+        id: format!("ab-src-{}", Uuid::new_v4().simple()),
+        name: clean_name,
+        url: clean_url,
+        enabled: true,
+        last_updated: None,
+        item_count: 0,
+        last_error: None,
+        cached_domains: Vec::new(),
+        skipped_existing: 0,
+    };
+
+    let added_count = sync_adblock_source(&mut src, &cfg_snapshot).await?;
+    let skipped_existing = src.skipped_existing;
+
+    let mut cfg = state.config.lock().await;
+    cfg.adblock_sources.push(src.clone());
+    save_config(&cfg)?;
+    refresh_adblock_configured_rules(&state, &cfg);
+    if state.engine.is_running() {
+        state.engine.hot_reload_config(&cfg);
+    }
+
+    Ok(AdBlockSourceSyncResult {
+        config: cfg.clone(),
+        source: src,
+        added_count,
+        skipped_existing,
+    })
+}
+
+#[tauri::command]
+async fn refresh_adblock_source_cmd(
+    source_id: String,
+    state: State<'_, AppState>,
+) -> Result<AdBlockSourceSyncResult, String> {
+    let cfg_snapshot = state.config.lock().await.clone();
+    let mut src = cfg_snapshot
+        .adblock_sources
+        .iter()
+        .find(|s| s.id == source_id)
+        .cloned()
+        .ok_or_else(|| {
+            loc(
+                "Источник антирекламы не найден",
+                "Filter list not found",
+            )
+            .to_string()
+        })?;
+
+    let added_count = sync_adblock_source(&mut src, &cfg_snapshot).await?;
+    let skipped_existing = src.skipped_existing;
+
+    let mut cfg = state.config.lock().await;
+    if let Some(target) = cfg.adblock_sources.iter_mut().find(|s| s.id == source_id) {
+        *target = src.clone();
+    }
+    save_config(&cfg)?;
+    refresh_adblock_configured_rules(&state, &cfg);
+    if state.engine.is_running() {
+        state.engine.hot_reload_config(&cfg);
+    }
+
+    Ok(AdBlockSourceSyncResult {
+        config: cfg.clone(),
+        source: src,
+        added_count,
+        skipped_existing,
+    })
+}
+
+#[tauri::command]
+async fn remove_adblock_source_cmd(
+    source_id: String,
+    state: State<'_, AppState>,
+) -> Result<AppConfig, String> {
+    delete_adblock_source_cache(&source_id);
+    let mut cfg = state.config.lock().await;
+    cfg.adblock_sources.retain(|s| s.id != source_id);
+    save_config(&cfg)?;
+    refresh_adblock_configured_rules(&state, &cfg);
+    if state.engine.is_running() {
+        state.engine.hot_reload_config(&cfg);
+    }
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+async fn run_diagnostics_cmd(state: State<'_, AppState>) -> Result<DiagnosticsReport, String> {
+    let eng = Arc::clone(&state.engine);
+    let doh_enabled = state.config.lock().await.doh_enabled;
+    tokio::task::spawn_blocking(move || {
+        let svc = eng.service_status();
+        let running = eng.is_running();
+        run_diagnostics(running, doh_enabled, &svc)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn emergency_reset_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let eng = Arc::clone(&state.engine);
+    let msg = tokio::task::spawn_blocking(move || eng.emergency_reset_driver())
+        .await
+        .map_err(|e| e.to_string())??;
+    let cfg = state.config.lock().await.clone();
+    sync_tray_ui(&state, &cfg);
+    Ok(msg)
+}
+
+#[cfg(windows)]
+fn wait_for_parent_pid_exit_if_requested() {
+    let pid_opt = std::env::args().find_map(|arg| {
+        arg.strip_prefix("--wait-pid=")
+            .and_then(|s| s.parse::<u32>().ok())
+    });
+    let Some(pid) = pid_opt else {
+        return;
+    };
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, 5_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_parent_pid_exit_if_requested() {}
+
+#[cfg(windows)]
+mod win_shutdown {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, PostQuitMessage, SetWindowLongPtrW, GWLP_WNDPROC, WM_ENDSESSION,
+        WM_QUERYENDSESSION,
+    };
+
+    use crate::service::EngineBridge;
+    use crate::tg_proxy::TgProxyManager;
+
+    struct CleanupTargets {
+        engine: Arc<EngineBridge>,
+        tg_proxy: Arc<TgProxyManager>,
+    }
+
+    static TARGETS: OnceLock<CleanupTargets> = OnceLock::new();
+    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn shutdown_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_QUERYENDSESSION || msg == WM_ENDSESSION {
+            if let Some(t) = TARGETS.get() {
+                let _ = t.engine.stop();
+                t.tg_proxy.stop();
+            }
+            if msg == WM_QUERYENDSESSION {
+                return LRESULT(1);
+            }
+            if wparam.0 != 0 {
+                crate::release_named_app_mutex();
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+        }
+        let orig = ORIG_WNDPROC.load(Ordering::Acquire);
+        if orig != 0 {
+            let proc_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(orig);
+            CallWindowProcW(Some(proc_fn), hwnd, msg, wparam, lparam)
+        } else {
+            LRESULT(0)
+        }
+    }
+
+    pub fn install_hook(
+        window: &tauri::WebviewWindow,
+        engine: Arc<EngineBridge>,
+        tg_proxy: Arc<TgProxyManager>,
+    ) {
+        let _ = TARGETS.set(CleanupTargets { engine, tg_proxy });
+        if let Ok(hwnd_raw) = window.hwnd() {
+            let hwnd = HWND(hwnd_raw.0 as _);
+            unsafe {
+                let prev = SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_WNDPROC,
+                    shutdown_wndproc as *const () as isize,
+                );
+                if prev != 0 {
+                    ORIG_WNDPROC.store(prev, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--service") {
+        if let Err(e) = service::run_windows_service() {
+            eprintln!("Foidy OpenWay service error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().any(|a| a == "--install-service") {
+        match service::install_and_start_service() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("Foidy OpenWay service install error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if std::env::args().any(|a| a == "--uninstall-service") {
+        let _ = service::uninstall_service();
+        std::process::exit(0);
+    }
+
+    wait_for_parent_pid_exit_if_requested();
+
+    let launched_updated_arg = std::env::args().any(|a| a == "--updated");
+    if launched_updated_arg {
+        JUST_UPDATED.store(true, Ordering::SeqCst);
+    }
+
+    let launched_minimized_arg =
+        std::env::args().any(|a| a == "--minimized" || a == "--autostart");
+    let initial_cfg = load_config();
+    let minimize_to_tray_enabled = initial_cfg.close_action == CloseAction::MinimizeToTray;
+    let start_in_tray = !launched_updated_arg
+        && minimize_to_tray_enabled
+        && (launched_minimized_arg || initial_cfg.start_minimized);
+    START_HIDDEN_IN_TRAY.store(start_in_tray, Ordering::SeqCst);
+
+    let engine = Arc::new(EngineBridge::new());
+    let initial_svc = engine
+        .ensure_service_connected(false)
+        .unwrap_or_else(|_| engine.service_status());
+    let service_ready_init = initial_svc.connected || initial_svc.fallback_elevated;
+
+    let tg_proxy = Arc::new(TgProxyManager::new());
+    let driver_installing = Arc::new(AtomicBool::new(false));
+    let driver_already_installed = check_driver_status().installed;
+
+    if service_ready_init
+        && initial_cfg.auto_start_bypass
+        && initial_cfg.first_run_tuned
+        && driver_already_installed
+    {
+        if let Err(err) = engine.start(&initial_cfg, None) {
+            engine.push_log(
+                "warn",
+                if is_english() {
+                    format!("Auto-start bypass failed: {err}")
+                } else {
+                    format!("Автозапуск обхода не выполнен: {err}")
+                },
+            );
+        }
+    }
+
+    let initial_ab_rules = engine::matcher::AdBlockMatcher::count_configured_rules(&initial_cfg);
+    let app_state = AppState {
+        config: Mutex::new(initial_cfg.clone()),
+        engine: Arc::clone(&engine),
+        tg_proxy: Arc::clone(&tg_proxy),
+        driver_installing: Arc::clone(&driver_installing),
+        adblock_configured_rules: AtomicUsize::new(initial_ab_rules),
+        tray: std::sync::Mutex::new(None),
+    };
+
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
+        .manage(app_state)
+        .setup(move |app| {
+            acquire_named_app_mutex();
+            std::thread::spawn(autostart::refresh_autostart_path_if_enabled);
+
+            let is_dark = initial_cfg.theme_mode != "light";
+            let is_hc = initial_cfg.high_contrast;
+            if let Some(window) = app.get_webview_window("main") {
+                apply_window_effects(&window, is_dark, is_hc);
+                apply_native_window_icon(&window);
+                harden_webview(&window, is_dark);
+                #[cfg(windows)]
+                win_shutdown::install_hook(&window, Arc::clone(&engine), Arc::clone(&tg_proxy));
+
+                if start_in_tray {
+                    let _ = window.hide();
+                }
+
+                let app_handle_close = app.handle().clone();
+                window.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        let close_action = app_handle_close
+                            .try_state::<AppState>()
+                            .and_then(|s| s.config.try_lock().ok().map(|c| c.close_action))
+                            .unwrap_or(CloseAction::MinimizeToTray);
+
+                        if close_action == CloseAction::MinimizeToTray {
+                            api.prevent_close();
+                            if let Some(w) = app_handle_close.get_webview_window("main") {
+                                let _ = w.hide();
+                            }
+                        } else if let Some(st) = app_handle_close.try_state::<AppState>() {
+                            let _ = st.engine.stop();
+                            st.tg_proxy.stop();
+                        }
+                    }
+                });
+            }
+
+            if initial_cfg.tg_proxy_enabled {
+                let tg_ref = Arc::clone(&tg_proxy);
+                let engine_log = Arc::clone(&engine);
+                let tg_port = initial_cfg.tg_proxy_port;
+                tauri::async_runtime::spawn(async move {
+                    match tg_ref.start(tg_port).await {
+                        Ok(s) => engine_log.push_log(
+                            "success",
+                            if is_english() {
+                                format!(
+                                    "Local Telegram Desktop proxy started on 127.0.0.1:{}",
+                                    s.port
+                                )
+                            } else {
+                                format!(
+                                    "Локальный прокси для Telegram Desktop запущен на 127.0.0.1:{}",
+                                    s.port
+                                )
+                            },
+                        ),
+                        Err(e) => engine_log.push_log("warn", e),
+                    }
+                });
+            }
+
+            if !service_ready_init && !initial_svc.installed && !start_in_tray {
+                let app_handle = app.handle().clone();
+                let engine_ref = Arc::clone(&engine);
+                let installing_flag = Arc::clone(&driver_installing);
+                let auto_start = initial_cfg.auto_start_bypass && initial_cfg.first_run_tuned;
+
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    let eng_clone = Arc::clone(&engine_ref);
+                    if let Ok(Ok(svc)) =
+                        tokio::task::spawn_blocking(move || eng_clone.ensure_service_connected(true))
+                            .await
+                    {
+                        let _ = app_handle.emit("service-status-changed", &svc);
+                        if svc.connected || svc.fallback_elevated {
+                            if !check_driver_status().installed
+                                && !installing_flag.swap(true, Ordering::SeqCst)
+                            {
+                                let _ = app_handle.emit(
+                                    "driver-install-state",
+                                    DriverInstallEvent {
+                                        installing: true,
+                                        installed: false,
+                                        error: None,
+                                    },
+                                );
+                                let res = engine_ref.install_driver().await;
+                                installing_flag.store(false, Ordering::SeqCst);
+                                if let Ok(st) = res {
+                                    let _ = app_handle.emit(
+                                        "driver-install-state",
+                                        DriverInstallEvent {
+                                            installing: false,
+                                            installed: st.installed,
+                                            error: None,
+                                        },
+                                    );
+                                }
+                            }
+                            if auto_start
+                                && check_driver_status().installed
+                                && !engine_ref.is_running()
+                            {
+                                if let Some(st) = app_handle.try_state::<AppState>() {
+                                    let cfg = st.config.lock().await.clone();
+                                    let _ = engine_ref.start(&cfg, None);
+                                    sync_tray_ui(&st, &cfg);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            if service_ready_init && !driver_already_installed {
+                let app_handle = app.handle().clone();
+                let installing_flag = Arc::clone(&driver_installing);
+                let engine_ref = Arc::clone(&engine);
+                let auto_start = initial_cfg.auto_start_bypass;
+
+                installing_flag.store(true, Ordering::SeqCst);
+                tauri::async_runtime::spawn(async move {
+                    let _ = app_handle.emit(
+                        "driver-install-state",
+                        DriverInstallEvent {
+                            installing: true,
+                            installed: false,
+                            error: None,
+                        },
+                    );
+                    engine_ref.push_log(
+                        "info",
+                        loc(
+                            "Первый запуск: автоматическая установка сетевого драйвера...",
+                            "First launch: installing network driver automatically...",
+                        ),
+                    );
+
+                    match engine_ref.install_driver().await {
+                        Ok(status) => {
+                            installing_flag.store(false, Ordering::SeqCst);
+                            engine_ref.push_log(
+                                "success",
+                                loc(
+                                    "Сетевой драйвер автоматически установлен",
+                                    "Network driver installed automatically",
+                                ),
+                            );
+                            if auto_start && status.installed {
+                                if let Some(st) = app_handle.try_state::<AppState>() {
+                                    let cfg = st.config.lock().await.clone();
+                                    let _ = engine_ref.start(&cfg, None);
+                                    sync_tray_ui(&st, &cfg);
+                                }
+                            }
+                            let _ = app_handle.emit(
+                                "driver-install-state",
+                                DriverInstallEvent {
+                                    installing: false,
+                                    installed: status.installed,
+                                    error: None,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            installing_flag.store(false, Ordering::SeqCst);
+                            engine_ref.push_log("error", &err);
+                            let _ = app_handle.emit(
+                                "driver-install-state",
+                                DriverInstallEvent {
+                                    installing: false,
+                                    installed: false,
+                                    error: Some(err),
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+
+            let bypass_active_init = engine.is_running();
+            let init_labels = tray_labels(bypass_active_init, initial_cfg.language == "en");
+            let status_item = MenuItem::with_id(
+                app,
+                "tray_status",
+                init_labels.status,
+                false,
+                None::<&str>,
+            )?;
+            let sep_top = PredefinedMenuItem::separator(app)?;
+            let open_item =
+                MenuItem::with_id(app, "open", init_labels.open, true, None::<&str>)?;
+            let toggle_bypass_item = MenuItem::with_id(
+                app,
+                "toggle_bypass",
+                init_labels.toggle_bypass,
+                true,
+                None::<&str>,
+            )?;
+            let game_filter_item = CheckMenuItem::with_id(
+                app,
+                "toggle_game_filter",
+                init_labels.game_filter,
+                true,
+                initial_cfg.game_filter_enabled,
+                None::<&str>,
+            )?;
+            let tg_proxy_item = CheckMenuItem::with_id(
+                app,
+                "toggle_tg_proxy",
+                init_labels.tg_proxy,
+                true,
+                initial_cfg.tg_proxy_enabled,
+                None::<&str>,
+            )?;
+            let sep_bottom = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", init_labels.quit, true, None::<&str>)?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &status_item,
+                    &sep_top,
+                    &open_item,
+                    &toggle_bypass_item,
+                    &game_filter_item,
+                    &tg_proxy_item,
+                    &sep_bottom,
+                    &quit_item,
+                ],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .tooltip(init_labels.tooltip)
+                .on_menu_event(|app, ev| match ev.id.as_ref() {
+                    "open" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "toggle_bypass" => {
+                        if !check_driver_status().installed {
+                            return;
+                        }
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = app_handle.try_state::<AppState>() {
+                                let cfg = st.config.lock().await.clone();
+                                if st.engine.is_running() {
+                                    let _ = st.engine.stop();
+                                } else {
+                                    let _ = st.engine.start(&cfg, None);
+                                }
+                                sync_tray_ui(&st, &cfg);
+                                let _ = app_handle.emit("tray-state-changed", ());
+                            }
+                        });
+                    }
+                    "toggle_game_filter" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = app_handle.try_state::<AppState>() {
+                                let mut cfg = st.config.lock().await;
+                                cfg.game_filter_enabled = !cfg.game_filter_enabled;
+                                let _ = save_config(&cfg);
+                                if st.engine.is_running() {
+                                    let _ = st.engine.start(&cfg, None);
+                                }
+                                sync_tray_ui(&st, &cfg);
+                                let _ = app_handle.emit("tray-state-changed", ());
+                            }
+                        });
+                    }
+                    "toggle_tg_proxy" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = app_handle.try_state::<AppState>() {
+                                let mut cfg = st.config.lock().await;
+                                cfg.tg_proxy_enabled = !cfg.tg_proxy_enabled;
+                                let _ = save_config(&cfg);
+                                if cfg.tg_proxy_enabled {
+                                    let _ = st.tg_proxy.start(cfg.tg_proxy_port).await;
+                                } else {
+                                    st.tg_proxy.stop();
+                                }
+                                sync_tray_ui(&st, &cfg);
+                                let _ = app_handle.emit("tray-state-changed", ());
+                            }
+                        });
+                    }
+                    "quit" => {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            let _ = st.engine.stop();
+                            st.tg_proxy.stop();
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("main") {
+                            if w.is_visible().unwrap_or(false) {
+                                let _ = w.hide();
+                            } else {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let tray_icon = tray_builder.build(app)?;
+            if let Some(st) = app.try_state::<AppState>() {
+                if let Ok(mut guard) = st.tray.lock() {
+                    *guard = Some(TrayHandles {
+                        status_item,
+                        open_item,
+                        toggle_bypass_item,
+                        game_filter_item,
+                        tg_proxy_item,
+                        quit_item,
+                        tray_icon,
+                    });
+                }
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_version_cmd,
+            was_just_updated_cmd,
+            get_hub_installed_cmd,
+            set_autostart_cmd,
+            check_app_update_cmd,
+            install_app_update_cmd,
+            window_show,
+            update_window_theme,
+            is_win11_cmd,
+            open_external_url,
+            get_hub_sync,
+            get_config,
+            save_config_cmd,
+            reset_config_cmd,
+            get_engine_snapshot,
+            get_adblock_rule_count_cmd,
+            get_tg_proxy_snapshot_cmd,
+            open_tg_proxy_link_cmd,
+            start_bypass,
+            stop_bypass,
+            get_engine_logs,
+            clear_engine_logs,
+            get_recent_domains,
+            clear_recent_domains,
+            export_network_report_cmd,
+            save_network_report_cmd,
+            get_driver_status,
+            ensure_service_cmd,
+            is_driver_installing,
+            install_driver_cmd,
+            preview_site_input,
+            preview_bulk_sites_cmd,
+            add_user_site,
+            add_user_sites_bulk_cmd,
+            read_clipboard_text_cmd,
+            add_ip_rule,
+            get_external_source_preview_cmd,
+            add_and_sync_source,
+            refresh_source_cmd,
+            probe_services_cmd,
+            run_benchmark_cmd,
+            get_hosts_status_cmd,
+            reset_hosts_to_default_cmd,
+            get_vpn_status_cmd,
+            stop_conflicting_dpi_tools_cmd,
+            preview_adblock_domain_cmd,
+            add_adblock_user_rules_cmd,
+            add_and_sync_adblock_source_cmd,
+            refresh_adblock_source_cmd,
+            remove_adblock_source_cmd,
+            run_diagnostics_cmd,
+            emergency_reset_cmd,
+        ]);
+
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if let tauri::RunEvent::Exit = event {
+                    if let Some(st) = app_handle.try_state::<AppState>() {
+                        let _ = st.engine.stop();
+                        st.tg_proxy.stop();
+                    }
+                    release_named_app_mutex();
+                }
+            });
+        }
+        Err(e) => {
+            eprintln!("Foidy OpenWay startup error: {e}");
+        }
+    }
+}

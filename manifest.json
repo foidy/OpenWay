@@ -1,0 +1,22 @@
+{
+  "id": "openway",
+  "name": "Foidy OpenWay",
+  "icon": "icon.ico",
+  "version": "1.0.0",
+  "category": {
+    "ru": "Инструменты",
+    "en": "Tools"
+  },
+  "exe": "FoidyOpenWay.exe",
+  "github_repo": "foidy/OpenWay",
+  "install_type": "installer",
+  "installer_asset": "FoidyOpenWay_Setup.exe",
+  "description": {
+    "ru": "Стабильный доступ к веб-сервисам и играм при фильтрации (DPI): автоподбор, антиреклама, DNS и прокси Telegram",
+    "en": "Stable access to web services and games under DPI filtering: ISP auto-tuning, adblocker, DNS, and Telegram proxy"
+  },
+  "requires_admin": false,
+  "author": "foidy",
+  "min_hub_version": "1.0.0",
+  "url": "https://github.com/foidy/OpenWay"
+}
