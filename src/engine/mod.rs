@@ -9,6 +9,7 @@ pub mod quic;
 pub mod windivert_ffi;
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -30,18 +31,19 @@ use crate::engine::desync::{
     apply_udp_desync_into, DesyncArena, PrebuiltFakes, TlsRecShift, UdpDesyncKind,
 };
 use crate::engine::doh::{
-    build_adblock_dns_reply, build_dns_query, build_doh_client, build_empty_dns_reply,
-    build_telegram_smart_dns_reply, extract_dns_ips_and_min_ttl, parse_dns_query, patch_dns_txid,
-    query_doh_upstream_with_provider, DohCache, DohCircuitBreaker, DNS_TYPE_A, DNS_TYPE_AAAA,
-    DNS_TYPE_HTTPS, PREWARM_DOH_DOMAINS,
+    build_adblock_dns_reply_into, build_dns_query, build_doh_client, build_empty_dns_reply_into,
+    build_telegram_smart_dns_reply_into, extract_dns_ips_and_min_ttl, parse_dns_query_into,
+    patch_dns_txid_in_place, query_doh_upstream_with_provider, DohCache, DohCircuitBreaker,
+    DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_HTTPS, PREWARM_DOH_DOMAINS,
 };
 use crate::engine::fast_hash::{FastHashMap, FastHashSet};
 use crate::engine::hop_cache::HopCache;
 use crate::engine::matcher::{parse_port_ranges, AdBlockMatcher, TrafficMatcher};
 use crate::engine::packet::{
-    build_icmp_port_unreachable, build_udp_packet_into, build_udp_reply_packet, parse_packet,
-    rewrite_tcp_ack_and_sack_in_place, rewrite_tcp_seq_in_place, ParsedPacket, TransportKind,
-    TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN,
+    build_icmp_port_unreachable_into, build_udp_packet_into, build_udp_reply_packet,
+    build_udp_reply_packet_into, parse_packet, rewrite_tcp_ack_and_sack_in_place,
+    rewrite_tcp_seq_in_place, ParsedPacket, TransportKind, TCP_FLAG_ACK, TCP_FLAG_RST,
+    TCP_FLAG_SYN,
 };
 use crate::engine::proto::{
     is_discord_or_stun_udp, is_quic_initial, is_tls_client_hello_start, parse_http_request,
@@ -299,11 +301,52 @@ fn pq_needs_more_segments(
     buffered_segments < PQ_MAX_SEGMENTS && accumulated_payload_len < expected_total_len
 }
 
+struct PqBufferPool {
+    free: Vec<Vec<u8>>,
+}
+
+impl PqBufferPool {
+    const MAX_POOLED: usize = 16;
+    const BUF_CAP: usize = 1600;
+
+    fn new() -> Self {
+        Self {
+            free: Vec::with_capacity(Self::MAX_POOLED),
+        }
+    }
+
+    #[inline]
+    fn alloc_from(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut buf = self
+            .free
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(Self::BUF_CAP.max(data.len())));
+        buf.clear();
+        buf.extend_from_slice(data);
+        buf
+    }
+
+    #[inline]
+    fn recycle_assembly(&mut self, mut assembly: PendingPqAssembly) {
+        for seg in assembly.segments.drain(..) {
+            if self.free.len() < Self::MAX_POOLED && seg.bytes.capacity() <= 4096 {
+                self.free.push(seg.bytes);
+            }
+        }
+    }
+}
+
+#[inline]
+fn format_ip_into(ip: IpAddr, buf: &mut String) -> &str {
+    buf.clear();
+    let _ = write!(buf, "{ip}");
+    buf.as_str()
+}
+
 struct DohJob {
     orig_pkt: Vec<u8>,
     orig_addr: WinDivertAddress,
     parsed: ParsedPacket,
-    wire_query: Vec<u8>,
     qname: String,
     qtype: u16,
     txid: [u8; 2],
@@ -1254,9 +1297,11 @@ impl EngineManager {
                             let _permit = permit;
                             let now_hms = Local::now().format("%H:%M:%S").to_string();
 
-                            if let Some(resp_bytes) = query_doh_upstream_with_provider(
+                            let wire_query = &job.orig_pkt
+                                [job.parsed.payload_offset..job.parsed.payload_offset + job.parsed.payload_len];
+                            if let Some(mut resp_bytes) = query_doh_upstream_with_provider(
                                 &client_c,
-                                &job.wire_query,
+                                wire_query,
                                 &job.doh_provider,
                             )
                             .await
@@ -1286,9 +1331,9 @@ impl EngineManager {
                                         ttl_secs,
                                     );
                                 }
-                                let patched = patch_dns_txid(&resp_bytes, job.txid);
+                                patch_dns_txid_in_place(&mut resp_bytes, job.txid);
                                 if let Some(mut reply_pkt) =
-                                    build_udp_reply_packet(&job.orig_pkt, &job.parsed, &patched)
+                                    build_udp_reply_packet(&job.orig_pkt, &job.parsed, &resp_bytes)
                                 {
                                     let mut reply_addr = job.orig_addr;
                                     reply_addr.set_outbound(false);
@@ -1835,9 +1880,10 @@ impl DynamicFilterPlan {
             let cf_sub_enabled = cfg.site_groups.iter().any(|g| {
                 g.enabled
                     && g.list_kind == SiteListKind::Include
-                    && g.subgroups
-                        .iter()
-                        .any(|s| s.enabled && s.id == "sub-cloudflare")
+                    && (g.id == "grp-cloudflare"
+                        || g.subgroups
+                            .iter()
+                            .any(|s| s.enabled && s.id == "sub-cloudflare"))
             });
             let has_cf_ip_source = cfg.ip_rules.iter().any(|r| {
                 r.enabled && r.list_kind == SiteListKind::Include
@@ -2280,9 +2326,12 @@ fn outbound_tcp_loop(
 
     let mut established_tcp_flows: FastHashMap<(IpAddr, u16, u16), u8> = FastHashMap::default();
     let mut pending_pq: FastHashMap<(IpAddr, u16, u16), PendingPqAssembly> = FastHashMap::default();
+    let mut pq_pool = PqBufferPool::new();
+    let mut expired_pq_keys: Vec<(IpAddr, u16, u16)> = Vec::with_capacity(16);
     let mut syndata_attempted: FastHashSet<(IpAddr, u16)> = FastHashSet::default();
     let mut clean_ru_ips = CleanRuIpCache::new();
     let mut boundary_scratch: Vec<u8> = Vec::with_capacity(640);
+    let mut dst_ip_buf = String::with_capacity(48);
     let mut time_cache = TimeCache::new();
 
     let mut local_gen: u64 = 0;
@@ -2309,24 +2358,27 @@ fn outbound_tcp_loop(
             if !closed.is_empty() {
                 for key in closed.drain(..) {
                     established_tcp_flows.remove(&key);
-                    pending_pq.remove(&key);
+                    if let Some(assembly) = pending_pq.remove(&key) {
+                        pq_pool.recycle_assembly(assembly);
+                    }
                 }
             }
         }
 
         if !pending_pq.is_empty() {
             let now = Instant::now();
-            let mut expired_keys = Vec::new();
+            expired_pq_keys.clear();
             for (k, v) in &pending_pq {
                 if now.duration_since(v.created_at) >= PQ_PENDING_TTL {
-                    expired_keys.push(*k);
+                    expired_pq_keys.push(*k);
                 }
             }
-            for k in expired_keys {
+            for k in expired_pq_keys.drain(..) {
                 if let Some(assembly) = pending_pq.remove(&k) {
                     for seg in &assembly.segments {
                         let _ = api.send(handle, &seg.bytes, &seg.addr);
                     }
+                    pq_pool.recycle_assembly(assembly);
                 }
             }
         }
@@ -2495,7 +2547,7 @@ fn outbound_tcp_loop(
                                         )
                                     {
                                         assembly.segments.push(BufferedPqPacket {
-                                            bytes: pkt.to_vec(),
+                                            bytes: pq_pool.alloc_from(pkt),
                                             addr,
                                             parsed,
                                         });
@@ -2523,13 +2575,14 @@ fn outbound_tcp_loop(
                                                 parsed.dst_ip,
                                                 domain,
                                             );
-                                            let dst_ip_str = parsed.dst_ip.to_string();
+                                            let dst_ip_str =
+                                                format_ip_into(parsed.dst_ip, &mut dst_ip_buf);
                                             record_recent_domain(
                                                 &recent_domains,
                                                 domain,
                                                 "TLS",
                                                 should,
-                                                &dst_ip_str,
+                                                dst_ip_str,
                                                 dst_port,
                                                 if should { "bypass" } else { "direct" },
                                                 "pq_tls",
@@ -2638,12 +2691,14 @@ fn outbound_tcp_loop(
                                                 passthrough_addrs.push(seg.addr);
                                             }
                                         }
+                                        pq_pool.recycle_assembly(assembly);
                                     }
                                 } else {
                                     for seg in &assembly.segments {
                                         passthrough_buf.extend_from_slice(&seg.bytes);
                                         passthrough_addrs.push(seg.addr);
                                     }
+                                    pq_pool.recycle_assembly(assembly);
                                 }
                             }
 
@@ -2684,12 +2739,13 @@ fn outbound_tcp_loop(
                                                                     &seg.addr,
                                                                 );
                                                             }
+                                                            pq_pool.recycle_assembly(old);
                                                         }
                                                     }
                                                     let mut segs =
                                                         Vec::with_capacity(PQ_MAX_SEGMENTS);
                                                     segs.push(BufferedPqPacket {
-                                                        bytes: pkt.to_vec(),
+                                                        bytes: pq_pool.alloc_from(pkt),
                                                         addr,
                                                         parsed,
                                                     });
@@ -2759,13 +2815,14 @@ fn outbound_tcp_loop(
                                                     domain,
                                                 );
 
-                                                let dst_ip_str = parsed.dst_ip.to_string();
+                                                let dst_ip_str =
+                                                    format_ip_into(parsed.dst_ip, &mut dst_ip_buf);
                                                 record_recent_domain(
                                                     &recent_domains,
                                                     domain,
                                                     proto_name,
                                                     should,
-                                                    &dst_ip_str,
+                                                    dst_ip_str,
                                                     dst_port,
                                                     if should { "bypass" } else { "direct" },
                                                     if should {
@@ -2946,6 +3003,9 @@ fn outbound_udp_loop(
     let mut passthrough_buf: Vec<u8> = Vec::with_capacity(UDP_RECV_BUF_SIZE);
     let mut passthrough_addrs: Vec<WinDivertAddress> = Vec::with_capacity(UDP_RECV_BATCH_MAX);
     let mut arena = DesyncArena::new();
+    let mut icmp_scratch: Vec<u8> = Vec::with_capacity(256);
+    let mut dst_ip_buf = String::with_capacity(48);
+    let mut quic_domain_scratch = String::with_capacity(128);
 
     let mut udp_flow_counts: FastHashMap<(IpAddr, u16, u16), u8> = FastHashMap::default();
     let mut voice_flow_counts: FastHashMap<(IpAddr, u16, u16), u16> = FastHashMap::default();
@@ -3081,7 +3141,8 @@ fn outbound_udp_loop(
                                 {
                                     handled = true;
                                     desynced.fetch_add(1, Ordering::Relaxed);
-                                    let dst_ip_str = parsed.dst_ip.to_string();
+                                    let dst_ip_str =
+                                        format_ip_into(parsed.dst_ip, &mut dst_ip_buf);
                                     let voice_label = if is_roblox_as22697_ip(parsed.dst_ip) {
                                         "roblox.voice"
                                     } else {
@@ -3092,7 +3153,7 @@ fn outbound_udp_loop(
                                         voice_label,
                                         "UDP",
                                         true,
-                                        &dst_ip_str,
+                                        dst_ip_str,
                                         dst_port,
                                         "voice_udp",
                                         "stun",
@@ -3147,7 +3208,8 @@ fn outbound_udp_loop(
                                     handled = true;
                                     desynced.fetch_add(1, Ordering::Relaxed);
                                     if *count == 1 {
-                                        let dst_ip_str = parsed.dst_ip.to_string();
+                                        let dst_ip_str =
+                                            format_ip_into(parsed.dst_ip, &mut dst_ip_buf);
                                         let label = if is_roblox_udp {
                                             "roblox.game"
                                         } else if is_photon_udp_port(dst_port) {
@@ -3160,7 +3222,7 @@ fn outbound_udp_loop(
                                             label,
                                             "UDP",
                                             true,
-                                            &dst_ip_str,
+                                            dst_ip_str,
                                             dst_port,
                                             "game_udp",
                                             if rt.game_filter_enabled {
@@ -3180,7 +3242,8 @@ fn outbound_udp_loop(
                                         let should = rt
                                             .matcher
                                             .should_desync_domain(&sni, parsed.dst_ip);
-                                        let dst_ip_str = parsed.dst_ip.to_string();
+                                        let dst_ip_str =
+                                            format_ip_into(parsed.dst_ip, &mut dst_ip_buf);
                                         let domain_quic_mode = quic_mode_for_domain(
                                             rt.effective_quic_mode,
                                             Some(&sni),
@@ -3200,7 +3263,7 @@ fn outbound_udp_loop(
                                             &sni,
                                             "QUIC",
                                             should,
-                                            &dst_ip_str,
+                                            dst_ip_str,
                                             dst_port,
                                             quic_action,
                                             "",
@@ -3223,7 +3286,10 @@ fn outbound_udp_loop(
                                                 Some(&dom),
                                             );
                                             if should {
-                                                let dst_ip_str = parsed.dst_ip.to_string();
+                                                let dst_ip_str = format_ip_into(
+                                                    parsed.dst_ip,
+                                                    &mut dst_ip_buf,
+                                                );
                                                 let (act, detail) = match domain_quic_mode {
                                                     QuicMode::DropFallbackTcp => {
                                                         ("quic_drop", "icmp")
@@ -3237,7 +3303,7 @@ fn outbound_udp_loop(
                                                     &dom,
                                                     "QUIC",
                                                     true,
-                                                    &dst_ip_str,
+                                                    dst_ip_str,
                                                     dst_port,
                                                     act,
                                                     detail,
@@ -3272,15 +3338,17 @@ fn outbound_udp_loop(
                                 );
                                 match domain_quic_mode {
                                     QuicMode::DropFallbackTcp => {
-                                        if let Some(mut icmp_pkt) =
-                                            build_icmp_port_unreachable(pkt, &parsed)
-                                        {
+                                        if build_icmp_port_unreachable_into(
+                                            pkt,
+                                            &parsed,
+                                            &mut icmp_scratch,
+                                        ) {
                                             let mut icmp_addr = addr;
                                             icmp_addr.set_outbound(false);
                                             icmp_addr.set_impostor(true);
                                             icmp_addr.clear_checksum_flags();
-                                            api.calc_checksums(&mut icmp_pkt, &mut icmp_addr);
-                                            let _ = api.send(handle, &icmp_pkt, &icmp_addr);
+                                            api.calc_checksums(&mut icmp_scratch, &mut icmp_addr);
+                                            let _ = api.send(handle, &icmp_scratch, &icmp_addr);
                                         }
                                         handled = true;
                                         desynced.fetch_add(1, Ordering::Relaxed);
@@ -3360,46 +3428,53 @@ fn outbound_udp_loop(
                                 }
                             }
                         } else if is_quic_drop_flow {
-                            let cached_domain = recent_sni_by_ip
-                                .try_lock()
-                                .ok()
-                                .and_then(|m| m.get(&parsed.dst_ip).cloned());
-                            if let Some(dom) = cached_domain {
-                                if !is_quic_required_domain(&dom)
-                                    && rt.matcher.should_desync_domain(&dom, parsed.dst_ip)
-                                {
-                                    if let Some(mut icmp_pkt) =
-                                        build_icmp_port_unreachable(pkt, &parsed)
+                            quic_domain_scratch.clear();
+                            let mut should_drop_flow = false;
+                            if let Ok(m) = recent_sni_by_ip.try_lock() {
+                                if let Some(dom) = m.get(&parsed.dst_ip) {
+                                    if !is_quic_required_domain(dom)
+                                        && rt.matcher.should_desync_domain(dom, parsed.dst_ip)
                                     {
-                                        let mut icmp_addr = addr;
-                                        icmp_addr.set_outbound(false);
-                                        icmp_addr.set_impostor(true);
-                                        icmp_addr.clear_checksum_flags();
-                                        api.calc_checksums(&mut icmp_pkt, &mut icmp_addr);
-                                        let _ = api.send(handle, &icmp_pkt, &icmp_addr);
+                                        should_drop_flow = true;
+                                        quic_domain_scratch.push_str(dom);
                                     }
-                                    handled = true;
-                                    desynced.fetch_add(1, Ordering::Relaxed);
-                                    let flow_key = (parsed.dst_ip, src_port, dst_port);
-                                    if udp_flow_counts.len() > 4096 {
-                                        udp_flow_counts.clear();
-                                    }
-                                    let cnt = udp_flow_counts.entry(flow_key).or_insert(0);
-                                    if *cnt == 0 {
-                                        *cnt = 1;
-                                        let dst_ip_str = parsed.dst_ip.to_string();
-                                        record_recent_domain_try(
-                                            &recent_domains,
-                                            &dom,
-                                            "QUIC",
-                                            true,
-                                            &dst_ip_str,
-                                            dst_port,
-                                            "quic_drop",
-                                            "icmp",
-                                            time_cache.now_hms(),
-                                        );
-                                    }
+                                }
+                            }
+                            if should_drop_flow {
+                                if build_icmp_port_unreachable_into(
+                                    pkt,
+                                    &parsed,
+                                    &mut icmp_scratch,
+                                ) {
+                                    let mut icmp_addr = addr;
+                                    icmp_addr.set_outbound(false);
+                                    icmp_addr.set_impostor(true);
+                                    icmp_addr.clear_checksum_flags();
+                                    api.calc_checksums(&mut icmp_scratch, &mut icmp_addr);
+                                    let _ = api.send(handle, &icmp_scratch, &icmp_addr);
+                                }
+                                handled = true;
+                                desynced.fetch_add(1, Ordering::Relaxed);
+                                let flow_key = (parsed.dst_ip, src_port, dst_port);
+                                if udp_flow_counts.len() > 4096 {
+                                    udp_flow_counts.clear();
+                                }
+                                let cnt = udp_flow_counts.entry(flow_key).or_insert(0);
+                                if *cnt == 0 {
+                                    *cnt = 1;
+                                    let dst_ip_str =
+                                        format_ip_into(parsed.dst_ip, &mut dst_ip_buf);
+                                    record_recent_domain_try(
+                                        &recent_domains,
+                                        &quic_domain_scratch,
+                                        "QUIC",
+                                        true,
+                                        dst_ip_str,
+                                        dst_port,
+                                        "quic_drop",
+                                        "icmp",
+                                        time_cache.now_hms(),
+                                    );
                                 }
                             }
                         }
@@ -3520,6 +3595,9 @@ fn dns_doh_loop(
     doh_tx: mpsc::Sender<DohJob>,
 ) {
     let mut buf = vec![0u8; 2048];
+    let mut qname_scratch = String::with_capacity(128);
+    let mut dns_reply_scratch: Vec<u8> = Vec::with_capacity(1536);
+    let mut udp_pkt_scratch: Vec<u8> = Vec::with_capacity(1600);
     let mut local_gen: u64 = 0;
     let mut local_rt: Option<Arc<ActiveRuntime>> = None;
     let mut time_cache = TimeCache::new();
@@ -3551,93 +3629,105 @@ fn dns_doh_loop(
                 if !parsed.dst_ip.is_loopback() {
                     let payload =
                         &pkt[parsed.payload_offset..parsed.payload_offset + parsed.payload_len];
-                    if let Some(q) = parse_dns_query(payload) {
-                        if rt.adblock.should_block_domain(&q.qname) {
-                            if let Some(reply_dns) = build_adblock_dns_reply(payload, q.qtype) {
-                                if let Some(mut reply_pkt) =
-                                    build_udp_reply_packet(pkt, &parsed, &reply_dns)
-                                {
-                                    let mut reply_addr = addr;
-                                    reply_addr.set_outbound(false);
-                                    reply_addr.set_impostor(true);
-                                    reply_addr.clear_checksum_flags();
-                                    api.calc_checksums(&mut reply_pkt, &mut reply_addr);
-                                    if reinject_dns_packet(
-                                        &api,
-                                        &send_guard,
-                                        &reply_pkt,
-                                        &reply_addr,
-                                    ) {
-                                        intercepted = true;
-                                        adblock_blocked.fetch_add(1, Ordering::Relaxed);
-                                        record_recent_domain_try(
-                                            &recent_domains,
-                                            &q.qname,
-                                            "ADBLOCK",
-                                            true,
-                                            "0.0.0.0",
-                                            53,
-                                            "adblock",
-                                            "blocked",
-                                            time_cache.now_hms(),
-                                        );
-                                    }
+                    if let Some((txid, qtype)) = parse_dns_query_into(payload, &mut qname_scratch) {
+                        if rt.adblock.should_block_domain(&qname_scratch) {
+                            if build_adblock_dns_reply_into(payload, qtype, &mut dns_reply_scratch)
+                                && build_udp_reply_packet_into(
+                                    pkt,
+                                    &parsed,
+                                    &dns_reply_scratch,
+                                    &mut udp_pkt_scratch,
+                                )
+                            {
+                                let mut reply_addr = addr;
+                                reply_addr.set_outbound(false);
+                                reply_addr.set_impostor(true);
+                                reply_addr.clear_checksum_flags();
+                                api.calc_checksums(&mut udp_pkt_scratch, &mut reply_addr);
+                                if reinject_dns_packet(
+                                    &api,
+                                    &send_guard,
+                                    &udp_pkt_scratch,
+                                    &reply_addr,
+                                ) {
+                                    intercepted = true;
+                                    adblock_blocked.fetch_add(1, Ordering::Relaxed);
+                                    record_recent_domain_try(
+                                        &recent_domains,
+                                        &qname_scratch,
+                                        "ADBLOCK",
+                                        true,
+                                        "0.0.0.0",
+                                        53,
+                                        "adblock",
+                                        "blocked",
+                                        time_cache.now_hms(),
+                                    );
                                 }
                             }
-                        } else if q.qtype == DNS_TYPE_HTTPS
+                        } else if qtype == DNS_TYPE_HTTPS
                             && rt.effective_quic_mode == QuicMode::DropFallbackTcp
-                            && !is_quic_required_domain(&q.qname)
-                            && rt
-                                .matcher
-                                .should_desync_domain(&q.qname, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+                            && !is_quic_required_domain(&qname_scratch)
+                            && rt.matcher.should_desync_domain(
+                                &qname_scratch,
+                                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                            )
                         {
-                            if let Some(reply_dns) = build_empty_dns_reply(payload) {
-                                if let Some(mut reply_pkt) =
-                                    build_udp_reply_packet(pkt, &parsed, &reply_dns)
-                                {
-                                    let mut reply_addr = addr;
-                                    reply_addr.set_outbound(false);
-                                    reply_addr.set_impostor(true);
-                                    reply_addr.clear_checksum_flags();
-                                    api.calc_checksums(&mut reply_pkt, &mut reply_addr);
-                                    if reinject_dns_packet(
-                                        &api,
-                                        &send_guard,
-                                        &reply_pkt,
-                                        &reply_addr,
-                                    ) {
-                                        intercepted = true;
-                                        desynced.fetch_add(1, Ordering::Relaxed);
-                                    }
+                            if build_empty_dns_reply_into(payload, &mut dns_reply_scratch)
+                                && build_udp_reply_packet_into(
+                                    pkt,
+                                    &parsed,
+                                    &dns_reply_scratch,
+                                    &mut udp_pkt_scratch,
+                                )
+                            {
+                                let mut reply_addr = addr;
+                                reply_addr.set_outbound(false);
+                                reply_addr.set_impostor(true);
+                                reply_addr.clear_checksum_flags();
+                                api.calc_checksums(&mut udp_pkt_scratch, &mut reply_addr);
+                                if reinject_dns_packet(
+                                    &api,
+                                    &send_guard,
+                                    &udp_pkt_scratch,
+                                    &reply_addr,
+                                ) {
+                                    intercepted = true;
+                                    desynced.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                        } else if rt.doh_enabled && rt.matcher.should_doh_domain(&q.qname) {
+                        } else if rt.doh_enabled && rt.matcher.should_doh_domain(&qname_scratch) {
                             let breaker_open = doh_breaker.lock().ok().is_some_and(|b| b.is_open());
                             if !breaker_open {
-                                let cached = build_telegram_smart_dns_reply(
+                                let has_instant_reply = build_telegram_smart_dns_reply_into(
                                     payload,
-                                    &q.qname,
-                                    q.qtype,
-                                )
-                                .or_else(|| {
-                                    doh_cache
-                                        .lock()
-                                        .ok()
-                                        .and_then(|c| c.get_patched(&q.qname, q.qtype, q.txid))
+                                    &qname_scratch,
+                                    qtype,
+                                    &mut dns_reply_scratch,
+                                ) || doh_cache.lock().ok().is_some_and(|c| {
+                                    c.get_patched_into(
+                                        &qname_scratch,
+                                        qtype,
+                                        txid,
+                                        &mut dns_reply_scratch,
+                                    )
                                 });
-                                if let Some(reply_dns) = cached {
-                                    if let Some(mut reply_pkt) =
-                                        build_udp_reply_packet(pkt, &parsed, &reply_dns)
-                                    {
+                                if has_instant_reply {
+                                    if build_udp_reply_packet_into(
+                                        pkt,
+                                        &parsed,
+                                        &dns_reply_scratch,
+                                        &mut udp_pkt_scratch,
+                                    ) {
                                         let mut reply_addr = addr;
                                         reply_addr.set_outbound(false);
                                         reply_addr.set_impostor(true);
                                         reply_addr.clear_checksum_flags();
-                                        api.calc_checksums(&mut reply_pkt, &mut reply_addr);
+                                        api.calc_checksums(&mut udp_pkt_scratch, &mut reply_addr);
                                         if reinject_dns_packet(
                                             &api,
                                             &send_guard,
-                                            &reply_pkt,
+                                            &udp_pkt_scratch,
                                             &reply_addr,
                                         ) {
                                             intercepted = true;
@@ -3649,10 +3739,9 @@ fn dns_doh_loop(
                                         orig_pkt: pkt.to_vec(),
                                         orig_addr: addr,
                                         parsed,
-                                        wire_query: payload.to_vec(),
-                                        qname: q.qname,
-                                        qtype: q.qtype,
-                                        txid: q.txid,
+                                        qname: qname_scratch.clone(),
+                                        qtype,
+                                        txid,
                                         doh_provider: rt.doh_provider.clone(),
                                     };
                                     if doh_tx.try_send(job).is_ok() {
@@ -4034,7 +4123,7 @@ mod tests {
 
         let mut cfg_no_dc = AppConfig::default();
         for g in &mut cfg_no_dc.site_groups {
-            if g.id == "grp-discord" {
+            if g.id == "grp-discord" || g.id == "grp-cloudflare" {
                 g.enabled = false;
             }
         }

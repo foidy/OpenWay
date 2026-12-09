@@ -42,6 +42,9 @@
     expandedSites: new Set(),
     expandedSources: new Set(),
     sourcePreviewCache: new Map(),
+    pendingDeleteSources: new Map(),
+    pendingDeleteAdblockSources: new Map(),
+    pendingUndoCommits: new Set(),
     listSearchTimer: null,
     collapsedListSections: new Set(
       (() => {
@@ -58,6 +61,8 @@
     selectedSourceListKind: 'include',
     benchmarkRunning: false,
     benchmarkProgressPct: 0,
+    benchmarkBaselineKey: null,
+    probingSingleIds: new Set(),
     powerToggling: false,
     lastPowerActive: false,
     clipboardSuggestion: null,
@@ -67,7 +72,7 @@
     editingSiteMetaTags: [],
     activeContextTriggerBtn: null,
     hubInstalled: false,
-    appVersion: '1.0.0',
+    appVersion: '1.0.1',
     updateInfo: null,
     updateBannerDismissed: false,
     updateInstalling: false,
@@ -76,6 +81,14 @@
     pollTimer: null,
     hubSyncTimer: null,
     openDropdownId: null,
+    welcomeOpen: false,
+    welcomeStep: 1,
+    welcomeMorphing: false,
+    welcomeStepTimer: null,
+    welcomeOpenTimer: null,
+    welcomeCloseTimer: null,
+    welcomeMorphTimers: [],
+    welcomeFlightAnim: null,
   };
 
   const dropdownRegistry = new Map();
@@ -88,35 +101,35 @@
 
   const SVG_BRAND = {
     youtube:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M21.58 7.19a2.51 2.51 0 0 0-1.76-1.77C18.25 5 12 5 12 5s-6.25 0-7.82.42A2.51 2.51 0 0 0 2.42 7.2 26.2 26.2 0 0 0 2 12a26.2 26.2 0 0 0 .42 4.81 2.51 2.51 0 0 0 1.76 1.77C5.75 19 12 19 12 19s6.25 0 7.82-.42a2.51 2.51 0 0 0 1.76-1.77A26.2 26.2 0 0 0 22 12a26.2 26.2 0 0 0-.42-4.81zM10 15V9l5.2 3L10 15z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/></svg>',
     discord:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M19.27 5.33A18.3 18.3 0 0 0 14.74 4a12.3 12.3 0 0 0-.59 1.21 16.9 16.9 0 0 0-4.3 0A12.3 12.3 0 0 0 9.26 4a18.2 18.2 0 0 0-4.54 1.34C1.84 9.61 1.06 13.78 1.45 17.9a18.4 18.4 0 0 0 5.56 2.81c.45-.61.85-1.26 1.19-1.94-.65-.24-1.27-.55-1.85-.9.15-.11.3-.23.45-.35 3.58 1.65 7.47 1.65 11.01 0 .15.12.3.24.45.35-.59.35-1.21.66-1.86.9.34.68.74 1.33 1.19 1.94a18.3 18.3 0 0 0 5.57-2.81c.46-4.77-.78-8.9-3.89-12.57zM8.68 15.36c-1.08 0-1.98-.99-1.98-2.2 0-1.22.87-2.21 1.98-2.21 1.1 0 1.99.99 1.97 2.21 0 1.21-.87 2.2-1.97 2.2zm6.64 0c-1.08 0-1.98-.99-1.98-2.2 0-1.22.87-2.21 1.98-2.21 1.11 0 1.99.99 1.97 2.21 0 1.21-.87 2.2-1.97 2.2z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg>',
     telegram:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M21.05 4.2 2.95 11.2c-1.15.45-1.14 1.1-.2 1.38l4.64 1.45 1.78 5.36c.22.6.11.84.76.84.5 0 .72-.23 1-.5l2.24-2.18 4.65 3.43c.86.47 1.48.23 1.7-.8l3.07-14.48c.31-1.26-.48-1.83-1.54-1.5zM9.45 14.28l8.96-5.65c.42-.26.8-.12.48.16l-7.4 6.68-.29 3.07-1.75-4.26z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg>',
     google:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12.2 10.2v3.9h5.5c-.2 1.3-1.5 3.8-5.5 3.8-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C17 3.3 14.8 2.4 12.2 2.4 6.9 2.4 2.6 6.7 2.6 12s4.3 9.6 9.6 9.6c5.5 0 9.2-3.9 9.2-9.4 0-.6-.1-1.1-.2-1.6h-9z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12.48 10.92v3.28h7.84c-.24 1.84-.853 3.187-1.787 4.133-1.147 1.147-2.933 2.4-6.053 2.4-4.827 0-8.6-3.893-8.6-8.72s3.773-8.72 8.6-8.72c2.6 0 4.507 1.027 5.907 2.347l2.307-2.307C18.747 1.44 16.133 0 12.48 0 5.867 0 .307 5.387.307 12s5.56 12 12.173 12c3.573 0 6.267-1.173 8.373-3.36 2.16-2.16 2.84-5.213 2.84-7.667 0-.76-.053-1.467-.173-2.053H12.48z"/></svg>',
     instagram:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M7.0301.084c-1.2768.0602-2.1487.264-2.911.5634-.7888.3075-1.4575.72-2.1228 1.3877-.6652.6677-1.075 1.3368-1.3802 2.127-.2954.7638-.4956 1.6365-.552 2.914-.0564 1.2775-.0689 1.6882-.0626 4.947.0062 3.2586.0206 3.6671.0825 4.9473.061 1.2765.264 2.1482.5635 2.9107.308.7889.72 1.4573 1.388 2.1228.6679.6655 1.3365 1.0743 2.1285 1.38.7632.295 1.6361.4961 2.9134.552 1.2773.056 1.6884.069 4.9462.0627 3.2578-.0062 3.668-.0207 4.9478-.0814 1.28-.0607 2.147-.2652 2.9098-.5633.7889-.3086 1.4578-.72 2.1228-1.3881.665-.6682 1.0745-1.3378 1.3795-2.1284.2957-.7632.4966-1.636.552-2.9124.056-1.2809.0692-1.6898.063-4.948-.0063-3.2583-.021-3.6668-.0817-4.9465-.0607-1.2797-.264-2.1487-.5633-2.9117-.3084-.7889-.72-1.4568-1.3876-2.1228C21.2982 1.33 20.628.9208 19.8378.6165 19.074.321 18.2017.1197 16.9244.0645 15.6471.0093 15.236-.005 11.977.0014 8.718.0076 8.31.0215 7.0301.0839m.1402 21.6932c-1.17-.0509-1.8053-.2453-2.2287-.408-.5606-.216-.96-.4771-1.3819-.895-.422-.4178-.6811-.8186-.9-1.378-.1644-.4234-.3624-1.058-.4171-2.228-.0595-1.2645-.072-1.6442-.079-4.848-.007-3.2037.0053-3.583.0607-4.848.05-1.169.2456-1.805.408-2.2282.216-.5613.4762-.96.895-1.3816.4188-.4217.8184-.6814 1.3783-.9003.423-.1651 1.0575-.3614 2.227-.4171 1.2655-.06 1.6447-.072 4.848-.079 3.2033-.007 3.5835.005 4.8495.0608 1.169.0508 1.8053.2445 2.228.408.5608.216.96.4754 1.3816.895.4217.4194.6816.8176.9005 1.3787.1653.4217.3617 1.056.4169 2.2263.0602 1.2655.0739 1.645.0796 4.848.0058 3.203-.0055 3.5834-.061 4.848-.051 1.17-.245 1.8055-.408 2.2294-.216.5604-.4763.96-.8954 1.3814-.419.4215-.8181.6811-1.3783.9-.4224.1649-1.0577.3617-2.2262.4174-1.2656.0595-1.6448.072-4.8493.079-3.2045.007-3.5825-.006-4.848-.0608M16.953 5.5864A1.44 1.44 0 1 0 18.39 4.144a1.44 1.44 0 0 0-1.437 1.4424M5.8385 12.012c.0067 3.4032 2.7706 6.1557 6.173 6.1493 3.4026-.0065 6.157-2.7701 6.1506-6.1733-.0065-3.4032-2.771-6.1565-6.174-6.1498-3.403.0067-6.156 2.771-6.1496 6.1738M8 12.0077a4 4 0 1 1 4.008 3.9921A3.9996 3.9996 0 0 1 8 12.0077"/></svg>',
     facebook:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M14 13.5h2.5l1-4H14v-2c0-1.03 0-2 2-2h1.5V2.14c-.33-.04-1.56-.14-2.86-.14-2.72 0-4.64 1.66-4.64 4.7v2.8H7v4h3V22h4v-8.5z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M9.101 23.691v-7.98H6.627v-3.667h2.474v-1.58c0-4.085 1.848-5.978 5.858-5.978.401 0 .955.042 1.468.103a8.68 8.68 0 0 1 1.141.195v3.325a8.623 8.623 0 0 0-.653-.036 26.805 26.805 0 0 0-.733-.009c-.707 0-1.259.096-1.675.309a1.686 1.686 0 0 0-.679.622c-.258.42-.374.995-.374 1.752v1.297h3.919l-.386 2.103-.287 1.564h-3.246v8.245C19.396 23.238 24 18.179 24 12.044c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.628 3.874 10.35 9.101 11.647Z"/></svg>',
     pinterest:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12c0 4.24 2.64 7.86 6.37 9.31-.09-.79-.17-2.01.04-2.88.18-.78 1.2-5.08 1.2-5.08s-.31-.61-.31-1.52c0-1.42.83-2.49 1.85-2.49.87 0 1.3.66 1.3 1.44 0 .88-.56 2.19-.85 3.41-.24 1.02.51 1.85 1.52 1.85 1.82 0 3.22-1.92 3.22-4.69 0-2.45-1.76-4.17-4.28-4.17-2.92 0-4.63 2.19-4.63 4.45 0 .88.34 1.83.76 2.34.08.1.1.19.07.29-.08.32-.25 1.02-.29 1.16-.05.19-.15.23-.35.14-1.31-.61-2.13-2.52-2.13-4.06 0-3.31 2.4-6.34 6.93-6.34 3.64 0 6.47 2.59 6.47 6.06 0 3.62-2.28 6.53-5.45 6.53-1.06 0-2.06-.55-2.41-1.21l-.66 2.5c-.24.91-.88 2.06-1.31 2.76.99.31 2.04.47 3.13.47 5.52 0 10-4.48 10-10S17.52 2 12 2z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12.017 0C5.396 0 .029 5.367.029 11.987c0 5.079 3.158 9.417 7.618 11.162-.105-.949-.199-2.403.041-3.439.219-.937 1.406-5.957 1.406-5.957s-.359-.72-.359-1.781c0-1.663.967-2.911 2.168-2.911 1.024 0 1.518.769 1.518 1.688 0 1.029-.653 2.567-.992 3.992-.285 1.193.6 2.165 1.775 2.165 2.128 0 3.768-2.245 3.768-5.487 0-2.861-2.063-4.869-5.008-4.869-3.41 0-5.409 2.562-5.409 5.199 0 1.033.394 2.143.889 2.741.099.12.112.225.085.345-.09.375-.293 1.199-.334 1.363-.053.225-.172.271-.401.165-1.495-.69-2.433-2.878-2.433-4.646 0-3.776 2.748-7.252 7.92-7.252 4.158 0 7.392 2.967 7.392 6.923 0 4.135-2.607 7.462-6.233 7.462-1.214 0-2.354-.629-2.758-1.379l-.749 2.848c-.269 1.045-1.004 2.352-1.498 3.146 1.123.345 2.306.535 3.55.535 6.607 0 11.985-5.365 11.985-11.987C23.97 5.39 18.592.026 11.985.026L12.017 0z"/></svg>',
     medium:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><circle cx="7" cy="12" r="5"/><ellipse cx="15.7" cy="12" rx="2.6" ry="4.7"/><ellipse cx="20.4" cy="12" rx="1.1" ry="4.2"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M4.21 0A4.201 4.201 0 0 0 0 4.21v15.58A4.201 4.201 0 0 0 4.21 24h15.58A4.201 4.201 0 0 0 24 19.79v-1.093c-.137.013-.278.02-.422.02-2.577 0-4.027-2.146-4.09-4.832a7.592 7.592 0 0 1 .022-.708c.093-1.186.475-2.241 1.105-3.022a3.885 3.885 0 0 1 1.395-1.1c.468-.237 1.127-.367 1.664-.367h.023c.101 0 .202.004.303.01V4.211A4.201 4.201 0 0 0 19.79 0Zm.198 5.583h4.165l3.588 8.435 3.59-8.435h3.864v.146l-.019.004c-.705.16-1.063.397-1.063 1.254h-.003l.003 10.274c.06.676.424.885 1.063 1.03l.02.004v.145h-4.923v-.145l.019-.005c.639-.144.994-.353 1.054-1.03V7.267l-4.745 11.15h-.261L6.15 7.569v9.445c0 .857.358 1.094 1.063 1.253l.02.004v.147H4.405v-.147l.019-.004c.705-.16 1.065-.397 1.065-1.253V6.987c0-.857-.358-1.094-1.064-1.254l-.018-.004zm19.25 3.668c-1.086.023-1.733 1.323-1.813 3.124H24V9.298a1.378 1.378 0 0 0-.342-.047Zm-1.862 3.632c-.1 1.756.86 3.239 2.204 3.634v-3.634z"/></svg>',
     twitch:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M4.5 2.5 3.2 5.9v12.8h4.5v2.8l3-2.8h3.4l5.7-5.8V2.5H4.5zm13.4 9.4-2.8 2.8h-4.4l-2.3 2.3v-2.3H5.6V4.3h12.3v7.6zM14.7 7h1.6v4.6h-1.6V7zm-4.1 0h1.6v4.6h-1.6V7z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M11.571 4.714h1.715v5.143H11.57zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714Z"/></svg>',
     spotify:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.6 14.45a.7.7 0 0 1-.96.23c-2.63-1.61-5.94-1.97-9.84-1.08a.7.7 0 1 1-.31-1.36c4.27-.98 7.93-.56 10.88 1.25.33.2.43.63.23.96zm1.23-2.73a.87.87 0 0 1-1.2.29c-3.01-1.85-7.6-2.39-11.16-1.3a.87.87 0 1 1-.51-1.67c4.07-1.24 9.13-.64 12.58 1.48.41.25.54.79.29 1.2zm.1-2.84C14.32 8.74 8.36 8.54 4.91 9.59a1.05 1.05 0 1 1-.61-2c3.96-1.2 10.54-.97 14.7 1.5a1.05 1.05 0 0 1-1.07 1.79z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z"/></svg>',
     soundcloud:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M2.5 13.2a.75.75 0 0 1 1.5 0v2.6a.75.75 0 0 1-1.5 0v-2.6zm2.5-1.7a.75.75 0 0 1 1.5 0v4.3a.75.75 0 0 1-1.5 0v-4.3zm2.5-1.3a.75.75 0 0 1 1.5 0v5.6a.75.75 0 0 1-1.5 0v-5.6zm2.5-1.1a.75.75 0 0 1 1.5 0v6.7a.75.75 0 0 1-1.5 0V9.1zm2.8-1.4A4.6 4.6 0 0 1 19 10.8a2.9 2.9 0 0 1-.4 5.75h-5.8a.8.8 0 0 1-.8-.8V8.4c0-.35.22-.64.8-.7z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M23.999 14.165c-.052 1.796-1.612 3.169-3.4 3.169h-8.18a.68.68 0 0 1-.675-.683V7.862a.747.747 0 0 1 .452-.724s.75-.513 2.333-.513a5.364 5.364 0 0 1 2.763.755 5.433 5.433 0 0 1 2.57 3.54c.282-.08.574-.121.868-.12.884 0 1.73.358 2.347.992s.948 1.49.922 2.373ZM10.721 8.421c.247 2.98.427 5.697 0 8.672a.264.264 0 0 1-.53 0c-.395-2.946-.22-5.718 0-8.672a.264.264 0 0 1 .53 0ZM9.072 9.448c.285 2.659.37 4.986-.006 7.655a.277.277 0 0 1-.55 0c-.331-2.63-.256-5.02 0-7.655a.277.277 0 0 1 .556 0Zm-1.663-.257c.27 2.726.39 5.171 0 7.904a.266.266 0 0 1-.532 0c-.38-2.69-.257-5.21 0-7.904a.266.266 0 0 1 .532 0Zm-1.647.77a26.108 26.108 0 0 1-.008 7.147.272.272 0 0 1-.542 0 27.955 27.955 0 0 1 0-7.147.275.275 0 0 1 .55 0Zm-1.67 1.769c.421 1.865.228 3.5-.029 5.388a.257.257 0 0 1-.514 0c-.21-1.858-.398-3.549 0-5.389a.272.272 0 0 1 .543 0Zm-1.655-.273c.388 1.897.26 3.508-.01 5.412-.026.28-.514.283-.54 0-.244-1.878-.347-3.54-.01-5.412a.283.283 0 0 1 .56 0Zm-1.668.911c.4 1.268.257 2.292-.026 3.572a.257.257 0 0 1-.514 0c-.241-1.262-.354-2.312-.023-3.572a.283.283 0 0 1 .563 0Z"/></svg>',
     vimeo:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M21.5 7.5c-.1 2.1-1.6 5-4.4 8.7-2.9 3.8-5.4 5.6-7.4 5.6-1.3 0-2.3-1.1-3.2-3.4l-1.7-6.3c-.6-2.2-1.3-3.4-2.1-3.4-.2 0-.6.3-1.4.8l-.8-1.1c1-.9 2-1.8 3-2.7 1.5-1.3 2.6-2 3.5-2.1 1.5-.1 2.5.9 2.9 3.1.4 2.5.7 4.1.9 4.8.5 2.1 1.1 3.2 1.6 3.2.5 0 1.2-.8 2.1-2.2.9-1.4 1.4-2.5 1.5-3.3.1-1.2-.4-1.8-1.5-1.8-.5 0-1.1.1-1.7.4 1.1-3.6 3.2-5.4 6.4-5.3 2.3.1 3.4 1.6 3.3 4.7z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M23.9765 6.4168c-.105 2.338-1.739 5.5429-4.894 9.6088-3.2679 4.247-6.0258 6.3699-8.2898 6.3699-1.409 0-2.578-1.294-3.553-3.881l-1.9179-7.1138c-.719-2.584-1.488-3.878-2.312-3.878-.179 0-.806.378-1.8809 1.132l-1.129-1.457a315.06 315.06 0 003.501-3.1279c1.579-1.368 2.765-2.085 3.5539-2.159 1.867-.18 3.016 1.1 3.447 3.838.465 2.953.789 4.789.971 5.5069.5389 2.45 1.1309 3.674 1.7759 3.674.502 0 1.256-.796 2.265-2.385 1.004-1.589 1.54-2.797 1.612-3.628.144-1.371-.395-2.061-1.614-2.061-.574 0-1.167.121-1.777.391 1.186-3.8679 3.434-5.7568 6.7619-5.6368 2.4729.06 3.6279 1.664 3.4929 4.7969z"/></svg>',
     github:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12 2.2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.15-1.11-1.46-1.11-1.46-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.89 1.52 2.34 1.08 2.91.83.09-.65.35-1.08.63-1.33-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.6 9.6 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2.2z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>',
     cursor:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12 2 20.66 7v10L12 22 3.34 17V7L12 2z" fill-opacity="0.22"/><path d="M12 2 20.66 7 12 12 3.34 7 12 2z" fill-opacity="0.45"/><path d="M12 12 20.66 7v10L12 22V12z" fill-opacity="0.72"/><path d="M20.66 7 12 12v10L3.34 7h17.32z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M11.503.131 1.891 5.678a.84.84 0 0 0-.42.726v11.188c0 .3.162.575.42.724l9.609 5.55a1 1 0 0 0 .998 0l9.61-5.55a.84.84 0 0 0 .42-.724V6.404a.84.84 0 0 0-.42-.726L12.497.131a1.01 1.01 0 0 0-.996 0M2.657 6.338h18.55c.263 0 .43.287.297.515L12.23 22.918c-.062.107-.229.064-.229-.06V12.335a.59.59 0 0 0-.295-.51l-9.11-5.257c-.109-.063-.064-.23.061-.23"/></svg>',
     gemini:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12 2C12 7.8 16.2 12 22 12C16.2 12 12 16.2 12 22C12 16.2 7.8 12 2 12C7.8 12 12 7.8 12 2Z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"/></svg>',
     devTools:
       '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="8 7 3 12 8 17"/><polyline points="16 7 21 12 16 17"/><line x1="14" y1="5" x2="10" y2="19"/></svg>',
     cdnMedia:
@@ -128,9 +141,9 @@
     tvMedia:
       '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="19" height="13" rx="2.5"/><path d="m8 3 4 3 4-3"/></svg>',
     x:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M18.24 3h2.99l-6.53 7.46L22.38 21h-6.02l-4.71-6.16L6.26 21H3.27l6.98-7.98L2.9 3h6.17l4.26 5.63L18.24 3zm-1.05 16.17h1.66L8.14 4.74H6.36l10.83 14.43z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M14.234 10.162 22.977 0h-2.072l-7.591 8.824L7.251 0H.258l9.168 13.343L.258 24H2.33l8.016-9.318L16.749 24h6.993zm-2.837 3.299-.929-1.329L3.076 1.56h3.182l5.965 8.532.929 1.329 7.754 11.09h-3.182z"/></svg>',
     cloudflare:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 18H8.5a4.5 4.5 0 1 1 .85-8.92A5.5 5.5 0 0 1 20 12.2a3.1 3.1 0 0 1-2.5 5.8z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M16.5088 16.8447c.1475-.5068.0908-.9707-.1553-1.3154-.2246-.3164-.6045-.499-1.0615-.5205l-8.6592-.1123a.1559.1559 0 0 1-.1333-.0713c-.0283-.042-.0351-.0986-.021-.1553.0278-.084.1123-.1484.2036-.1562l8.7359-.1123c1.0351-.0489 2.1601-.8868 2.5537-1.9136l.499-1.3013c.0215-.0561.0293-.1128.0147-.168-.5625-2.5463-2.835-4.4453-5.5499-4.4453-2.5039 0-4.6284 1.6177-5.3876 3.8614-.4927-.3658-1.1187-.5625-1.794-.499-1.2026.119-2.1665 1.083-2.2861 2.2856-.0283.31-.0069.6128.0635.894C1.5683 13.171 0 14.7754 0 16.752c0 .1748.0142.3515.0352.5273.0141.083.0844.1475.1689.1475h15.9814c.0909 0 .1758-.0645.2032-.1553l.12-.4268zm2.7568-5.5634c-.0771 0-.1611 0-.2383.0112-.0566 0-.1054.0415-.127.0976l-.3378 1.1744c-.1475.5068-.0918.9707.1543 1.3164.2256.3164.6055.498 1.0625.5195l1.8437.1133c.0557 0 .1055.0263.1329.0703.0283.043.0351.1074.0214.1562-.0283.084-.1132.1485-.204.1553l-1.921.1123c-1.041.0488-2.1582.8867-2.5527 1.914l-.1406.3585c-.0283.0713.0215.1416.0986.1416h6.5977c.0771 0 .1474-.0489.169-.126.1122-.4082.1757-.837.1757-1.2803 0-2.6025-2.125-4.727-4.7344-4.727"/></svg>',
     social:
       '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>',
     streaming:
@@ -142,21 +155,21 @@
     shield:
       '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
     steam:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-9.9 8.6l5.3 2.2a2.9 2.9 0 0 1 1.6-.5h.2l2.4-3.5v-.1a4 4 0 1 1 4 4h-.1l-3.4 2.5v.1a3 3 0 0 1-5.8 1.1l-3.8-1.6A10 10 0 1 0 12 2zm3.6 4.4a2.3 2.3 0 1 0 0 4.6 2.3 2.3 0 0 0 0-4.6zM9 14a1.6 1.6 0 1 0 0 3.2A1.6 1.6 0 0 0 9 14z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658c.545-.371 1.203-.59 1.912-.59.063 0 .125.004.188.006l2.861-4.142V8.91c0-2.495 2.028-4.524 4.524-4.524 2.494 0 4.524 2.031 4.524 4.527s-2.03 4.525-4.524 4.525h-.105l-4.076 2.911c0 .052.004.105.004.159 0 1.875-1.515 3.396-3.39 3.396-1.635 0-3.016-1.173-3.331-2.727L.436 15.27C1.862 20.307 6.486 24 11.979 24c6.627 0 11.999-5.373 11.999-12S18.605 0 11.979 0zM7.54 18.21l-1.473-.61c.262.543.714.999 1.314 1.25 1.297.539 2.793-.076 3.332-1.375.263-.63.264-1.319.005-1.949s-.75-1.121-1.377-1.383c-.624-.26-1.29-.249-1.878-.03l1.523.63c.956.4 1.409 1.5 1.009 2.455-.397.957-1.497 1.41-2.454 1.012H7.54zm11.415-9.303c0-1.662-1.353-3.015-3.015-3.015-1.665 0-3.015 1.353-3.015 3.015 0 1.665 1.35 3.015 3.015 3.015 1.663 0 3.015-1.35 3.015-3.015zm-5.273-.005c0-1.252 1.013-2.266 2.265-2.266 1.249 0 2.266 1.014 2.266 2.266 0 1.251-1.017 2.265-2.266 2.265-1.253 0-2.265-1.014-2.265-2.265z"/></svg>',
     riot:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M13.4 2.5 3.2 7.2l2.3 8.8 1.9-.2-.5-5.3.7-.3 1.1 5.4 2.2-.3-.5-6.2.7-.3 1.3 6.3 2.3-.3-.4-7.1.7-.3 1.4 7.1 2.7-.3 1.7-7.7L13.4 2.5zM8.2 17.8l-.2 1.5 10.6 2.2.8-3.4-11.2-.3z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M13.458.86 0 7.093l3.353 12.761 2.552-.313-.701-8.024.838-.373 1.447 8.202 4.361-.535-.775-8.857.83-.37 1.591 9.025 4.412-.542-.849-9.708.84-.374 1.74 9.87L24 17.318V3.5Zm.316 19.356.222 1.256L24 23.14v-4.18l-10.22 1.256Z"/></svg>',
     epic:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M4.5 3A1.5 1.5 0 0 0 3 4.5v11.1c0 .9.5 1.7 1.3 2.1L12 21.8l7.7-4.1c.8-.4 1.3-1.2 1.3-2.1V4.5A1.5 1.5 0 0 0 19.5 3h-15zm4 4h7v2.2h-4.5v1.9h4v2.1h-4v2h4.6v2.2H8.5V7z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M3.537 0C2.165 0 1.66.506 1.66 1.879V18.44a4.262 4.262 0 00.02.433c.031.3.037.59.316.92.027.033.311.245.311.245.153.075.258.13.43.2l8.335 3.491c.433.199.614.276.928.27h.002c.314.006.495-.071.928-.27l8.335-3.492c.172-.07.277-.124.43-.2 0 0 .284-.211.311-.243.28-.33.285-.621.316-.92a4.261 4.261 0 00.02-.434V1.879c0-1.373-.506-1.88-1.878-1.88zm13.366 3.11h.68c1.138 0 1.688.553 1.688 1.696v1.88h-1.374v-1.8c0-.369-.17-.54-.523-.54h-.235c-.367 0-.537.17-.537.539v5.81c0 .369.17.54.537.54h.262c.353 0 .523-.171.523-.54V8.619h1.373v2.143c0 1.144-.562 1.71-1.7 1.71h-.694c-1.138 0-1.7-.566-1.7-1.71V4.82c0-1.144.562-1.709 1.7-1.709zm-12.186.08h3.114v1.274H6.117v2.603h1.648v1.275H6.117v2.774h1.74v1.275h-3.14zm3.816 0h2.198c1.138 0 1.7.564 1.7 1.708v2.445c0 1.144-.562 1.71-1.7 1.71h-.799v3.338h-1.4zm4.53 0h1.4v9.201h-1.4zm-3.13 1.235v3.392h.575c.354 0 .523-.171.523-.54V4.965c0-.368-.17-.54-.523-.54zm-3.74 10.147a1.708 1.708 0 01.591.108 1.745 1.745 0 01.49.299l-.452.546a1.247 1.247 0 00-.308-.195.91.91 0 00-.363-.068.658.658 0 00-.28.06.703.703 0 00-.224.163.783.783 0 00-.151.243.799.799 0 00-.056.299v.008a.852.852 0 00.056.31.7.7 0 00.157.245.736.736 0 00.238.16.774.774 0 00.303.058.79.79 0 00.445-.116v-.339h-.548v-.565H7.37v1.255a2.019 2.019 0 01-.524.307 1.789 1.789 0 01-.683.123 1.642 1.642 0 01-.602-.107 1.46 1.46 0 01-.478-.3 1.371 1.371 0 01-.318-.455 1.438 1.438 0 01-.115-.58v-.008a1.426 1.426 0 01.113-.57 1.449 1.449 0 01.312-.46 1.418 1.418 0 01.474-.309 1.58 1.58 0 01.598-.111 1.708 1.708 0 01.045 0zm11.963.008a2.006 2.006 0 01.612.094 1.61 1.61 0 01.507.277l-.386.546a1.562 1.562 0 00-.39-.205 1.178 1.178 0 00-.388-.07.347.347 0 00-.208.052.154.154 0 00-.07.127v.008a.158.158 0 00.022.084.198.198 0 00.076.066.831.831 0 00.147.06c.062.02.14.04.236.061a3.389 3.389 0 01.43.122 1.292 1.292 0 01.328.17.678.678 0 01.207.24.739.739 0 01.071.337v.008a.865.865 0 01-.081.382.82.82 0 01-.229.285 1.032 1.032 0 01-.353.18 1.606 1.606 0 01-.46.061 2.16 2.16 0 01-.71-.116 1.718 1.718 0 01-.593-.346l.43-.514c.277.223.578.335.9.335a.457.457 0 00.236-.05.157.157 0 00.082-.142v-.008a.15.15 0 00-.02-.077.204.204 0 00-.073-.066.753.753 0 00-.143-.062 2.45 2.45 0 00-.233-.062 5.036 5.036 0 01-.413-.113 1.26 1.26 0 01-.331-.16.72.72 0 01-.222-.243.73.73 0 01-.082-.36v-.008a.863.863 0 01.074-.359.794.794 0 01.214-.283 1.007 1.007 0 01.34-.185 1.423 1.423 0 01.448-.066 2.006 2.006 0 01.025 0zm-9.358.025h.742l1.183 2.81h-.825l-.203-.499H8.623l-.198.498h-.81zm2.197.02h.814l.663 1.08.663-1.08h.814v2.79h-.766v-1.602l-.711 1.091h-.016l-.707-1.083v1.593h-.754zm3.469 0h2.235v.658h-1.473v.422h1.334v.61h-1.334v.442h1.493v.658h-2.255zm-5.3.897l-.315.793h.624zm-1.145 5.19h8.014l-4.09 1.348z"/></svg>',
     ea:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M12.1 7.2H5.6l-1.1 2h6.5l1.1-2zm-1.6 3.5H4.1L2.2 14c-.4.7.1 1.6.9 1.6h6.4l1.1-2H5.1l.6-1h3.8l1-1.9zm5.9-3.5-4.6 8.4h2.5l1-1.8h2.6l.4 1.8h2.6l-2.1-8.4h-2.4zm-.1 4.8 1.1-2 .5 2h-1.6z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M16.635 6.162l-5.928 9.377H4.24l1.508-2.3h4.024l1.474-2.335H2.264L.79 13.239h2.156L0 17.84h12.072l4.563-7.259 1.652 2.66h-1.401l-1.473 2.299h4.347l1.473 2.3H24zm-11.461.107L3.7 8.604l9.52-.035 1.474-2.3z"/></svg>',
     blizzard:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9 4.9 19.1"/><path d="M9.5 4.5 12 7l2.5-2.5M9.5 19.5 12 17l2.5 2.5M4.5 9.5 7 12l-2.5 2.5M19.5 9.5 17 12l2.5 2.5"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M18.94 8.296C15.9 6.892 11.534 6 7.426 6.332c.206-1.36.714-2.308 1.548-2.508 1.148-.275 2.4.48 3.594 1.854.782.102 1.71.28 2.355.429C12.747 2.013 9.828-.282 7.607.565c-1.688.644-2.553 2.97-2.448 6.094-2.2.468-3.915 1.3-5.013 2.495-.056.065-.181.227-.137.305.034.058.146-.008.194-.04 1.274-.89 2.904-1.373 5.027-1.676.303 3.333 1.713 7.56 4.055 10.952-1.28.502-2.356.536-2.946-.087-.812-.856-.784-2.318-.19-4.04a26.764 26.764 0 0 1-.807-2.254c-2.459 3.934-2.986 7.61-1.143 9.11 1.402 1.14 3.847.725 6.502-.926 1.505 1.672 3.083 2.74 4.667 3.094.084.015.287.043.332-.034.034-.06-.08-.124-.131-.149-1.408-.657-2.64-1.828-3.964-3.515 2.735-1.929 5.691-5.263 7.457-8.988 1.076.86 1.64 1.773 1.398 2.595-.336 1.131-1.615 1.84-3.403 2.185a27.697 27.697 0 0 1-1.548 1.826c4.634.16 8.08-1.22 8.458-3.565.286-1.786-1.295-3.696-4.053-5.17.696-2.139.832-4.04.346-5.588-.029-.08-.106-.27-.196-.27-.068 0-.067.13-.063.187.135 1.547-.263 3.2-1.062 5.19zm-8.533 9.869c-1.96-3.145-3.09-6.849-3.082-10.594 3.702-.124 7.474.748 10.714 2.627-1.743 3.269-4.385 6.1-7.633 7.966h.001z"/></svg>',
     faceit:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M21 4.4c0-.3-.3-.5-.6-.3-3 1.9-6.4 4.1-9 5.9H3.5c-.4 0-.6.5-.2.8 4.4 2.5 12.1 6.7 16.9 9.1.4.2.8-.1.8-.5V4.4z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M23.999 2.705a.167.167 0 00-.312-.1 1141.27 1141.27 0 00-6.053 9.375H.218c-.221 0-.301.282-.11.352 7.227 2.73 17.667 6.836 23.5 9.134.15.06.39-.08.39-.18z"/></svg>',
     minecraft:
       '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M4.5 3A1.5 1.5 0 0 0 3 4.5v15A1.5 1.5 0 0 0 4.5 21h15a1.5 1.5 0 0 0 1.5-1.5v-15A1.5 1.5 0 0 0 19.5 3h-15zm2.2 3.8h3.7v3.7H6.7V6.8zm6.9 0h3.7v3.7h-3.7V6.8zm-3.4 3.7h3.6v2.6h1.8v4.6h-1.9v-1.8h-3.4v1.8H8.4v-4.6h1.8v-2.6z"/></svg>',
     roblox:
-      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M6.8 2.6 21.4 6.8 17.2 21.4 2.6 17.2 6.8 2.6zm4.4 7.3-.9 3.1 3.1.9.9-3.1-3.1-.9z"/></svg>',
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="currentColor" aria-hidden="true"><path d="M18.926 23.998 0 18.892 5.075.002 24 5.108ZM15.348 10.09l-5.282-1.453-1.414 5.273 5.282 1.453z"/></svg>',
     userSite:
       '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg>',
     ipNode:
@@ -178,6 +191,7 @@
     if (id === 'grp-social-media' || key === 'globe') return { svg: SVG_BRAND.social, tone: 'tone-social' };
     if (id === 'grp-streaming' || key === 'play') return { svg: SVG_BRAND.streaming, tone: 'tone-streaming' };
     if (id === 'grp-ai-dev' || key === 'code') return { svg: SVG_BRAND.aidev, tone: 'tone-aidev' };
+    if (id === 'grp-cloudflare' || key === 'cloudflare') return { svg: SVG_BRAND.cloudflare, tone: 'tone-cloudflare' };
     if (id === 'grp-games' || key === 'gamepad') return { svg: SVG_BRAND.games, tone: 'tone-games' };
     if (id === 'grp-exclude-ru' || key === 'shield' || group?.list_kind === 'exclude') {
       return { svg: SVG_BRAND.shield, tone: 'tone-shield' };
@@ -235,6 +249,12 @@
       case 'probe-spotify': return { svg: SVG_BRAND.spotify, tone: 'tone-streaming' };
       case 'probe-x': return { svg: SVG_BRAND.x, tone: '' };
       case 'probe-cloudflare': return { svg: SVG_BRAND.cloudflare, tone: 'tone-cloudflare' };
+      case 'probe-soundcloud': return { svg: SVG_BRAND.soundcloud, tone: 'tone-cloudflare' };
+      case 'probe-steam': return { svg: SVG_BRAND.steam, tone: 'tone-google' };
+      case 'probe-roblox': return { svg: SVG_BRAND.roblox, tone: 'tone-roblox' };
+      case 'probe-photon': return { svg: SVG_BRAND.photon, tone: 'tone-games' };
+      case 'probe-riot': return { svg: SVG_BRAND.riot, tone: 'tone-youtube' };
+      case 'probe-epic': return { svg: SVG_BRAND.epic, tone: '' };
       default: return { svg: SVG_BRAND.userSite, tone: '' };
     }
   }
@@ -390,22 +410,50 @@
   }
 
   const MAX_TOASTS = 5;
+  const UNDO_TOAST_MS = 5000;
 
-  function scheduleToastDismiss(item) {
+  function removeToastElement(item) {
+    if (!item) return;
+    if (item._dismissTimer) {
+      clearTimeout(item._dismissTimer);
+      item._dismissTimer = null;
+    }
+    if (item._removeTimer) {
+      clearTimeout(item._removeTimer);
+      item._removeTimer = null;
+    }
+    if (item.dataset.toastClosing === '1') return;
+    item.dataset.toastClosing = '1';
+    item.style.opacity = '0';
+    item.style.transform = 'translateX(20px) scale(0.96)';
+    item.style.transition = 'opacity 0.3s var(--ease-smooth), transform 0.3s var(--ease-smooth)';
+    item._removeTimer = setTimeout(() => {
+      if (item.parentElement) item.remove();
+    }, 300);
+  }
+
+  function evictExcessToasts(shelf) {
+    while (shelf && shelf.children.length >= MAX_TOASTS) {
+      const oldest = shelf.firstElementChild;
+      if (!oldest) break;
+      if (typeof oldest._commitNow === 'function') {
+        oldest._commitNow();
+      }
+      if (oldest._dismissTimer) clearTimeout(oldest._dismissTimer);
+      if (oldest._removeTimer) clearTimeout(oldest._removeTimer);
+      oldest.remove();
+    }
+  }
+
+  function scheduleToastDismiss(item, durationMs = 3200) {
     if (item._dismissTimer) clearTimeout(item._dismissTimer);
     if (item._removeTimer) clearTimeout(item._removeTimer);
     item.style.opacity = '';
     item.style.transform = '';
     item.style.transition = '';
     item._dismissTimer = setTimeout(() => {
-      item.dataset.toastClosing = '1';
-      item.style.opacity = '0';
-      item.style.transform = 'translateX(20px) scale(0.96)';
-      item.style.transition = 'all 0.3s var(--ease-smooth)';
-      item._removeTimer = setTimeout(() => {
-        if (item.parentElement) item.remove();
-      }, 300);
-    }, 3200);
+      removeToastElement(item);
+    }, durationMs);
   }
 
   function showToast(message, type = 'info') {
@@ -419,15 +467,386 @@
         return;
       }
     }
-    while (shelf.children.length >= MAX_TOASTS) {
-      shelf.firstElementChild.remove();
-    }
+    evictExcessToasts(shelf);
     const item = document.createElement('div');
     item.className = `toast-msg${normType !== 'info' ? ` ${normType}` : ''}`;
     item.dataset.toastKey = key;
     item.textContent = message;
     shelf.appendChild(item);
     scheduleToastDismiss(item);
+  }
+
+  function showUndoToast({
+    message,
+    type = 'info',
+    durationMs = UNDO_TOAST_MS,
+    originTab = null,
+    onUndo,
+    onCommit,
+  }) {
+    const shelf = document.getElementById('toast-shelf');
+    if (!shelf) {
+      if (typeof onCommit === 'function') onCommit();
+      return;
+    }
+
+    evictExcessToasts(shelf);
+
+    const normType = type || 'info';
+    const item = document.createElement('div');
+    item.className = `toast-msg has-action${normType !== 'info' ? ` ${normType}` : ''}`;
+    item.style.setProperty('--toast-duration', `${durationMs}ms`);
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'toast-text';
+    textSpan.textContent = message;
+
+    const actionBtn = document.createElement('button');
+    actionBtn.type = 'button';
+    actionBtn.className = 'toast-action-btn';
+    actionBtn.textContent = t('toasts.undoAction');
+
+    const progressEl = document.createElement('span');
+    progressEl.className = 'toast-progress';
+    progressEl.setAttribute('aria-hidden', 'true');
+
+    item.appendChild(textSpan);
+    item.appendChild(actionBtn);
+    item.appendChild(progressEl);
+    shelf.appendChild(item);
+
+    let settled = false;
+    let paused = false;
+    let remainingMs = durationMs;
+    let startedAt = Date.now();
+
+    const commit = () => {
+      if (settled) return Promise.resolve();
+      settled = true;
+      state.pendingUndoCommits.delete(commit);
+      if (item._dismissTimer) {
+        clearTimeout(item._dismissTimer);
+        item._dismissTimer = null;
+      }
+      if (typeof onCommit === 'function') {
+        try {
+          return Promise.resolve(onCommit()).catch(() => {});
+        } catch (_) {}
+      }
+      return Promise.resolve();
+    };
+
+    item._commitNow = commit;
+    state.pendingUndoCommits.add(commit);
+
+    const startCountdown = () => {
+      if (settled) return;
+      startedAt = Date.now();
+      if (item._dismissTimer) clearTimeout(item._dismissTimer);
+      item._dismissTimer = setTimeout(() => {
+        commit();
+        removeToastElement(item);
+      }, Math.max(80, remainingMs));
+    };
+
+    item.addEventListener('pointerenter', () => {
+      if (settled || paused) return;
+      paused = true;
+      const elapsed = Date.now() - startedAt;
+      remainingMs = Math.max(150, remainingMs - elapsed);
+      if (item._dismissTimer) {
+        clearTimeout(item._dismissTimer);
+        item._dismissTimer = null;
+      }
+      item.classList.add('is-paused');
+    });
+
+    item.addEventListener('pointerleave', () => {
+      if (settled || !paused) return;
+      paused = false;
+      item.classList.remove('is-paused');
+      startCountdown();
+    });
+
+    actionBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (settled) return;
+      settled = true;
+      state.pendingUndoCommits.delete(commit);
+      actionBtn.disabled = true;
+      if (item._dismissTimer) {
+        clearTimeout(item._dismissTimer);
+        item._dismissTimer = null;
+      }
+      removeToastElement(item);
+      if (typeof onUndo === 'function') {
+        try {
+          await onUndo();
+          if (originTab && state.activeTab !== originTab) {
+            showToast(t('toasts.undoRestored'), 'success');
+          }
+        } catch (err) {
+          showToast(String(err), 'error');
+        }
+      }
+    });
+
+    startCountdown();
+
+    return {
+      commit,
+      dismiss: () => {
+        if (!settled) {
+          settled = true;
+          state.pendingUndoCommits.delete(commit);
+        }
+        removeToastElement(item);
+      },
+    };
+  }
+
+  function flushPendingUndoCommits() {
+    const commits = [...state.pendingUndoCommits];
+    return Promise.allSettled(
+      commits.map((fn) => {
+        try {
+          return Promise.resolve(fn());
+        } catch (_) {
+          return Promise.resolve();
+        }
+      })
+    );
+  }
+
+  async function syncAdblockSnapshotAfterChange() {
+    await refreshAdblockRuleCount();
+    if (invoke && state.snapshot?.running && state.config?.adblock_enabled) {
+      try {
+        state.snapshot = await invoke('get_engine_snapshot');
+      } catch (_) {}
+    }
+  }
+
+  function cloneJsonSafe(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  async function deleteUserSiteWithUndo(siteId) {
+    if (!state.config) return;
+    const idx = state.config.user_sites.findIndex((s) => s.id === siteId);
+    if (idx < 0) return;
+    const snapshot = cloneJsonSafe(state.config.user_sites[idx]);
+    const wasExpanded = state.expandedSites.has(siteId);
+    state.expandedSites.delete(siteId);
+    state.config.user_sites.splice(idx, 1);
+    await saveCurrentConfig();
+    renderListsTab();
+    renderHomeTab();
+
+    const displayName = snapshot.label || snapshot.domain;
+    showUndoToast({
+      message: t('toasts.siteRemovedNamed', { name: displayName }),
+      type: 'info',
+      originTab: 'lists',
+      onUndo: async () => {
+        if (!state.config) return;
+        if (!state.config.user_sites.some((s) => s.id === snapshot.id)) {
+          const restoreIdx = Math.min(idx, state.config.user_sites.length);
+          state.config.user_sites.splice(restoreIdx, 0, snapshot);
+          if (wasExpanded) state.expandedSites.add(snapshot.id);
+          await saveCurrentConfig();
+          renderListsTab();
+          renderHomeTab();
+        }
+      },
+    });
+  }
+
+  async function deleteIpRuleWithUndo(ruleId) {
+    if (!state.config) return;
+    const idx = state.config.ip_rules.findIndex((r) => r.id === ruleId);
+    if (idx < 0) return;
+    const snapshot = cloneJsonSafe(state.config.ip_rules[idx]);
+    state.config.ip_rules.splice(idx, 1);
+    await saveCurrentConfig();
+    renderListsTab();
+    renderHomeTab();
+
+    showUndoToast({
+      message: t('toasts.ipRemovedNamed', { cidr: snapshot.cidr }),
+      type: 'info',
+      originTab: 'lists',
+      onUndo: async () => {
+        if (!state.config) return;
+        if (!state.config.ip_rules.some((r) => r.id === snapshot.id)) {
+          const restoreIdx = Math.min(idx, state.config.ip_rules.length);
+          state.config.ip_rules.splice(restoreIdx, 0, snapshot);
+          await saveCurrentConfig();
+          renderListsTab();
+          renderHomeTab();
+        }
+      },
+    });
+  }
+
+  async function flushPendingDeleteExternalSourceByUrl(url) {
+    if (!state.config || !url) return;
+    const norm = url.trim().toLowerCase();
+    for (const [sid, meta] of [...state.pendingDeleteSources.entries()]) {
+      const src = state.config.sources.find((s) => s.id === sid);
+      if (src && (src.url || '').trim().toLowerCase() === norm) {
+        if (typeof meta.commitNow === 'function') {
+          await meta.commitNow();
+        }
+      }
+    }
+  }
+
+  async function deleteExternalSourceWithUndo(sourceId) {
+    if (!state.config || state.pendingDeleteSources.has(sourceId)) return;
+    const src = state.config.sources.find((s) => s.id === sourceId);
+    if (!src) return;
+
+    const prevEnabled = Boolean(src.enabled);
+    const wasExpanded = state.expandedSources.has(sourceId);
+    const displayName = src.name || src.url;
+    state.expandedSources.delete(sourceId);
+    src.enabled = false;
+
+    let toastHandle = null;
+    const commitNow = async () => {
+      if (!state.pendingDeleteSources.has(sourceId)) return;
+      state.pendingDeleteSources.delete(sourceId);
+      toastHandle?.dismiss();
+      state.sourcePreviewCache.delete(sourceId);
+      if (!state.config) return;
+      const beforeLen = state.config.sources.length;
+      state.config.sources = state.config.sources.filter((s) => s.id !== sourceId);
+      if (state.config.sources.length !== beforeLen) {
+        await saveCurrentConfig();
+      }
+      renderSourcesTab();
+      renderHomeTab();
+    };
+
+    state.pendingDeleteSources.set(sourceId, { prevEnabled, wasExpanded, commitNow });
+    await saveCurrentConfig();
+    renderSourcesTab();
+    renderHomeTab();
+
+    toastHandle = showUndoToast({
+      message: t('toasts.sourceRemovedNamed', { name: displayName }),
+      type: 'info',
+      originTab: 'sources',
+      onUndo: async () => {
+        if (!state.pendingDeleteSources.has(sourceId)) return;
+        state.pendingDeleteSources.delete(sourceId);
+        const current = state.config?.sources?.find((s) => s.id === sourceId);
+        if (current) {
+          current.enabled = prevEnabled;
+          if (wasExpanded) state.expandedSources.add(sourceId);
+          await saveCurrentConfig();
+          renderSourcesTab();
+          renderHomeTab();
+        }
+      },
+      onCommit: commitNow,
+    });
+  }
+
+  async function deleteAdblockRuleWithUndo(ruleId) {
+    if (!state.config) return;
+    const rules = state.config.adblock_user_rules || [];
+    const idx = rules.findIndex((r) => r.id === ruleId);
+    if (idx < 0) return;
+    const snapshot = cloneJsonSafe(rules[idx]);
+    rules.splice(idx, 1);
+    await saveCurrentConfig();
+    await syncAdblockSnapshotAfterChange();
+    renderAdblockTab();
+
+    showUndoToast({
+      message: t('toasts.adblockRuleRemovedNamed', { domain: snapshot.domain }),
+      type: 'info',
+      originTab: 'adblock',
+      onUndo: async () => {
+        if (!state.config) return;
+        if (!Array.isArray(state.config.adblock_user_rules)) {
+          state.config.adblock_user_rules = [];
+        }
+        if (!state.config.adblock_user_rules.some((r) => r.id === snapshot.id)) {
+          const restoreIdx = Math.min(idx, state.config.adblock_user_rules.length);
+          state.config.adblock_user_rules.splice(restoreIdx, 0, snapshot);
+          await saveCurrentConfig();
+          await syncAdblockSnapshotAfterChange();
+          renderAdblockTab();
+        }
+      },
+    });
+  }
+
+  async function flushPendingDeleteAdblockSourceByUrl(url) {
+    if (!state.config || !url) return;
+    const norm = url.trim().toLowerCase();
+    for (const [sid, meta] of [...state.pendingDeleteAdblockSources.entries()]) {
+      const src = (state.config.adblock_sources || []).find((s) => s.id === sid);
+      if (src && (src.url || '').trim().toLowerCase() === norm) {
+        if (typeof meta.commitNow === 'function') {
+          await meta.commitNow();
+        }
+      }
+    }
+  }
+
+  async function deleteAdblockSourceWithUndo(sourceId) {
+    if (!state.config || state.pendingDeleteAdblockSources.has(sourceId)) return;
+    const list = state.config.adblock_sources || [];
+    const src = list.find((s) => s.id === sourceId);
+    if (!src) return;
+
+    const prevEnabled = Boolean(src.enabled);
+    const displayName = src.name || src.url;
+    src.enabled = false;
+
+    let toastHandle = null;
+    const commitNow = async () => {
+      if (!state.pendingDeleteAdblockSources.has(sourceId)) return;
+      state.pendingDeleteAdblockSources.delete(sourceId);
+      toastHandle?.dismiss();
+      if (invoke) {
+        try {
+          await invoke('remove_adblock_source_cmd', { sourceId });
+        } catch (_) {}
+      }
+      if (state.config && Array.isArray(state.config.adblock_sources)) {
+        state.config.adblock_sources = state.config.adblock_sources.filter((s) => s.id !== sourceId);
+      }
+      await syncAdblockSnapshotAfterChange();
+      renderAdblockTab();
+    };
+
+    state.pendingDeleteAdblockSources.set(sourceId, { prevEnabled, commitNow });
+    await saveCurrentConfig();
+    await syncAdblockSnapshotAfterChange();
+    renderAdblockTab();
+
+    toastHandle = showUndoToast({
+      message: t('toasts.adblockSourceRemovedNamed', { name: displayName }),
+      type: 'info',
+      originTab: 'adblock',
+      onUndo: async () => {
+        if (!state.pendingDeleteAdblockSources.has(sourceId)) return;
+        state.pendingDeleteAdblockSources.delete(sourceId);
+        const current = (state.config?.adblock_sources || []).find((s) => s.id === sourceId);
+        if (current) {
+          current.enabled = prevEnabled;
+          await saveCurrentConfig();
+          await syncAdblockSnapshotAfterChange();
+          renderAdblockTab();
+        }
+      },
+      onCommit: commitNow,
+    });
   }
 
   const AUTO_TRUNCATE_SELECTOR = [
@@ -786,7 +1205,7 @@
     const idx = site.tags.indexOf(tag);
     if (idx >= 0) site.tags.splice(idx, 1);
     else site.tags.push(tag);
-    await saveCurrentConfig(false);
+    await saveCurrentConfig();
     renderListsTab();
   }
 
@@ -933,12 +1352,12 @@
           openSiteMetaModal(target.id);
         } else if (action === 'toggle_enabled') {
           target.enabled = !target.enabled;
-          await saveCurrentConfig(false);
+          await saveCurrentConfig();
           renderListsTab();
           renderHomeTab();
         } else if (action === 'move_kind') {
           target.list_kind = target.list_kind === 'exclude' ? 'include' : 'exclude';
-          await saveCurrentConfig(false);
+          await saveCurrentConfig();
           showToast(t('toasts.siteMoved', { domain: target.domain }), 'info');
           renderListsTab();
           renderHomeTab();
@@ -948,11 +1367,7 @@
             showToast(t('toasts.domainCopied', { domain: target.domain }), 'success');
           } catch (_) {}
         } else if (action === 'delete_site') {
-          state.config.user_sites = state.config.user_sites.filter((s) => s.id !== target.id);
-          await saveCurrentConfig(false);
-          showToast(t('toasts.siteRemoved'), 'info');
-          renderListsTab();
-          renderHomeTab();
+          await deleteUserSiteWithUndo(target.id);
         }
       });
     });
@@ -1151,6 +1566,16 @@
           closeAllDropdowns();
           return;
         }
+        if (isModalVisible('modal-welcome')) {
+          if (!state.welcomeMorphing) {
+            closeWelcomeOnboarding({ save: true });
+          }
+          return;
+        }
+        if (isModalVisible('modal-probe-picker')) {
+          closeModal('modal-probe-picker');
+          return;
+        }
         if (isModalVisible('modal-site-meta')) {
           closeModal('modal-site-meta');
           return;
@@ -1186,9 +1611,11 @@
 
   function hasOpenModal() {
     return (
+      isModalVisible('modal-welcome') ||
       isModalVisible('modal-settings') ||
       isModalVisible('modal-confirm') ||
       isModalVisible('modal-site-meta') ||
+      isModalVisible('modal-probe-picker') ||
       isModalVisible('modal-hub-guard')
     );
   }
@@ -1284,6 +1711,7 @@
       `;
       item.addEventListener('click', (e) => {
         e.stopPropagation();
+        cfg.selectedValue = opt.value;
         const lbl = document.getElementById(cfg.labelId);
         if (lbl) lbl.textContent = opt.label;
         closeAllDropdowns();
@@ -1453,6 +1881,9 @@
         (typeof fresh.high_contrast === 'boolean' && fresh.high_contrast !== prevHighContrast)
       ) {
         renderSettingsModal();
+        if (state.welcomeOpen) {
+          syncWelcomeUiState();
+        }
       }
     } catch (_) {}
   }
@@ -1465,23 +1896,37 @@
     } catch (_) {}
   }
 
-  async function saveCurrentConfig(showFeedback = false) {
+  let configSaveVersion = 0;
+  let configSaveInFlight = false;
+
+  async function saveCurrentConfig() {
     if (!invoke || !state.config) return;
+    configSaveVersion += 1;
+    if (configSaveInFlight) return;
+    configSaveInFlight = true;
     try {
-      state.config = await invoke('save_config_cmd', { newConfig: state.config });
-      await refreshAdblockRuleCount();
-      if (showFeedback) showToast(t('toasts.saved'), 'success');
+      let lastSavedVersion = 0;
+      while (lastSavedVersion < configSaveVersion) {
+        lastSavedVersion = configSaveVersion;
+        const saved = await invoke('save_config_cmd', { newConfig: state.config });
+        if (configSaveVersion === lastSavedVersion) {
+          state.config = saved;
+        }
+        await refreshAdblockRuleCount();
+      }
     } catch (err) {
       showToast(String(err), 'error');
+    } finally {
+      configSaveInFlight = false;
     }
   }
 
   function updateVersionBadges() {
-    const label = `v${state.appVersion || '1.0.0'}`;
+    const ver = state.appVersion || '1.0.1';
     const tb = document.getElementById('titlebar-version-tag');
     const ab = document.getElementById('about-version-tag');
-    if (tb) tb.textContent = label;
-    if (ab) ab.textContent = label;
+    if (tb) tb.textContent = `v${ver}`;
+    if (ab) ab.textContent = t('settings.aboutVersion', { version: ver });
   }
 
   function renderUpdateBanner() {
@@ -1751,7 +2196,7 @@
       state.config.active_strategy_id,
       async (val) => {
         state.config.active_strategy_id = val;
-        await saveCurrentConfig(false);
+        await saveCurrentConfig();
         renderHomeTab();
         renderStrategiesTab();
       }
@@ -1793,12 +2238,15 @@
       state.config.filter_mode,
       async (val) => {
         state.config.filter_mode = val;
-        await saveCurrentConfig(false);
+        await saveCurrentConfig();
         renderHomeTab();
       }
     );
 
     renderServiceProbes();
+    if (state.welcomeOpen) {
+      syncWelcomeUiState();
+    }
   }
 
   function countEnabledIncludeDomains() {
@@ -2083,21 +2531,433 @@
     }
   }
 
+  function isProbeTargetInLists(cfg, pt) {
+    if (!cfg || !pt) return true;
+    if (cfg.filter_mode === 'all_except_exclude') return true;
+    if (!pt.list_group_id) return true;
+    const grp = (cfg.site_groups || []).find((g) => g.id === pt.list_group_id);
+    if (!grp) return true;
+    if (!grp.enabled) return false;
+    if (pt.list_subgroup_id) {
+      const sub = (grp.subgroups || []).find((s) => s.id === pt.list_subgroup_id);
+      if (sub) return Boolean(sub.enabled);
+    }
+    return true;
+  }
+
+  function getEffectiveBenchmarkKey(cfg) {
+    if (!cfg || !Array.isArray(cfg.probe_targets)) return '';
+    return cfg.probe_targets
+      .filter((pt) => pt.enabled && isProbeTargetInLists(cfg, pt))
+      .map((pt) => pt.id)
+      .sort()
+      .join(',');
+  }
+
+  function syncBenchmarkBaseline(cfg, force = false) {
+    if (!cfg) return;
+    if (!force && state.benchmarkBaselineKey !== null) return;
+    if (Array.isArray(cfg.benchmark_targets_snapshot) && cfg.benchmark_targets_snapshot.length > 0) {
+      state.benchmarkBaselineKey = [...cfg.benchmark_targets_snapshot].sort().join(',');
+    } else {
+      state.benchmarkBaselineKey = getEffectiveBenchmarkKey(cfg);
+    }
+  }
+
+  function extractHostFromUrl(rawUrl) {
+    try {
+      return new URL(rawUrl).hostname;
+    } catch (_) {
+      return String(rawUrl || '').replace(/^https?:\/\//, '').split('/')[0];
+    }
+  }
+
+  function renderProbeRetuneHint() {
+    const hint = document.getElementById('probe-retune-hint');
+    if (!hint || !state.config) return;
+    syncBenchmarkBaseline(state.config, false);
+    const currentKey = getEffectiveBenchmarkKey(state.config);
+    const shouldShow =
+      state.benchmarkBaselineKey !== null &&
+      currentKey !== state.benchmarkBaselineKey &&
+      !state.benchmarkRunning;
+    hint.classList.toggle('hidden', !shouldShow);
+    const btn = document.getElementById('btn-probe-retune');
+    if (btn) {
+      const driverReady = Boolean(state.driverStatus?.installed);
+      const driverBusy = Boolean(state.driverInstalling);
+      btn.disabled = !driverReady || driverBusy || state.benchmarkRunning;
+    }
+  }
+
+  async function probeSingleService(targetId) {
+    if (!invoke || !targetId || state.probingSingleIds.has(targetId)) return;
+    state.probingSingleIds.add(targetId);
+    state.lastProbesSig = null;
+    renderServiceProbes();
+    try {
+      const res = await invoke('probe_single_service_cmd', { targetId });
+      if (res) {
+        state.serviceProbes.set(res.id, res);
+      }
+    } catch (err) {
+      showToast(String(err), 'error');
+    } finally {
+      state.probingSingleIds.delete(targetId);
+      state.lastProbesSig = null;
+      renderServiceProbes();
+    }
+  }
+
+  function navigateToServiceInLists(pt) {
+    if (!pt?.list_group_id) return;
+    const group = state.config?.site_groups?.find((g) => g.id === pt.list_group_id);
+    const targetKind = group?.list_kind === 'exclude' ? 'exclude' : 'include';
+    const hasSubgroups = Array.isArray(group?.subgroups) && group.subgroups.length > 0;
+
+    state.activeTab = 'lists';
+    document.querySelectorAll('#main-nav .nav-tab').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === 'lists');
+    });
+    document.querySelectorAll('.tab-pane').forEach((p) => {
+      p.classList.toggle('active', p.id === 'tab-lists');
+    });
+
+    state.listView = targetKind;
+    document.querySelectorAll('#lists-kind-tabs .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.listView === targetKind);
+    });
+
+    if (state.listSearch) {
+      state.listSearch = '';
+      const searchInput = document.getElementById('input-lists-search');
+      if (searchInput) searchInput.value = '';
+      updateSearchClearVisibility();
+    }
+    state.selectedSiteTag = null;
+
+    const grpSectionKey = `${targetKind}:groups`;
+    if (state.collapsedListSections.delete(grpSectionKey)) {
+      try {
+        localStorage.setItem(
+          'openway_collapsed_list_sections',
+          JSON.stringify([...state.collapsedListSections])
+        );
+      } catch (_) {}
+    }
+
+    if (pt.list_subgroup_id || hasSubgroups) {
+      state.expandedGroups.add(pt.list_group_id);
+    }
+
+    renderListsTab();
+
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const card = document.querySelector(
+          `#lists-dynamic-body .site-card[data-group-card="${CSS.escape(pt.list_group_id)}"]`
+        );
+        if (!card) return;
+        const subRow = pt.list_subgroup_id
+          ? card.querySelector(
+              `.subgroup-row[data-subgroup-id="${CSS.escape(pt.list_subgroup_id)}"]`
+            )
+          : null;
+        const focusEl = subRow || card;
+
+        document
+          .querySelectorAll('#lists-dynamic-body .is-jump-highlight')
+          .forEach((el) => el.classList.remove('is-jump-highlight'));
+
+        focusEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        void focusEl.offsetWidth;
+        focusEl.classList.add('is-jump-highlight');
+        clearTimeout(focusEl._jumpHighlightTimer);
+        focusEl._jumpHighlightTimer = setTimeout(() => {
+          focusEl.classList.remove('is-jump-highlight');
+        }, 1900);
+      });
+    });
+  }
+
+  function showServiceProbeContextMenu(pt, x, y) {
+    const menu = document.getElementById('app-context-menu');
+    if (!menu || !pt || !state.config) return;
+    hideContextMenu();
+
+    const iconMeta = getProbeIconMeta(pt.id);
+    const inLists = isProbeTargetInLists(state.config, pt);
+    const hasLinkedList = Boolean(
+      pt.list_group_id && state.config.filter_mode !== 'all_except_exclude'
+    );
+    const host = extractHostFromUrl(pt.url);
+    const badgeText = !inLists
+      ? t('ctx.probeOffListsBadge')
+      : pt.required
+      ? t('ctx.probeRequiredBadge')
+      : t('ctx.probeInTuningBadge');
+
+    let listActionsHtml = '';
+    if (hasLinkedList) {
+      if (!inLists) {
+        listActionsHtml += `
+          <button class="context-menu-item primary" type="button" data-action="enable_in_lists">
+            <div class="context-menu-item-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+                <line x1="12" y1="2" x2="12" y2="12"></line>
+              </svg>
+              <span>${escapeHtml(t('ctx.probeEnableInLists'))}</span>
+            </div>
+          </button>
+        `;
+      } else {
+        listActionsHtml += `
+          <button class="context-menu-item" type="button" data-action="disable_in_lists">
+            <div class="context-menu-item-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+                <line x1="12" y1="2" x2="12" y2="12"></line>
+              </svg>
+              <span>${escapeHtml(t('ctx.probeDisableInLists'))}</span>
+            </div>
+          </button>
+        `;
+      }
+      listActionsHtml += `
+        <button class="context-menu-item" type="button" data-action="goto_lists">
+          <div class="context-menu-item-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="8" y1="6" x2="21" y2="6"></line>
+              <line x1="8" y1="12" x2="21" y2="12"></line>
+              <line x1="8" y1="18" x2="21" y2="18"></line>
+              <line x1="3" y1="6" x2="3.01" y2="6"></line>
+              <line x1="3" y1="12" x2="3.01" y2="12"></line>
+              <line x1="3" y1="18" x2="3.01" y2="18"></line>
+            </svg>
+            <span>${escapeHtml(t('ctx.probeOpenInLists'))}</span>
+          </div>
+        </button>
+      `;
+    }
+
+    const removeHtml = !pt.required
+      ? `
+        <div class="context-menu-divider"></div>
+        <button class="context-menu-item danger" type="button" data-action="remove_probe">
+          <div class="context-menu-item-left">
+            ${TRASH_SVG}
+            <span>${escapeHtml(t('ctx.probeRemove'))}</span>
+          </div>
+        </button>
+      `
+      : '';
+
+    menu.innerHTML = `
+      <div class="context-menu-header">
+        <div class="context-menu-header-icon service-brand-icon ${iconMeta.tone}" aria-hidden="true">${iconMeta.svg}</div>
+        <div class="context-menu-header-info">
+          <span class="context-menu-header-name">${escapeHtml(pt.name)}</span>
+          <div class="context-menu-header-meta">
+            <span>${escapeHtml(host)}</span>
+            <span class="context-menu-header-badge">${escapeHtml(badgeText)}</span>
+          </div>
+        </div>
+      </div>
+      <button class="context-menu-item" type="button" data-action="probe_one">
+        <div class="context-menu-item-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+          <span>${escapeHtml(t('ctx.probeCheckNow'))}</span>
+        </div>
+      </button>
+      ${listActionsHtml ? `<div class="context-menu-divider"></div>${listActionsHtml}` : ''}
+      ${removeHtml}
+    `;
+
+    positionAndShowContextMenu(x, y, false, null);
+
+    menu.querySelectorAll('.context-menu-item').forEach((item) => {
+      item.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const action = item.dataset.action;
+        hideContextMenu();
+        if (!state.config) return;
+        const target = state.config.probe_targets.find((p) => p.id === pt.id);
+        if (!target) return;
+
+        if (action === 'probe_one') {
+          await probeSingleService(target.id);
+        } else if (action === 'enable_in_lists') {
+          const grp = state.config.site_groups.find((g) => g.id === target.list_group_id);
+          if (grp) {
+            grp.enabled = true;
+            if (target.list_subgroup_id) {
+              const sub = (grp.subgroups || []).find((s) => s.id === target.list_subgroup_id);
+              if (sub) sub.enabled = true;
+            }
+            await saveCurrentConfig();
+            state.lastProbesSig = null;
+            renderHomeTab();
+            renderListsTab();
+            showToast(t('toasts.probeListEnabled', { name: target.name }), 'success');
+            probeSingleService(target.id);
+          }
+        } else if (action === 'disable_in_lists') {
+          const grp = state.config.site_groups.find((g) => g.id === target.list_group_id);
+          if (grp) {
+            if (target.list_subgroup_id && Array.isArray(grp.subgroups) && grp.subgroups.length > 1) {
+              const sub = grp.subgroups.find((s) => s.id === target.list_subgroup_id);
+              if (sub) sub.enabled = false;
+            } else {
+              grp.enabled = false;
+            }
+            await saveCurrentConfig();
+            state.lastProbesSig = null;
+            renderHomeTab();
+            renderListsTab();
+            showToast(t('toasts.probeListDisabled', { name: target.name }), 'info');
+          }
+        } else if (action === 'goto_lists') {
+          navigateToServiceInLists(target);
+        } else if (action === 'remove_probe' && !target.required) {
+          const prevCustomized = Boolean(state.config.probe_targets_customized);
+          const removedId = target.id;
+          const removedName = target.name;
+          target.enabled = false;
+          state.config.probe_targets_customized = true;
+          await saveCurrentConfig();
+          state.lastProbesSig = null;
+          renderServiceProbes();
+          showUndoToast({
+            message: t('toasts.probeRemoved', { name: removedName }),
+            type: 'info',
+            originTab: 'home',
+            onUndo: async () => {
+              const current = state.config?.probe_targets?.find((p) => p.id === removedId);
+              if (!current) return;
+              current.enabled = true;
+              state.config.probe_targets_customized = prevCustomized;
+              await saveCurrentConfig();
+              state.lastProbesSig = null;
+              renderServiceProbes();
+            },
+          });
+        }
+      });
+    });
+  }
+
+  function updateProbePickerStates() {
+    const grid = document.getElementById('probe-picker-grid');
+    const countBadge = document.getElementById('probe-picker-count');
+    if (!grid || !state.config) return;
+
+    const optionals = state.config.probe_targets.filter((pt) => !pt.required);
+    const activeExtra = optionals.filter((pt) => pt.enabled).length;
+    if (countBadge) {
+      countBadge.textContent =
+        activeExtra > 0
+          ? t('probePicker.addedCount', { count: activeExtra })
+          : t('probePicker.noneAdded');
+    }
+
+    optionals.forEach((pt) => {
+      const btn = grid.querySelector(`button[data-picker-id="${CSS.escape(pt.id)}"]`);
+      if (!btn) return;
+      const inLists = isProbeTargetInLists(state.config, pt);
+      btn.classList.toggle('is-selected', Boolean(pt.enabled));
+      btn.classList.toggle('is-list-off', !inLists);
+      btn.setAttribute('aria-pressed', String(Boolean(pt.enabled)));
+    });
+  }
+
+  function renderProbePickerModal() {
+    const grid = document.getElementById('probe-picker-grid');
+    const countBadge = document.getElementById('probe-picker-count');
+    if (!grid || !state.config) return;
+
+    const optionals = state.config.probe_targets.filter((pt) => !pt.required);
+    const activeExtra = optionals.filter((pt) => pt.enabled).length;
+    if (countBadge) {
+      countBadge.textContent =
+        activeExtra > 0
+          ? t('probePicker.addedCount', { count: activeExtra })
+          : t('probePicker.noneAdded');
+    }
+
+    grid.innerHTML = '';
+    optionals.forEach((pt) => {
+      const iconMeta = getProbeIconMeta(pt.id);
+      const inLists = isProbeTargetInLists(state.config, pt);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.pickerId = pt.id;
+      btn.className = `probe-picker-item${pt.enabled ? ' is-selected' : ''}${inLists ? '' : ' is-list-off'}`;
+      btn.setAttribute('aria-pressed', String(Boolean(pt.enabled)));
+      btn.innerHTML = `
+        <span class="service-brand-icon ${iconMeta.tone}" aria-hidden="true">${iconMeta.svg}</span>
+        <span class="probe-picker-item-info">
+          <span class="probe-picker-item-name">${escapeHtml(pt.name)}</span>
+          ${!inLists ? `<span class="probe-picker-item-sub">${escapeHtml(t('probePicker.offInLists'))}</span>` : ''}
+        </span>
+        <span class="probe-picker-check" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+        </span>
+      `;
+      btn.addEventListener('click', () => {
+        if (!state.config) return;
+        const target = state.config.probe_targets.find((p) => p.id === pt.id);
+        if (!target || target.required) return;
+        const nextEnabled = !target.enabled;
+        target.enabled = nextEnabled;
+        state.config.probe_targets_customized = true;
+        updateProbePickerStates();
+        state.lastProbesSig = null;
+        renderServiceProbes();
+        saveCurrentConfig();
+        if (nextEnabled) {
+          probeSingleService(target.id);
+        }
+      });
+      grid.appendChild(btn);
+    });
+  }
+
+  function openProbePickerModal() {
+    if (!state.config) return;
+    renderProbePickerModal();
+    openModal('modal-probe-picker');
+  }
+
   function renderServiceProbes() {
     const grid = document.getElementById('services-grid');
     if (!grid || !state.config) return;
+    renderProbeRetuneHint();
+
     const enabledTargets = state.config.probe_targets.filter((pt) => pt.enabled);
+    const hasAnyOptional = state.config.probe_targets.some((pt) => !pt.required);
+    const hasAvailableOptional = state.config.probe_targets.some((pt) => !pt.required && !pt.enabled);
     const activeLang = window.I18nManager?.getLanguage() || 'ru';
     const sig =
       activeLang +
       '|' +
+      (hasAnyOptional ? (hasAvailableOptional ? 'add' : 'manage') : 'none') +
+      '|' +
       enabledTargets
         .map((pt) => {
           const res = state.serviceProbes.get(pt.id);
-          return `${pt.id}:${pt.name}:${res ? `${res.reachable ? 1 : 0}:${res.latency_ms ?? ''}:${res.error || ''}` : '-'}`;
+          const inLists = isProbeTargetInLists(state.config, pt) ? 1 : 0;
+          const busy = state.probingSingleIds.has(pt.id) ? 1 : 0;
+          return `${pt.id}:${pt.name}:${inLists}:${busy}:${res ? `${res.reachable ? 1 : 0}:${res.latency_ms ?? ''}:${res.error || ''}` : '-'}`;
         })
         .join('|');
-    if (sig === state.lastProbesSig && grid.childElementCount === enabledTargets.length) {
+    const expectedCount = enabledTargets.length + (hasAnyOptional ? 1 : 0);
+    if (sig === state.lastProbesSig && grid.childElementCount === expectedCount) {
       return;
     }
     state.lastProbesSig = sig;
@@ -2105,27 +2965,92 @@
 
     enabledTargets.forEach((pt) => {
       const res = state.serviceProbes.get(pt.id);
-      const dotClass = !res ? '' : res.reachable ? 'ok' : 'fail';
-      const metaClass = !res ? '' : res.reachable ? 'ok' : 'fail';
-      const metaText = !res
-        ? t('home.serviceIdle')
-        : res.reachable
-        ? `${res.latency_ms ?? 0} ms · ${t('home.serviceOk')}`
-        : formatProbeError(res.error);
+      const inLists = isProbeTargetInLists(state.config, pt);
+      const isProbing = state.probingSingleIds.has(pt.id);
+      const dotClass = !res || isProbing ? '' : res.reachable ? 'ok' : 'fail';
+      const metaClass = !inLists ? 'off-lists' : !res || isProbing ? '' : res.reachable ? 'ok' : 'fail';
+
+      let metaText;
+      if (isProbing) {
+        metaText = t('home.serviceCheckingOne');
+      } else if (!inLists) {
+        metaText = res?.reachable
+          ? `${t('home.serviceOffLists')} · ${res.latency_ms ?? 0} ms`
+          : t('home.serviceOffLists');
+      } else if (!res) {
+        metaText = t('home.serviceIdle');
+      } else if (res.reachable) {
+        metaText = `${res.latency_ms ?? 0} ms · ${t('home.serviceOk')}`;
+      } else {
+        metaText = formatProbeError(res.error);
+      }
 
       const iconMeta = getProbeIconMeta(pt.id);
       const chip = document.createElement('div');
-      chip.className = 'service-chip';
+      chip.className = `service-chip${inLists ? '' : ' is-list-disabled'}${isProbing ? ' is-probing' : ''}`;
+      chip.dataset.probeId = pt.id;
+      if (!inLists) {
+        chip.dataset.tooltip = t('home.serviceOffListsTooltip');
+      }
+      const statusIndicatorHtml = !inLists
+        ? `<span class="service-off-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <line x1="5.6" y1="5.6" x2="18.4" y2="18.4"></line>
+            </svg>
+          </span>`
+        : `<span class="service-dot ${dotClass}"></span>`;
+
       chip.innerHTML = `
         <div class="service-chip-top">
           <span class="service-brand-icon ${iconMeta.tone}" aria-hidden="true">${iconMeta.svg}</span>
           <span class="service-name">${escapeHtml(pt.name)}</span>
-          <span class="service-dot ${dotClass}"></span>
+          ${statusIndicatorHtml}
         </div>
         <span class="service-meta ${metaClass}">${escapeHtml(metaText)}</span>
       `;
+      chip.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showServiceProbeContextMenu(pt, e.clientX, e.clientY);
+      });
       grid.appendChild(chip);
     });
+
+    if (hasAnyOptional) {
+      const addCard = document.createElement('button');
+      addCard.type = 'button';
+      addCard.className = 'service-chip service-chip-add';
+      addCard.dataset.tooltip = t(
+        hasAvailableOptional ? 'home.addServiceTooltip' : 'home.manageServicesTooltip'
+      );
+      const iconSvg = hasAvailableOptional
+        ? `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>`
+        : `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="4" y1="21" x2="4" y2="14"></line>
+              <line x1="4" y1="10" x2="4" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="12"></line>
+              <line x1="12" y1="8" x2="12" y2="3"></line>
+              <line x1="20" y1="21" x2="20" y2="16"></line>
+              <line x1="20" y1="12" x2="20" y2="3"></line>
+              <line x1="1" y1="14" x2="7" y2="14"></line>
+              <line x1="9" y1="8" x2="15" y2="8"></line>
+              <line x1="17" y1="16" x2="23" y2="16"></line>
+            </svg>`;
+      const labelText = t(hasAvailableOptional ? 'home.addServiceCard' : 'home.manageServicesCard');
+      addCard.innerHTML = `
+        <span class="service-add-inner">
+          <span class="service-add-icon" aria-hidden="true">${iconSvg}</span>
+          <span class="service-add-label">${escapeHtml(labelText)}</span>
+        </span>
+      `;
+      addCard.addEventListener('click', () => openProbePickerModal());
+      grid.appendChild(addCard);
+    }
+
     snapshotGridFlip(grid);
   }
 
@@ -2548,7 +3473,7 @@
           ? `<div class="subgroups-drawer">${g.subgroups
               .map(
                 (sub) => `
-                  <div class="subgroup-row${!g.enabled || !sub.enabled ? ' is-muted' : ''}">
+                  <div class="subgroup-row${!g.enabled || !sub.enabled ? ' is-muted' : ''}" data-subgroup-id="${escapeHtml(sub.id)}">
                     <div class="subgroup-left">
                       <span class="subgroup-icon-box" aria-hidden="true">${getSubgroupIconSvg(sub.id)}</span>
                       <div class="subgroup-info">
@@ -2880,7 +3805,9 @@
     }
 
     const presetsGrid = document.getElementById('adblock-presets-grid');
-    const abSources = state.config.adblock_sources || [];
+    const abSources = (state.config.adblock_sources || []).filter(
+      (s) => !state.pendingDeleteAdblockSources.has(s.id)
+    );
     const isRu = (window.I18nManager?.getLanguage() || 'ru') === 'ru';
     if (presetsGrid) {
       presetsGrid.innerHTML = '';
@@ -2972,7 +3899,11 @@
     const list = document.getElementById('sources-list');
     list.innerHTML = '';
 
-    if (state.config.sources.length === 0) {
+    const visibleSources = (state.config.sources || []).filter(
+      (s) => !state.pendingDeleteSources.has(s.id)
+    );
+
+    if (visibleSources.length === 0) {
       list.innerHTML = `<div class="card empty-state">${escapeHtml(t('sources.emptySources'))}</div>`;
       return;
     }
@@ -2985,7 +3916,7 @@
       mixed_list: t('sources.fmtMixedList'),
     };
 
-    state.config.sources.forEach((src) => {
+    visibleSources.forEach((src) => {
       const card = document.createElement('div');
       card.className = `site-card${src.enabled ? '' : ' is-disabled'}`;
       const syncMeta = src.last_updated
@@ -3317,7 +4248,7 @@
         if (!state.config || (state.hubInstalled && state.config.sync_with_hub)) return;
         state.config.theme = val;
         window.ThemeManager.setTheme(val, true, resolveThemeTransitionOptions(clickEv));
-        await saveCurrentConfig(true);
+        await saveCurrentConfig();
       }
     );
 
@@ -3369,7 +4300,7 @@
       state.config.quic_mode,
       async (val) => {
         state.config.quic_mode = val;
-        await saveCurrentConfig(true);
+        await saveCurrentConfig();
       }
     );
 
@@ -3386,7 +4317,7 @@
       state.config.doh_provider || 'auto',
       async (val) => {
         state.config.doh_provider = val;
-        await saveCurrentConfig(true);
+        await saveCurrentConfig();
       }
     );
 
@@ -3413,6 +4344,567 @@
     renderSourcesTab();
     renderDiagnosticsTab(true);
     renderSettingsModal();
+    if (state.welcomeOpen) {
+      syncWelcomeUiState();
+    }
+  }
+
+  function prefersReducedMotion() {
+    return Boolean(
+      typeof window !== 'undefined' &&
+        window.matchMedia &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  }
+
+  function shouldShowOnboardingOnStartup() {
+    try {
+      if (state.config?.start_minimized) return false;
+      if (state.config?.onboarding_completed || state.config?.first_run_tuned) return false;
+      if (localStorage.getItem('openway_onboarding_seen') === 'true') return false;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function markOnboardingCompleted() {
+    try {
+      localStorage.setItem('openway_onboarding_seen', 'true');
+    } catch (_) {}
+    if (state.config && !state.config.onboarding_completed) {
+      state.config.onboarding_completed = true;
+      saveCurrentConfig();
+    }
+  }
+
+  function clearWelcomeMorphTimers() {
+    if (Array.isArray(state.welcomeMorphTimers) && state.welcomeMorphTimers.length) {
+      state.welcomeMorphTimers.forEach((id) => clearTimeout(id));
+      state.welcomeMorphTimers = [];
+    }
+    if (state.welcomeFlightAnim) {
+      try {
+        state.welcomeFlightAnim.cancel();
+      } catch (_) {}
+      state.welcomeFlightAnim = null;
+    }
+  }
+
+  function syncWelcomeUiState() {
+    const modal = document.getElementById('modal-welcome');
+    if (!modal) return;
+
+    const curLang = state.config?.language || window.I18nManager?.getLanguage() || 'ru';
+    const curTheme = state.config?.theme || window.ThemeManager?.getTheme() || 'monochrome';
+    const curMode = state.config?.theme_mode || window.ThemeManager?.getMode() || 'dark';
+
+    modal.querySelectorAll('#welcome-lang-picker [data-welcome-lang]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.welcomeLang === curLang);
+    });
+
+    modal.querySelectorAll('#welcome-mode-picker [data-welcome-mode]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.welcomeMode === curMode);
+    });
+
+    modal.querySelectorAll('#welcome-theme-picker [data-welcome-theme]').forEach((card) => {
+      const isMatch = card.dataset.welcomeTheme === curTheme;
+      card.classList.toggle('active', isMatch);
+      card.setAttribute('aria-checked', String(isMatch));
+      card.tabIndex = isMatch ? 0 : -1;
+    });
+
+    const autoWin = document.getElementById('welcome-autostart');
+    if (autoWin && state.config) {
+      autoWin.checked = Boolean(state.config.autostart);
+    }
+    const autoBypass = document.getElementById('welcome-auto-start-bypass');
+    if (autoBypass && state.config) {
+      autoBypass.checked = Boolean(state.config.auto_start_bypass);
+    }
+
+    const isRetune = Boolean(state.config?.first_run_tuned);
+    const titleEl = document.getElementById('welcome-step2-title');
+    const subEl = document.getElementById('welcome-step2-subtitle');
+    if (titleEl) {
+      titleEl.textContent = t(isRetune ? 'welcome.step2TitleRetune' : 'welcome.step2Title');
+    }
+    if (subEl) {
+      subEl.textContent = t(isRetune ? 'welcome.step2SubtitleRetune' : 'welcome.step2Subtitle');
+    }
+
+    const driverReady = invoke ? Boolean(state.driverStatus?.installed) : true;
+    const driverBusy = Boolean(state.driverInstalling);
+    const powerBtn = document.getElementById('btn-welcome-power');
+    const statusEl = document.getElementById('welcome-power-status');
+    const metaEl = document.getElementById('welcome-power-meta');
+
+    if (powerBtn && !state.welcomeMorphing) {
+      powerBtn.disabled = driverBusy;
+      powerBtn.classList.toggle('is-busy', driverBusy);
+    }
+    if (statusEl) {
+      if (driverBusy) {
+        statusEl.textContent = t('welcome.powerHintDriverBusy');
+      } else if (!driverReady) {
+        statusEl.textContent = t('welcome.powerHintDriverMissing');
+      } else {
+        statusEl.textContent = t('welcome.powerHintReady');
+      }
+    }
+    if (metaEl) {
+      metaEl.classList.toggle('hidden', !driverReady || driverBusy);
+      metaEl.textContent = t('welcome.powerHintMeta');
+    }
+  }
+
+  function updateWelcomeStepper(step) {
+    const modal = document.getElementById('modal-welcome');
+    if (!modal) return;
+    modal.setAttribute('data-step', String(step));
+    modal.querySelectorAll('[data-welcome-step-nav]').forEach((btn) => {
+      const btnStep = Number(btn.dataset.welcomeStepNav);
+      const isCurrent = btnStep === step;
+      const isDone = btnStep < step;
+      btn.classList.toggle('is-active', isCurrent);
+      btn.classList.toggle('is-done', isDone);
+      btn.setAttribute('aria-selected', String(isCurrent));
+    });
+  }
+
+  function setWelcomeStep(nextStep, animate = true) {
+    if (state.welcomeMorphing) return;
+    const target = nextStep === 2 ? 2 : 1;
+    const modal = document.getElementById('modal-welcome');
+    const step1 = document.getElementById('welcome-step-1');
+    const step2 = document.getElementById('welcome-step-2');
+    if (!modal || !step1 || !step2) return;
+
+    const prev = state.welcomeStep;
+    const reduced = prefersReducedMotion();
+
+    if (state.welcomeStepTimer) {
+      clearTimeout(state.welcomeStepTimer);
+      state.welcomeStepTimer = null;
+    }
+
+    const dirClasses = [
+      'is-entering-from-right',
+      'is-entering-from-left',
+      'is-leaving-to-left',
+      'is-leaving-to-right',
+    ];
+    step1.classList.remove(...dirClasses);
+    step2.classList.remove(...dirClasses);
+    modal.classList.remove('is-initial-open');
+
+    state.welcomeStep = target;
+    updateWelcomeStepper(target);
+    syncWelcomeUiState();
+
+    const incoming = target === 2 ? step2 : step1;
+    const outgoing = target === 2 ? step1 : step2;
+
+    if (!animate || prev === target) {
+      outgoing.classList.remove('is-active');
+      outgoing.setAttribute('aria-hidden', 'true');
+      incoming.classList.add('is-active');
+      incoming.setAttribute('aria-hidden', 'false');
+      return;
+    }
+
+    const forward = target > prev;
+    outgoing.classList.remove('is-active');
+    outgoing.setAttribute('aria-hidden', 'true');
+    incoming.setAttribute('aria-hidden', 'false');
+
+    outgoing.classList.add(forward ? 'is-leaving-to-left' : 'is-leaving-to-right');
+    incoming.classList.add(forward ? 'is-entering-from-right' : 'is-entering-from-left');
+
+    const settleMs = reduced ? 160 : 310;
+    state.welcomeStepTimer = setTimeout(() => {
+      state.welcomeStepTimer = null;
+      outgoing.classList.remove(...dirClasses);
+      incoming.classList.remove(...dirClasses);
+      incoming.classList.add('is-active');
+    }, settleMs);
+  }
+
+  function openWelcomeOnboarding({ fromSettings = false } = {}) {
+    const modal = document.getElementById('modal-welcome');
+    if (!modal) return;
+
+    if (state.welcomeOpenTimer) {
+      clearTimeout(state.welcomeOpenTimer);
+      state.welcomeOpenTimer = null;
+    }
+    if (state.welcomeCloseTimer) {
+      clearTimeout(state.welcomeCloseTimer);
+      state.welcomeCloseTimer = null;
+    }
+    if (state.welcomeStepTimer) {
+      clearTimeout(state.welcomeStepTimer);
+      state.welcomeStepTimer = null;
+    }
+    clearWelcomeMorphTimers();
+
+    const showNow = () => {
+      state.welcomeOpenTimer = null;
+      state.welcomeOpen = true;
+      state.welcomeMorphing = false;
+      state.welcomeStep = 1;
+
+      const realPowerBtn = document.getElementById('btn-power');
+      const welcomePowerBtn = document.getElementById('btn-welcome-power');
+      realPowerBtn?.classList.remove('is-morph-target-hidden');
+      welcomePowerBtn?.classList.remove('is-igniting');
+      document.body.classList.remove('app-morph-reveal');
+
+      modal.classList.remove('welcome-closing', 'is-morphing', 'is-curtain-dissolving');
+      setWelcomeStep(1, false);
+      modal.classList.add('is-initial-open');
+      modal.classList.add('hidden');
+      void modal.offsetWidth;
+      modal.classList.remove('hidden');
+      modal.setAttribute('aria-hidden', 'false');
+      syncWelcomeUiState();
+
+      const stage = modal.querySelector('.welcome-stage');
+      if (stage) stage.scrollTop = 0;
+    };
+
+    if (fromSettings && isModalVisible('modal-settings')) {
+      closeModal('modal-settings');
+      if (prefersReducedMotion()) {
+        showNow();
+      } else {
+        state.welcomeOpenTimer = setTimeout(showNow, 150);
+      }
+    } else {
+      showNow();
+    }
+  }
+
+  function closeWelcomeOnboarding({ save = true, fast = false } = {}) {
+    if (state.welcomeOpenTimer) {
+      clearTimeout(state.welcomeOpenTimer);
+      state.welcomeOpenTimer = null;
+    }
+    if (state.welcomeStepTimer) {
+      clearTimeout(state.welcomeStepTimer);
+      state.welcomeStepTimer = null;
+    }
+    const modal = document.getElementById('modal-welcome');
+    if (!modal || modal.classList.contains('hidden')) {
+      state.welcomeOpen = false;
+      state.welcomeMorphing = false;
+      return;
+    }
+
+    if (save) {
+      markOnboardingCompleted();
+    }
+
+    const finalize = () => {
+      state.welcomeCloseTimer = null;
+      clearWelcomeMorphTimers();
+      modal.classList.add('hidden');
+      modal.setAttribute('aria-hidden', 'true');
+      modal.classList.remove(
+        'welcome-closing',
+        'is-initial-open',
+        'is-morphing',
+        'is-curtain-dissolving'
+      );
+      document.getElementById('btn-power')?.classList.remove('is-morph-target-hidden');
+      document.getElementById('btn-welcome-power')?.classList.remove('is-igniting');
+      state.welcomeOpen = false;
+      state.welcomeMorphing = false;
+    };
+
+    if (fast || prefersReducedMotion()) {
+      modal.classList.remove('is-initial-open');
+      modal.classList.add('welcome-closing');
+      if (state.welcomeCloseTimer) clearTimeout(state.welcomeCloseTimer);
+      state.welcomeCloseTimer = setTimeout(finalize, prefersReducedMotion() ? 20 : 160);
+      return;
+    }
+
+    modal.classList.remove('is-initial-open');
+    modal.classList.add('welcome-closing');
+    if (state.welcomeCloseTimer) clearTimeout(state.welcomeCloseTimer);
+    state.welcomeCloseTimer = setTimeout(finalize, 225);
+  }
+
+  function ensureHomeTabForMorph() {
+    closeAllDropdowns();
+    hideContextMenu();
+    state.activeTab = 'home';
+    document.querySelectorAll('#main-nav .nav-tab').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === 'home');
+    });
+    document.querySelectorAll('.tab-pane').forEach((p) => {
+      p.classList.toggle('active', p.id === 'tab-home');
+    });
+    const content = document.getElementById('app-content');
+    if (content) content.scrollTop = 0;
+  }
+
+  function morphWelcomeIntoMainAndTune() {
+    if (state.welcomeMorphing) return;
+    const modal = document.getElementById('modal-welcome');
+    const welcomePowerBtn = document.getElementById('btn-welcome-power');
+    const realPowerBtn = document.getElementById('btn-power');
+    if (!modal || !welcomePowerBtn || !realPowerBtn) {
+      closeWelcomeOnboarding({ save: true });
+      return;
+    }
+
+    state.welcomeMorphing = true;
+    markOnboardingCompleted();
+    ensureHomeTabForMorph();
+
+    if (state.welcomeStepTimer) {
+      clearTimeout(state.welcomeStepTimer);
+      state.welcomeStepTimer = null;
+    }
+    const step2 = document.getElementById('welcome-step-2');
+    step2?.classList.remove(
+      'is-entering-from-right',
+      'is-entering-from-left',
+      'is-leaving-to-left',
+      'is-leaving-to-right'
+    );
+    step2?.classList.add('is-active');
+
+    const fromRect = welcomePowerBtn.getBoundingClientRect();
+
+    const canBenchmark = Boolean(
+      invoke &&
+        state.driverStatus?.installed &&
+        !state.driverInstalling &&
+        !state.benchmarkRunning
+    );
+    if (canBenchmark) {
+      runAutoBenchmark();
+    }
+
+    const toRect = realPowerBtn.getBoundingClientRect();
+
+    if (prefersReducedMotion() || !fromRect.width || !toRect.width) {
+      closeWelcomeOnboarding({ save: true, fast: true });
+      return;
+    }
+
+    const dx = toRect.left + toRect.width / 2 - (fromRect.left + fromRect.width / 2);
+    const dy = toRect.top + toRect.height / 2 - (fromRect.top + fromRect.height / 2);
+    const startScale = fromRect.width / toRect.width;
+
+    realPowerBtn.classList.add('is-morph-target-hidden');
+    if (canBenchmark || state.benchmarkRunning) {
+      welcomePowerBtn.classList.add('is-igniting');
+    }
+    modal.classList.remove('is-initial-open');
+    modal.classList.add('is-morphing');
+
+    clearWelcomeMorphTimers();
+
+    const flight = welcomePowerBtn.animate(
+      [
+        {
+          transform: `translate3d(0px, 0px, 0) scale(${startScale.toFixed(4)})`,
+          offset: 0,
+        },
+        {
+          transform: `translate3d(0px, 0px, 0) scale(${(startScale * 0.94).toFixed(4)})`,
+          offset: 0.1,
+        },
+        {
+          transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(1)`,
+          offset: 1,
+        },
+      ],
+      {
+        duration: 540,
+        easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+        fill: 'forwards',
+      }
+    );
+    state.welcomeFlightAnim = flight;
+
+    const curtainTimer = setTimeout(() => {
+      modal.classList.add('is-curtain-dissolving');
+      document.body.classList.add('app-morph-reveal');
+    }, 85);
+    state.welcomeMorphTimers.push(curtainTimer);
+
+    let finished = false;
+    const completeHandoff = () => {
+      if (finished) return;
+      finished = true;
+      realPowerBtn.classList.remove('is-morph-target-hidden');
+      welcomePowerBtn.classList.remove('is-igniting');
+      modal.classList.add('hidden');
+      modal.setAttribute('aria-hidden', 'true');
+      modal.classList.remove('is-morphing', 'is-curtain-dissolving', 'is-initial-open');
+      clearWelcomeMorphTimers();
+      state.welcomeOpen = false;
+      state.welcomeMorphing = false;
+
+      const revealCleanup = setTimeout(() => {
+        document.body.classList.remove('app-morph-reveal');
+      }, 140);
+      state.welcomeMorphTimers.push(revealCleanup);
+    };
+
+    flight.onfinish = completeHandoff;
+    const safetyTimer = setTimeout(completeHandoff, 660);
+    state.welcomeMorphTimers.push(safetyTimer);
+  }
+
+  function bindWelcomeEvents() {
+    const modal = document.getElementById('modal-welcome');
+    if (!modal) return;
+
+    document.getElementById('btn-about-welcome')?.addEventListener('click', () => {
+      openWelcomeOnboarding({ fromSettings: true });
+    });
+
+    document.getElementById('btn-close-welcome')?.addEventListener('click', () => {
+      closeWelcomeOnboarding({ save: true });
+    });
+
+    document.getElementById('btn-welcome-skip')?.addEventListener('click', () => {
+      closeWelcomeOnboarding({ save: true });
+    });
+
+    document.getElementById('btn-welcome-next')?.addEventListener('click', () => {
+      setWelcomeStep(2, true);
+    });
+
+    document.getElementById('btn-welcome-back')?.addEventListener('click', () => {
+      setWelcomeStep(1, true);
+    });
+
+    modal.querySelectorAll('[data-welcome-step-nav]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = Number(btn.dataset.welcomeStepNav);
+        if (target === 1 || target === 2) {
+          setWelcomeStep(target, true);
+        }
+      });
+    });
+
+    document.getElementById('welcome-lang-picker')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-welcome-lang]');
+      if (!btn) return;
+      const lang = btn.dataset.welcomeLang;
+      if (!lang) return;
+      if (state.config) {
+        if (state.config.sync_with_hub) state.config.sync_with_hub = false;
+        if (lang === state.config.language) return;
+        state.config.language = lang;
+      }
+      window.I18nManager.setLanguage(lang, true);
+      await saveCurrentConfig();
+      state.lastProbesSig = null;
+      renderAll();
+      syncWelcomeUiState();
+      if (state.diagnostics) {
+        refreshDiagnostics(false);
+      }
+      if (state.vpnStatus?.active) {
+        refreshVpnStatus();
+      }
+    });
+
+    document.getElementById('welcome-mode-picker')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-welcome-mode]');
+      if (!btn) return;
+      const mode = btn.dataset.welcomeMode;
+      if (!mode) return;
+      if (state.config) {
+        if (state.config.sync_with_hub) state.config.sync_with_hub = false;
+        if (mode === state.config.theme_mode) return;
+        state.config.theme_mode = mode;
+      }
+      window.ThemeManager.setMode(mode, true, resolveThemeTransitionOptions(e));
+      renderSettingsModal();
+      syncWelcomeUiState();
+      await saveCurrentConfig();
+    });
+
+    const themePicker = document.getElementById('welcome-theme-picker');
+    if (themePicker) {
+      const cards = Array.from(themePicker.querySelectorAll('[data-welcome-theme]'));
+      const selectThemeCard = async (theme, source) => {
+        if (!theme) return;
+        if (state.config) {
+          if (state.config.sync_with_hub) state.config.sync_with_hub = false;
+          if (theme === state.config.theme) return;
+          state.config.theme = theme;
+        }
+        window.ThemeManager.setTheme(theme, true, resolveThemeTransitionOptions(source));
+        renderSettingsModal();
+        syncWelcomeUiState();
+        await saveCurrentConfig();
+      };
+
+      cards.forEach((card, index) => {
+        card.addEventListener('click', (e) => {
+          selectThemeCard(card.dataset.welcomeTheme, e);
+        });
+        card.addEventListener('keydown', (e) => {
+          if (
+            e.key !== 'ArrowRight' &&
+            e.key !== 'ArrowDown' &&
+            e.key !== 'ArrowLeft' &&
+            e.key !== 'ArrowUp'
+          ) {
+            return;
+          }
+          e.preventDefault();
+          const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
+          const nextCard = cards[(index + delta + cards.length) % cards.length];
+          if (!nextCard) return;
+          nextCard.focus();
+          selectThemeCard(nextCard.dataset.welcomeTheme, nextCard);
+        });
+      });
+    }
+
+    document.getElementById('welcome-autostart')?.addEventListener('change', async (e) => {
+      const target = e.target.checked;
+      if (!invoke) {
+        if (state.config) state.config.autostart = target;
+        renderSettingsModal();
+        return;
+      }
+      if (!state.config) return;
+      e.target.disabled = true;
+      try {
+        const actual = await invoke('set_autostart_cmd', { enabled: target });
+        state.config.autostart = Boolean(actual);
+        e.target.checked = Boolean(actual);
+        renderSettingsModal();
+      } catch (err) {
+        e.target.checked = Boolean(state.config.autostart);
+        showToast(String(err), 'error');
+      } finally {
+        e.target.disabled = false;
+      }
+    });
+
+    document.getElementById('welcome-auto-start-bypass')?.addEventListener('change', async (e) => {
+      if (!state.config) return;
+      state.config.auto_start_bypass = e.target.checked;
+      renderSettingsModal();
+      await saveCurrentConfig();
+    });
+
+    document.getElementById('btn-welcome-power')?.addEventListener('click', () => {
+      morphWelcomeIntoMainAndTune();
+    });
   }
 
   async function toggleBypass() {
@@ -3536,6 +5028,14 @@
     state.benchmarkRunning = true;
     state.benchmarkProgressPct = 4;
     updatePowerBenchmarkRing(4);
+    ['home-benchmark-text', 'strat-benchmark-text'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = t('home.statusBenchmarking');
+    });
+    ['home-benchmark-fill', 'strat-benchmark-fill'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.style.width = '4%';
+    });
     ['home-benchmark-bar', 'strat-benchmark-bar'].forEach((id) => {
       document.getElementById(id)?.classList.remove('hidden');
     });
@@ -3546,6 +5046,7 @@
       const summary = await invoke('run_benchmark_cmd');
       updatePowerBenchmarkRing(100);
       state.config = await invoke('get_config');
+      syncBenchmarkBaseline(state.config, true);
       state.snapshot = await invoke('get_engine_snapshot');
       if (summary.best_strategy_name) {
         if (summary.synthesized_profile) {
@@ -3811,9 +5312,12 @@
       else await win.maximize();
       await updateMaximizeState();
     });
-    document.getElementById('btn-win-close')?.addEventListener('click', (e) => {
+    document.getElementById('btn-win-close')?.addEventListener('click', async (e) => {
       e.stopPropagation();
       armStaleHoverReset();
+      if (state.config?.close_action === 'quit' && state.pendingUndoCommits.size > 0) {
+        await flushPendingUndoCommits();
+      }
       win?.close();
     });
     document.addEventListener('visibilitychange', () => {
@@ -3894,13 +5398,13 @@
     document.getElementById('toggle-home-game-filter')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.game_filter_enabled = e.target.checked;
-      await saveCurrentConfig(false);
+      await saveCurrentConfig();
     });
 
     document.getElementById('toggle-home-tg-proxy')?.addEventListener('change', async (e) => {
       if (!state.config || !invoke) return;
       state.config.tg_proxy_enabled = e.target.checked;
-      await saveCurrentConfig(false);
+      await saveCurrentConfig();
       try {
         state.tgProxy = await invoke('get_tg_proxy_snapshot_cmd');
       } catch (_) {}
@@ -3921,7 +5425,7 @@
       const btn = e.target.closest('button[data-select-strat]');
       if (!btn || !state.config) return;
       state.config.active_strategy_id = btn.dataset.selectStrat;
-      await saveCurrentConfig(false);
+      await saveCurrentConfig();
       renderHomeTab();
       renderStrategiesTab();
     });
@@ -4298,7 +5802,7 @@
             total: allKind.length,
           });
         }
-        await saveCurrentConfig(false);
+        await saveCurrentConfig();
         renderHomeTab();
       } else if (input.dataset.toggleSite) {
         const site = state.config.user_sites.find((s) => s.id === input.dataset.toggleSite);
@@ -4317,7 +5821,7 @@
               total: allKind.length,
             });
           }
-          await saveCurrentConfig(false);
+          await saveCurrentConfig();
           renderHomeTab();
         }
       } else if (input.dataset.toggleGroup) {
@@ -4340,7 +5844,7 @@
               total: allKind.length,
             });
           }
-          await saveCurrentConfig(false);
+          await saveCurrentConfig();
           renderHomeTab();
         }
       } else if (input.dataset.toggleSubgroup) {
@@ -4358,7 +5862,7 @@
           if (domBadge) {
             domBadge.textContent = t('lists.domainsCount', { count: totalDom });
           }
-          await saveCurrentConfig(false);
+          await saveCurrentConfig();
           renderHomeTab();
         }
       } else if (input.dataset.toggleIp) {
@@ -4373,7 +5877,7 @@
               total: state.config.ip_rules.length,
             });
           }
-          await saveCurrentConfig(false);
+          await saveCurrentConfig();
         }
       }
     });
@@ -4460,20 +5964,12 @@
       }
       const delSiteBtn = e.target.closest('[data-del-site]');
       if (delSiteBtn) {
-        const id = delSiteBtn.dataset.delSite;
-        state.config.user_sites = state.config.user_sites.filter((s) => s.id !== id);
-        await saveCurrentConfig(false);
-        showToast(t('toasts.siteRemoved'), 'info');
-        renderListsTab();
-        renderHomeTab();
+        await deleteUserSiteWithUndo(delSiteBtn.dataset.delSite);
         return;
       }
       const delIpBtn = e.target.closest('[data-del-ip]');
       if (delIpBtn) {
-        const id = delIpBtn.dataset.delIp;
-        state.config.ip_rules = state.config.ip_rules.filter((r) => r.id !== id);
-        await saveCurrentConfig(false);
-        renderListsTab();
+        await deleteIpRuleWithUndo(delIpBtn.dataset.delIp);
       }
     });
 
@@ -4485,6 +5981,7 @@
       if (!urlEl.value.trim()) return;
       btn.disabled = true;
       try {
+        await flushPendingDeleteExternalSourceByUrl(urlEl.value);
         const src = await invoke('add_and_sync_source', {
           name: nameEl.value.trim(),
           url: urlEl.value.trim(),
@@ -4517,6 +6014,7 @@
     document.getElementById('btn-sources-refresh-all')?.addEventListener('click', async () => {
       if (!invoke || !state.config?.sources.length) return;
       for (const src of state.config.sources) {
+        if (state.pendingDeleteSources.has(src.id)) continue;
         try {
           await invoke('refresh_source_cmd', { sourceId: src.id });
         } catch (_) {}
@@ -4537,7 +6035,7 @@
       if (src) {
         src.enabled = e.target.checked;
         e.target.closest('.site-card')?.classList.toggle('is-disabled', !src.enabled);
-        await saveCurrentConfig(false);
+        await saveCurrentConfig();
         renderHomeTab();
       }
     });
@@ -4590,13 +6088,7 @@
       }
       const delBtn = e.target.closest('[data-del-src]');
       if (delBtn && state.config) {
-        const id = delBtn.dataset.delSrc;
-        state.expandedSources.delete(id);
-        state.sourcePreviewCache.delete(id);
-        state.config.sources = state.config.sources.filter((s) => s.id !== id);
-        await saveCurrentConfig(false);
-        renderSourcesTab();
-        renderHomeTab();
+        await deleteExternalSourceWithUndo(delBtn.dataset.delSrc);
       }
     });
 
@@ -4699,7 +6191,7 @@
     document.getElementById('set-sync-with-hub')?.addEventListener('change', async (e) => {
       if (!state.config || !state.hubInstalled) return;
       state.config.sync_with_hub = e.target.checked;
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
       applyConfigAppearanceToUi(state.config, { animate: true, type: 'crossfade' });
       renderSettingsModal();
     });
@@ -4711,7 +6203,7 @@
       if (!lang || lang === state.config.language) return;
       state.config.language = lang;
       window.I18nManager.setLanguage(lang, true);
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
       state.lastProbesSig = null;
       renderAll();
       if (state.diagnostics) {
@@ -4730,7 +6222,7 @@
       state.config.theme_mode = mode;
       window.ThemeManager.setMode(mode, true, resolveThemeTransitionOptions(e));
       renderSettingsModal();
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
     });
 
     document.getElementById('set-high-contrast')?.addEventListener('change', async (e) => {
@@ -4738,13 +6230,13 @@
       const hc = e.target.checked;
       state.config.high_contrast = hc;
       window.ThemeManager.setHighContrast(hc, true, resolveThemeTransitionOptions(false));
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
     });
 
     document.getElementById('set-auto-update')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.auto_update = e.target.checked;
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
     });
 
     document.getElementById('set-autostart')?.addEventListener('change', async (e) => {
@@ -4756,7 +6248,6 @@
         state.config.autostart = Boolean(actual);
         e.target.checked = Boolean(actual);
         renderSettingsModal();
-        showToast(t(actual ? 'toasts.autostartEnabled' : 'toasts.autostartDisabled'), 'success');
       } catch (err) {
         e.target.checked = Boolean(state.config.autostart);
         showToast(String(err), 'error');
@@ -4768,18 +6259,18 @@
     document.getElementById('set-auto-start-bypass')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.auto_start_bypass = e.target.checked;
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
     });
     document.getElementById('set-start-minimized')?.addEventListener('change', async (e) => {
       if (!state.config || state.config.close_action === 'quit') return;
       state.config.start_minimized = e.target.checked;
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
     });
     document.getElementById('set-minimize-to-tray')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.close_action = e.target.checked ? 'minimize_to_tray' : 'quit';
       renderSettingsModal();
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
     });
 
     document.getElementById('btn-check-app-update')?.addEventListener('click', () => {
@@ -4799,18 +6290,18 @@
     document.getElementById('set-auto-hostlist')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.auto_hostlist_enabled = e.target.checked;
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
     });
     document.getElementById('set-doh-enabled')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.doh_enabled = e.target.checked;
       document.getElementById('row-doh-provider')?.classList.toggle('is-row-muted', !e.target.checked);
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
     });
     document.getElementById('set-game-ports')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.game_filter_ports = e.target.value.trim() || '1024-65535';
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
     });
     let tgPortSaveTimer = null;
     const commitTgProxyPort = async (rawVal, immediate = false) => {
@@ -4822,7 +6313,7 @@
       state.config.tg_proxy_port = clamped;
       clearTimeout(tgPortSaveTimer);
       const doSave = async () => {
-        await saveCurrentConfig(true);
+        await saveCurrentConfig();
         if (invoke) {
           state.tgProxy = await invoke('get_tg_proxy_snapshot_cmd');
           renderHomeTab();
@@ -4921,7 +6412,7 @@
           inp.disabled = !enabled;
         });
       updateAdblockLiveBadges();
-      await saveCurrentConfig(true);
+      await saveCurrentConfig();
       if (invoke && state.snapshot?.running) {
         try {
           state.snapshot = await invoke('get_engine_snapshot');
@@ -5080,10 +6571,7 @@
 
       const delRuleBtn = e.target.closest('[data-ab-del-rule]');
       if (delRuleBtn && state.config) {
-        const rid = delRuleBtn.dataset.abDelRule;
-        state.config.adblock_user_rules = (state.config.adblock_user_rules || []).filter((r) => r.id !== rid);
-        await saveCurrentConfig(false);
-        renderAdblockTab();
+        await deleteAdblockRuleWithUndo(delRuleBtn.dataset.abDelRule);
         return;
       }
 
@@ -5095,6 +6583,7 @@
         state.adblockSyncingUrls.add(preset.url);
         renderAdblockTab();
         try {
+          await flushPendingDeleteAdblockSourceByUrl(preset.url);
           const res = await invoke('add_and_sync_adblock_source_cmd', {
             name: preset.name,
             url: preset.url,
@@ -5139,16 +6628,8 @@
       }
 
       const delSrcBtn = e.target.closest('[data-ab-del-src]');
-      if (delSrcBtn && invoke) {
-        const sid = delSrcBtn.dataset.abDelSrc;
-        try {
-          state.config = await invoke('remove_adblock_source_cmd', { sourceId: sid });
-          await refreshAdblockRuleCount();
-          showToast(t('toasts.adblockSourceRemoved'), 'info');
-          renderAdblockTab();
-        } catch (err) {
-          showToast(String(err), 'error');
-        }
+      if (delSrcBtn && state.config) {
+        await deleteAdblockSourceWithUndo(delSrcBtn.dataset.abDelSrc);
       }
     });
 
@@ -5162,7 +6643,7 @@
           g.enabled = grpToggle.checked;
           const card = tabAdblockEl.querySelector(`.site-card[data-ab-group-card="${gid}"]`);
           if (card) card.classList.toggle('is-disabled', !g.enabled);
-          await saveCurrentConfig(false);
+          await saveCurrentConfig();
           if (invoke && state.snapshot?.running && state.config.adblock_enabled) {
             try {
               state.snapshot = await invoke('get_engine_snapshot');
@@ -5185,7 +6666,7 @@
           const activeCnt = items.filter((x) => x.enabled).length;
           const badgeEl = tabAdblockEl.querySelector(`[data-ab-rules-count="${kindKey}"]`);
           if (badgeEl) badgeEl.textContent = t('lists.enabledOfTotal', { active: activeCnt, total: items.length });
-          await saveCurrentConfig(false);
+          await saveCurrentConfig();
           if (invoke && state.snapshot?.running && state.config.adblock_enabled) {
             try {
               state.snapshot = await invoke('get_engine_snapshot');
@@ -5203,7 +6684,7 @@
           s.enabled = srcToggle.checked;
           const card = tabAdblockEl.querySelector(`.site-card[data-ab-src-card="${sid}"]`);
           if (card) card.classList.toggle('is-disabled', !s.enabled);
-          await saveCurrentConfig(false);
+          await saveCurrentConfig();
           if (invoke && state.snapshot?.running && state.config.adblock_enabled) {
             try {
               state.snapshot = await invoke('get_engine_snapshot');
@@ -5223,6 +6704,7 @@
       if (!url) return;
       if (btn) btn.disabled = true;
       try {
+        await flushPendingDeleteAdblockSourceByUrl(url);
         const res = await invoke('add_and_sync_adblock_source_cmd', {
           name: (nameEl?.value || '').trim(),
           url,
@@ -5330,16 +6812,20 @@
       site.tags = [...state.editingSiteMetaTags];
       site.note = (noteInput?.value || '').trim();
       state.editingSiteMetaId = null;
-      await saveCurrentConfig(false);
+      await saveCurrentConfig();
       closeModal('modal-site-meta');
       showToast(t('toasts.metaSaved'), 'success');
       renderListsTab();
     });
 
+    document.getElementById('btn-probe-retune')?.addEventListener('click', () => runAutoBenchmark());
+
     bindStandardModal('modal-settings', ['btn-close-settings']);
     bindStandardModal('modal-confirm', ['btn-close-confirm', 'btn-confirm-cancel']);
     bindStandardModal('modal-site-meta', ['btn-close-site-meta', 'btn-site-meta-cancel']);
+    bindStandardModal('modal-probe-picker', ['btn-close-probe-picker', 'btn-probe-picker-done']);
     bindStandardModal('modal-app-update', ['btn-close-update-modal', 'btn-update-later']);
+    bindWelcomeEvents();
   }
 
   async function init() {
@@ -5367,6 +6853,7 @@
         state.appVersion = await invoke('get_app_version_cmd');
         state.hubInstalled = Boolean(await invoke('get_hub_installed_cmd'));
         state.config = await invoke('get_config');
+        syncBenchmarkBaseline(state.config, true);
         await refreshAdblockRuleCount();
         if (state.config.theme) window.ThemeManager.setTheme(state.config.theme, true);
         if (state.config.theme_mode) window.ThemeManager.setMode(state.config.theme_mode, true);
@@ -5483,6 +6970,10 @@
     setupGridResizeFlip();
     await updateMaximizeState();
 
+    if (shouldShowOnboardingOnStartup()) {
+      openWelcomeOnboarding({ fromSettings: false });
+    }
+
     const startMin = Boolean(state.config?.start_minimized);
     if (invoke) {
       await invoke('update_window_theme', {
@@ -5498,6 +6989,10 @@
         }
       } catch (_) {}
     }
+
+    window.addEventListener('beforeunload', () => {
+      flushPendingUndoCommits();
+    });
 
     window.addEventListener('focus', () => {
       syncThemeAndLangFromHub();

@@ -29,6 +29,126 @@ type ExternalMemEntry = (Option<SystemTime>, Arc<ExternalSourceCacheData>);
 static ADBLOCK_MEM_CACHE: OnceLock<Mutex<HashMap<String, AdblockMemEntry>>> = OnceLock::new();
 static EXTERNAL_MEM_CACHE: OnceLock<Mutex<HashMap<String, ExternalMemEntry>>> = OnceLock::new();
 
+const OWCACHE_MAGIC: &[u8; 4] = b"OWC1";
+const OWCACHE_KIND_EXTERNAL: u8 = 1;
+const OWCACHE_KIND_ADBLOCK: u8 = 2;
+const OWCACHE_HEADER_LEN: usize = 32;
+
+#[inline]
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn encode_owcache_lists(kind: u8, domains: &[String], cidrs: &[String]) -> Vec<u8> {
+    let domains_bytes: usize = domains.iter().map(|s| s.len() + 1).sum();
+    let cidrs_bytes: usize = cidrs.iter().map(|s| s.len() + 1).sum();
+    let mut buf = Vec::with_capacity(OWCACHE_HEADER_LEN + domains_bytes + cidrs_bytes);
+    buf.extend_from_slice(&[0u8; OWCACHE_HEADER_LEN]);
+
+    let dom_start = buf.len();
+    for (i, d) in domains.iter().enumerate() {
+        if i > 0 {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(d.as_bytes());
+    }
+    let dom_len = buf.len() - dom_start;
+
+    let cidr_start = buf.len();
+    for (i, c) in cidrs.iter().enumerate() {
+        if i > 0 {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(c.as_bytes());
+    }
+    let cidr_len = buf.len() - cidr_start;
+
+    buf[0..4].copy_from_slice(OWCACHE_MAGIC);
+    buf[4] = kind;
+    buf[5] = 0; // flags
+    buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+    buf[16..20].copy_from_slice(&(domains.len() as u32).to_le_bytes());
+    buf[20..24].copy_from_slice(&(cidrs.len() as u32).to_le_bytes());
+    buf[24..28].copy_from_slice(&(dom_len as u32).to_le_bytes());
+    buf[28..32].copy_from_slice(&(cidr_len as u32).to_le_bytes());
+
+    let checksum = fnv1a_64(&buf[16..]);
+    buf[8..16].copy_from_slice(&checksum.to_le_bytes());
+    buf
+}
+
+fn decode_owcache_lists(bytes: &[u8], expected_kind: u8) -> Option<(Vec<String>, Vec<String>)> {
+    if bytes.len() < OWCACHE_HEADER_LEN {
+        return None;
+    }
+    if &bytes[0..4] != OWCACHE_MAGIC || bytes[4] != expected_kind {
+        return None;
+    }
+    let stored_sum = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    if fnv1a_64(&bytes[16..]) != stored_sum {
+        return None;
+    }
+
+    let dom_count = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+    let cidr_count = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+    let dom_len = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+    let cidr_len = u32::from_le_bytes(bytes[28..32].try_into().ok()?) as usize;
+
+    let expected_total = OWCACHE_HEADER_LEN
+        .checked_add(dom_len)?
+        .checked_add(cidr_len)?;
+    if bytes.len() != expected_total {
+        return None;
+    }
+
+    let dom_slice = &bytes[OWCACHE_HEADER_LEN..OWCACHE_HEADER_LEN + dom_len];
+    let cidr_slice = &bytes[OWCACHE_HEADER_LEN + dom_len..];
+    let dom_str = std::str::from_utf8(dom_slice).ok()?;
+    let cidr_str = std::str::from_utf8(cidr_slice).ok()?;
+
+    let mut domains = Vec::with_capacity(dom_count);
+    if !dom_str.is_empty() {
+        for line in dom_str.split('\n') {
+            if !line.is_empty() {
+                domains.push(line.to_string());
+            }
+        }
+    }
+
+    let mut cidrs = Vec::with_capacity(cidr_count);
+    if !cidr_str.is_empty() {
+        for line in cidr_str.split('\n') {
+            if !line.is_empty() {
+                cidrs.push(line.to_string());
+            }
+        }
+    }
+
+    Some((domains, cidrs))
+}
+
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("owcache.tmp");
+    fs::write(&tmp, bytes)?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp, path).is_err() {
+            let res = fs::write(path, bytes);
+            let _ = fs::remove_file(&tmp);
+            return res;
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_cache_id(source_id: &str) -> String {
     source_id
         .chars()
@@ -42,25 +162,58 @@ fn sanitize_cache_id(source_id: &str) -> String {
         .collect()
 }
 
-fn external_source_cache_path(source_id: &str) -> std::path::PathBuf {
+fn external_source_owcache_path(source_id: &str) -> std::path::PathBuf {
+    get_app_data_dir()
+        .join("sources_cache")
+        .join(format!("{}.owcache", sanitize_cache_id(source_id)))
+}
+
+fn external_source_legacy_path(source_id: &str) -> std::path::PathBuf {
     get_app_data_dir()
         .join("sources_cache")
         .join(format!("{}.json", sanitize_cache_id(source_id)))
 }
 
-pub fn save_external_source_cache(source_id: &str, domains: &[String], cidrs: &[String]) {
-    let path = external_source_cache_path(source_id);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+pub(crate) fn source_cache_fingerprint_meta(source_id: &str, is_adblock: bool) -> (u64, u64) {
+    let (primary, legacy) = if is_adblock {
+        (
+            adblock_owcache_file_path(source_id),
+            adblock_legacy_file_path(source_id),
+        )
+    } else {
+        (
+            external_source_owcache_path(source_id),
+            external_source_legacy_path(source_id),
+        )
+    };
+    let meta = fs::metadata(&primary).or_else(|_| fs::metadata(&legacy));
+    match meta {
+        Ok(m) => {
+            let len = m.len();
+            let mtime_ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            (len, mtime_ns)
+        }
+        Err(_) => (0, 0),
     }
+}
+
+pub fn save_external_source_cache(source_id: &str, domains: &[String], cidrs: &[String]) {
+    let ow_path = external_source_owcache_path(source_id);
+    let legacy_path = external_source_legacy_path(source_id);
+    let encoded = encode_owcache_lists(OWCACHE_KIND_EXTERNAL, domains, cidrs);
+    if write_file_atomic(&ow_path, &encoded).is_ok() {
+        let _ = fs::remove_file(&legacy_path);
+    }
+    let mtime = fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok());
     let data = ExternalSourceCacheData {
         domains: domains.to_vec(),
         cidrs: cidrs.to_vec(),
     };
-    if let Ok(json) = serde_json::to_vec(&data) {
-        let _ = fs::write(&path, json);
-    }
-    let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
     let cache = EXTERNAL_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = cache.lock() {
         guard.insert(source_id.to_string(), (mtime, Arc::new(data)));
@@ -68,36 +221,70 @@ pub fn save_external_source_cache(source_id: &str, domains: &[String], cidrs: &[
 }
 
 pub fn load_external_source_cache_arc(source_id: &str) -> Arc<ExternalSourceCacheData> {
-    let path = external_source_cache_path(source_id);
-    let current_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    let ow_path = external_source_owcache_path(source_id);
+    let ow_mtime = fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok());
 
     let cache = EXTERNAL_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_mtime, data)) = guard.get(source_id) {
-            if *cached_mtime == current_mtime {
-                return Arc::clone(data);
+    if ow_mtime.is_some() {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_mtime, data)) = guard.get(source_id) {
+                if *cached_mtime == ow_mtime {
+                    return Arc::clone(data);
+                }
             }
+        }
+        if let Some((domains, cidrs)) = fs::read(&ow_path)
+            .ok()
+            .and_then(|bytes| decode_owcache_lists(&bytes, OWCACHE_KIND_EXTERNAL))
+        {
+            let arc = Arc::new(ExternalSourceCacheData { domains, cidrs });
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(source_id.to_string(), (ow_mtime, Arc::clone(&arc)));
+            }
+            return arc;
         }
     }
 
-    let data = if current_mtime.is_some() {
-        fs::read(&path)
+    // Backwards-compatible fallback to legacy `.json` cache with seamless migration to `.owcache`
+    let legacy_path = external_source_legacy_path(source_id);
+    let legacy_mtime = fs::metadata(&legacy_path).ok().and_then(|m| m.modified().ok());
+    if legacy_mtime.is_some() {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_mtime, data)) = guard.get(source_id) {
+                if *cached_mtime == legacy_mtime {
+                    return Arc::clone(data);
+                }
+            }
+        }
+        if let Some(data) = fs::read(&legacy_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ExternalSourceCacheData>(&bytes).ok())
-            .unwrap_or_default()
-    } else {
-        ExternalSourceCacheData::default()
-    };
+        {
+            let encoded = encode_owcache_lists(OWCACHE_KIND_EXTERNAL, &data.domains, &data.cidrs);
+            let final_mtime = if write_file_atomic(&ow_path, &encoded).is_ok() {
+                let _ = fs::remove_file(&legacy_path);
+                fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok())
+            } else {
+                legacy_mtime
+            };
+            let arc = Arc::new(data);
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(source_id.to_string(), (final_mtime, Arc::clone(&arc)));
+            }
+            return arc;
+        }
+    }
 
-    let arc = Arc::new(data);
+    let arc = Arc::new(ExternalSourceCacheData::default());
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(source_id.to_string(), (current_mtime, Arc::clone(&arc)));
+        guard.insert(source_id.to_string(), (None, Arc::clone(&arc)));
     }
     arc
 }
 
 pub fn delete_external_source_cache(source_id: &str) {
-    let _ = fs::remove_file(external_source_cache_path(source_id));
+    let _ = fs::remove_file(external_source_owcache_path(source_id));
+    let _ = fs::remove_file(external_source_legacy_path(source_id));
     if let Some(cache) = EXTERNAL_MEM_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             guard.remove(source_id);
@@ -709,20 +896,26 @@ pub fn reconcile_source_against_config(source: &mut ExternalSource, cfg: &AppCon
 const ADBLOCK_MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const ADBLOCK_MAX_DOMAINS_PER_SOURCE: usize = 120_000;
 
-fn adblock_cache_file_path(source_id: &str) -> std::path::PathBuf {
+fn adblock_owcache_file_path(source_id: &str) -> std::path::PathBuf {
+    get_app_data_dir()
+        .join("adblock_cache")
+        .join(format!("{}.owcache", sanitize_cache_id(source_id)))
+}
+
+fn adblock_legacy_file_path(source_id: &str) -> std::path::PathBuf {
     get_app_data_dir()
         .join("adblock_cache")
         .join(format!("{}.txt", sanitize_cache_id(source_id)))
 }
 
 pub fn save_adblock_source_cache(source_id: &str, domains: &[String]) {
-    let path = adblock_cache_file_path(source_id);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let ow_path = adblock_owcache_file_path(source_id);
+    let legacy_path = adblock_legacy_file_path(source_id);
+    let encoded = encode_owcache_lists(OWCACHE_KIND_ADBLOCK, domains, &[]);
+    if write_file_atomic(&ow_path, &encoded).is_ok() {
+        let _ = fs::remove_file(&legacy_path);
     }
-    let body = domains.join("\n");
-    let _ = fs::write(&path, body.as_bytes());
-    let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    let mtime = fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok());
     let cache = ADBLOCK_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = cache.lock() {
         guard.insert(source_id.to_string(), (mtime, Arc::new(domains.to_vec())));
@@ -730,41 +923,73 @@ pub fn save_adblock_source_cache(source_id: &str, domains: &[String]) {
 }
 
 pub fn load_adblock_source_cache_arc(source_id: &str) -> Arc<Vec<String>> {
-    let path = adblock_cache_file_path(source_id);
-    let current_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    let ow_path = adblock_owcache_file_path(source_id);
+    let ow_mtime = fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok());
 
     let cache = ADBLOCK_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_mtime, domains)) = guard.get(source_id) {
-            if *cached_mtime == current_mtime {
-                return Arc::clone(domains);
+    if ow_mtime.is_some() {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_mtime, domains)) = guard.get(source_id) {
+                if *cached_mtime == ow_mtime {
+                    return Arc::clone(domains);
+                }
             }
+        }
+        if let Some((domains, _)) = fs::read(&ow_path)
+            .ok()
+            .and_then(|bytes| decode_owcache_lists(&bytes, OWCACHE_KIND_ADBLOCK))
+        {
+            let arc = Arc::new(domains);
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(source_id.to_string(), (ow_mtime, Arc::clone(&arc)));
+            }
+            return arc;
         }
     }
 
-    let domains = if current_mtime.is_some() {
-        fs::read_to_string(&path)
-            .map(|raw| {
-                raw.lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(ToString::to_string)
-                    .collect::<Vec<String>>()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    // Backwards-compatible fallback to legacy `.txt` cache with seamless migration to `.owcache`
+    let legacy_path = adblock_legacy_file_path(source_id);
+    let legacy_mtime = fs::metadata(&legacy_path).ok().and_then(|m| m.modified().ok());
+    if legacy_mtime.is_some() {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_mtime, domains)) = guard.get(source_id) {
+                if *cached_mtime == legacy_mtime {
+                    return Arc::clone(domains);
+                }
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(&legacy_path) {
+            let domains: Vec<String> = raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let encoded = encode_owcache_lists(OWCACHE_KIND_ADBLOCK, &domains, &[]);
+            let final_mtime = if write_file_atomic(&ow_path, &encoded).is_ok() {
+                let _ = fs::remove_file(&legacy_path);
+                fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok())
+            } else {
+                legacy_mtime
+            };
+            let arc = Arc::new(domains);
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(source_id.to_string(), (final_mtime, Arc::clone(&arc)));
+            }
+            return arc;
+        }
+    }
 
-    let arc = Arc::new(domains);
+    let arc = Arc::new(Vec::new());
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(source_id.to_string(), (current_mtime, Arc::clone(&arc)));
+        guard.insert(source_id.to_string(), (None, Arc::clone(&arc)));
     }
     arc
 }
 
 pub fn delete_adblock_source_cache(source_id: &str) {
-    let _ = fs::remove_file(adblock_cache_file_path(source_id));
+    let _ = fs::remove_file(adblock_owcache_file_path(source_id));
+    let _ = fs::remove_file(adblock_legacy_file_path(source_id));
     if let Some(cache) = ADBLOCK_MEM_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             guard.remove(source_id);
@@ -1145,5 +1370,36 @@ mod tests {
         assert!(!parsed.contains(&"youtube.com".to_string()));
         assert!(!parsed.contains(&"github.com".to_string()));
         assert!(!parsed.contains(&"example.com".to_string()));
+    }
+
+    #[test]
+    fn owcache_lists_binary_roundtrip_and_checksum_validation() {
+        let domains = vec![
+            "ads.example.com".to_string(),
+            "tracker.example.org".to_string(),
+            "youtube.com".to_string(),
+        ];
+        let cidrs = vec!["104.16.0.0/13".to_string(), "1.1.1.1".to_string()];
+
+        let encoded = encode_owcache_lists(OWCACHE_KIND_EXTERNAL, &domains, &cidrs);
+        let (dec_d, dec_c) =
+            decode_owcache_lists(&encoded, OWCACHE_KIND_EXTERNAL).expect("valid external owcache");
+        assert_eq!(dec_d, domains);
+        assert_eq!(dec_c, cidrs);
+
+        // Wrong kind rejected
+        assert!(decode_owcache_lists(&encoded, OWCACHE_KIND_ADBLOCK).is_none());
+
+        // Corrupted payload rejected
+        let mut bad = encoded.clone();
+        bad[OWCACHE_HEADER_LEN] ^= 0xFF;
+        assert!(decode_owcache_lists(&bad, OWCACHE_KIND_EXTERNAL).is_none());
+
+        // Empty lists roundtrip cleanly
+        let empty = encode_owcache_lists(OWCACHE_KIND_ADBLOCK, &[], &[]);
+        let (ed, ec) =
+            decode_owcache_lists(&empty, OWCACHE_KIND_ADBLOCK).expect("valid empty owcache");
+        assert!(ed.is_empty());
+        assert!(ec.is_empty());
     }
 }

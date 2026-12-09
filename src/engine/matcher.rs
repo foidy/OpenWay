@@ -1,8 +1,17 @@
 use std::net::IpAddr;
+#[cfg(not(test))]
+use std::path::PathBuf;
+
+use sha2::{Digest, Sha256};
 
 use crate::config::{AppConfig, FilterMode, SiteListKind};
+use crate::sources::fnv1a_64;
 
 const ROOT_LUT_LEN: usize = 39;
+const OWTRIE_MAGIC: &[u8; 4] = b"OWT1";
+const OWTRIE_VERSION: u32 = 1;
+const OWTRIE_HEADER_LEN: usize = 64;
+const OWTRIE_NODE_BYTES: usize = 16;
 
 #[inline]
 fn root_slot(b: u8) -> usize {
@@ -256,6 +265,264 @@ impl DomainTrie {
             }
         }
     }
+
+    pub fn to_owcache_bytes(&self, fingerprint: [u8; 32]) -> Vec<u8> {
+        let lut_bytes = ROOT_LUT_LEN * 4;
+        let nodes_bytes = self.nodes.len() * OWTRIE_NODE_BYTES;
+        let total = OWTRIE_HEADER_LEN + lut_bytes + nodes_bytes + self.edges.len();
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(&[0u8; OWTRIE_HEADER_LEN]);
+
+        for &slot in &self.root_lut {
+            buf.extend_from_slice(&slot.to_le_bytes());
+        }
+        for n in &self.nodes {
+            buf.extend_from_slice(&n.edge_off.to_le_bytes());
+            buf.extend_from_slice(&n.edge_len.to_le_bytes());
+            buf.push(n.first_byte);
+            buf.push(u8::from(n.is_terminal));
+            buf.extend_from_slice(&n.first_child.to_le_bytes());
+            buf.extend_from_slice(&n.next_sibling.to_le_bytes());
+        }
+        buf.extend_from_slice(&self.edges);
+
+        buf[0..4].copy_from_slice(OWTRIE_MAGIC);
+        buf[4..8].copy_from_slice(&OWTRIE_VERSION.to_le_bytes());
+        buf[16..48].copy_from_slice(&fingerprint);
+        buf[48..56].copy_from_slice(&(self.count as u64).to_le_bytes());
+        buf[56..60].copy_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        buf[60..64].copy_from_slice(&(self.edges.len() as u32).to_le_bytes());
+
+        let checksum = fnv1a_64(&buf[16..]);
+        buf[8..16].copy_from_slice(&checksum.to_le_bytes());
+        buf
+    }
+
+    pub fn from_owcache_bytes(bytes: &[u8], expected_fingerprint: [u8; 32]) -> Option<Self> {
+        let lut_bytes = ROOT_LUT_LEN * 4;
+        if bytes.len() < OWTRIE_HEADER_LEN + lut_bytes {
+            return None;
+        }
+        if &bytes[0..4] != OWTRIE_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if version != OWTRIE_VERSION {
+            return None;
+        }
+        let stored_sum = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        if fnv1a_64(&bytes[16..]) != stored_sum {
+            return None;
+        }
+        if bytes[16..48] != expected_fingerprint {
+            return None;
+        }
+
+        let count = u64::from_le_bytes(bytes[48..56].try_into().ok()?) as usize;
+        let node_count = u32::from_le_bytes(bytes[56..60].try_into().ok()?) as usize;
+        let edges_len = u32::from_le_bytes(bytes[60..64].try_into().ok()?) as usize;
+        if node_count == 0 {
+            return None;
+        }
+
+        let nodes_bytes = node_count.checked_mul(OWTRIE_NODE_BYTES)?;
+        let expected_total = OWTRIE_HEADER_LEN
+            .checked_add(lut_bytes)?
+            .checked_add(nodes_bytes)?
+            .checked_add(edges_len)?;
+        if bytes.len() != expected_total {
+            return None;
+        }
+
+        let mut pos = OWTRIE_HEADER_LEN;
+        let mut root_lut = [0u32; ROOT_LUT_LEN];
+        for slot in &mut root_lut {
+            let v = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
+            if (v as usize) >= node_count {
+                return None;
+            }
+            *slot = v;
+            pos += 4;
+        }
+
+        let mut nodes = Vec::with_capacity(node_count);
+        for _ in 0..node_count {
+            let edge_off = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
+            let edge_len = u16::from_le_bytes(bytes[pos + 4..pos + 6].try_into().ok()?);
+            let first_byte = bytes[pos + 6];
+            let term_raw = bytes[pos + 7];
+            if term_raw > 1 {
+                return None;
+            }
+            let first_child = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?);
+            let next_sibling = u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().ok()?);
+            pos += OWTRIE_NODE_BYTES;
+
+            if (first_child as usize) >= node_count || (next_sibling as usize) >= node_count {
+                return None;
+            }
+            let edge_end = (edge_off as usize).checked_add(edge_len as usize)?;
+            if edge_end > edges_len {
+                return None;
+            }
+            nodes.push(TrieNode {
+                edge_off,
+                edge_len,
+                first_byte,
+                is_terminal: term_raw != 0,
+                first_child,
+                next_sibling,
+            });
+        }
+
+        let edges = bytes[pos..pos + edges_len].to_vec();
+        Some(Self {
+            nodes,
+            edges,
+            root_lut,
+            count,
+        })
+    }
+}
+
+fn hash_str_len_prefixed(hasher: &mut Sha256, s: &str) {
+    hasher.update((s.len() as u32).to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
+fn compute_matcher_trie_fingerprint(cfg: &AppConfig, list_kind: SiteListKind) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"OW_MATCHER_TRIE_V1");
+    h.update([match list_kind {
+        SiteListKind::Include => 1,
+        SiteListKind::Exclude => 2,
+    }]);
+
+    for group in &cfg.site_groups {
+        if !group.enabled || group.list_kind != list_kind {
+            continue;
+        }
+        hash_str_len_prefixed(&mut h, &group.id);
+        for d in &group.domains {
+            hash_str_len_prefixed(&mut h, d);
+        }
+        for sub in &group.subgroups {
+            if !sub.enabled {
+                continue;
+            }
+            hash_str_len_prefixed(&mut h, &sub.id);
+            for d in &sub.domains {
+                hash_str_len_prefixed(&mut h, d);
+            }
+        }
+    }
+
+    let user_section_enabled = match list_kind {
+        SiteListKind::Include => cfg.user_include_enabled,
+        SiteListKind::Exclude => cfg.user_exclude_enabled,
+    };
+    h.update([u8::from(user_section_enabled)]);
+    if user_section_enabled {
+        for site in &cfg.user_sites {
+            if !site.enabled || site.list_kind != list_kind {
+                continue;
+            }
+            hash_str_len_prefixed(&mut h, &site.domain);
+            for rel in &site.related_domains {
+                hash_str_len_prefixed(&mut h, rel);
+            }
+        }
+    }
+
+    for src in &cfg.sources {
+        if !src.enabled || src.effective_list_kind() != list_kind {
+            continue;
+        }
+        hash_str_len_prefixed(&mut h, &src.id);
+        if !src.cached_domains.is_empty() {
+            h.update([1u8]);
+            for d in &src.cached_domains {
+                hash_str_len_prefixed(&mut h, d);
+            }
+        } else {
+            h.update([0u8]);
+            let (len, mtime_ns) = crate::sources::source_cache_fingerprint_meta(&src.id, false);
+            h.update(len.to_le_bytes());
+            h.update(mtime_ns.to_le_bytes());
+        }
+    }
+
+    h.finalize().into()
+}
+
+fn compute_adblock_trie_fingerprint(cfg: &AppConfig) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"OW_ADBLOCK_TRIE_V1");
+    h.update([u8::from(cfg.user_include_enabled)]);
+    if cfg.user_include_enabled {
+        for site in &cfg.user_sites {
+            if site.enabled && site.list_kind == SiteListKind::Include {
+                hash_str_len_prefixed(&mut h, &site.domain);
+                for rel in &site.related_domains {
+                    hash_str_len_prefixed(&mut h, rel);
+                }
+            }
+        }
+    }
+    for group in &cfg.adblock_groups {
+        if !group.enabled {
+            continue;
+        }
+        hash_str_len_prefixed(&mut h, &group.id);
+        for d in &group.domains {
+            hash_str_len_prefixed(&mut h, d);
+        }
+    }
+    for src in &cfg.adblock_sources {
+        if !src.enabled {
+            continue;
+        }
+        hash_str_len_prefixed(&mut h, &src.id);
+        if !src.cached_domains.is_empty() {
+            h.update([1u8]);
+            for d in &src.cached_domains {
+                hash_str_len_prefixed(&mut h, d);
+            }
+        } else {
+            h.update([0u8]);
+            let (len, mtime_ns) = crate::sources::source_cache_fingerprint_meta(&src.id, true);
+            h.update(len.to_le_bytes());
+            h.update(mtime_ns.to_le_bytes());
+        }
+    }
+    for rule in &cfg.adblock_user_rules {
+        if !rule.enabled || rule.allow {
+            continue;
+        }
+        hash_str_len_prefixed(&mut h, &rule.domain);
+    }
+    h.finalize().into()
+}
+
+#[cfg(not(test))]
+fn compiled_trie_cache_path(name: &str) -> PathBuf {
+    crate::ecosystem::get_app_data_dir()
+        .join("compiled_cache")
+        .join(format!("{name}.owcache"))
+}
+
+#[cfg(not(test))]
+fn load_compiled_trie(name: &str, fingerprint: [u8; 32]) -> Option<DomainTrie> {
+    let path = compiled_trie_cache_path(name);
+    let bytes = std::fs::read(&path).ok()?;
+    DomainTrie::from_owcache_bytes(&bytes, fingerprint)
+}
+
+#[cfg(not(test))]
+fn save_compiled_trie(name: &str, fingerprint: [u8; 32], trie: &DomainTrie) {
+    let path = compiled_trie_cache_path(name);
+    let bytes = trie.to_owcache_bytes(fingerprint);
+    let _ = crate::sources::write_file_atomic(&path, &bytes);
 }
 
 #[inline]
@@ -442,8 +709,42 @@ pub struct TrafficMatcher {
 
 impl TrafficMatcher {
     pub fn from_config(cfg: &AppConfig) -> Self {
-        let mut include_domains = DomainTrie::new();
-        let mut exclude_domains = DomainTrie::new();
+        let has_ext_include = cfg
+            .sources
+            .iter()
+            .any(|s| s.enabled && s.effective_list_kind() == SiteListKind::Include);
+        let has_ext_exclude = cfg
+            .sources
+            .iter()
+            .any(|s| s.enabled && s.effective_list_kind() == SiteListKind::Exclude);
+
+        #[cfg(not(test))]
+        let inc_fp = has_ext_include
+            .then(|| compute_matcher_trie_fingerprint(cfg, SiteListKind::Include));
+        #[cfg(not(test))]
+        let exc_fp = has_ext_exclude
+            .then(|| compute_matcher_trie_fingerprint(cfg, SiteListKind::Exclude));
+
+        #[cfg(not(test))]
+        let cached_include = inc_fp.and_then(|fp| load_compiled_trie("include_trie", fp));
+        #[cfg(test)]
+        let cached_include: Option<DomainTrie> = {
+            let _ = has_ext_include;
+            None
+        };
+
+        #[cfg(not(test))]
+        let cached_exclude = exc_fp.and_then(|fp| load_compiled_trie("exclude_trie", fp));
+        #[cfg(test)]
+        let cached_exclude: Option<DomainTrie> = {
+            let _ = has_ext_exclude;
+            None
+        };
+
+        let need_build_include = cached_include.is_none();
+        let need_build_exclude = cached_exclude.is_none();
+        let mut include_domains = cached_include.unwrap_or_default();
+        let mut exclude_domains = cached_exclude.unwrap_or_default();
         let mut ru_exclude_domains = DomainTrie::new();
         let mut include_cidrs = Vec::new();
         let mut exclude_cidrs = Vec::new();
@@ -454,28 +755,44 @@ impl TrafficMatcher {
             }
             let is_ru_clean_group =
                 group.id == "grp-exclude-ru" && group.list_kind == SiteListKind::Exclude;
-            let target = match group.list_kind {
-                SiteListKind::Include => &mut include_domains,
-                SiteListKind::Exclude => &mut exclude_domains,
+            let fill_target = match group.list_kind {
+                SiteListKind::Include => need_build_include,
+                SiteListKind::Exclude => need_build_exclude,
             };
-            for d in &group.domains {
-                if let Some(norm) = normalize_domain_entry(d) {
-                    if is_ru_clean_group {
-                        ru_exclude_domains.insert(&norm);
+            if fill_target || is_ru_clean_group {
+                let target = match group.list_kind {
+                    SiteListKind::Include => &mut include_domains,
+                    SiteListKind::Exclude => &mut exclude_domains,
+                };
+                for d in &group.domains {
+                    if let Some(norm) = normalize_domain_entry(d) {
+                        if is_ru_clean_group {
+                            ru_exclude_domains.insert(&norm);
+                        }
+                        if fill_target {
+                            target.insert(&norm);
+                        }
                     }
-                    target.insert(&norm);
                 }
             }
             for sub in &group.subgroups {
                 if !sub.enabled {
                     continue;
                 }
-                for d in &sub.domains {
-                    if let Some(norm) = normalize_domain_entry(d) {
-                        if is_ru_clean_group {
-                            ru_exclude_domains.insert(&norm);
+                if fill_target || is_ru_clean_group {
+                    let target = match group.list_kind {
+                        SiteListKind::Include => &mut include_domains,
+                        SiteListKind::Exclude => &mut exclude_domains,
+                    };
+                    for d in &sub.domains {
+                        if let Some(norm) = normalize_domain_entry(d) {
+                            if is_ru_clean_group {
+                                ru_exclude_domains.insert(&norm);
+                            }
+                            if fill_target {
+                                target.insert(&norm);
+                            }
                         }
-                        target.insert(&norm);
                     }
                 }
                 let cidr_target = match group.list_kind {
@@ -494,11 +811,11 @@ impl TrafficMatcher {
             if !site.enabled {
                 continue;
             }
-            let section_enabled = match site.list_kind {
-                SiteListKind::Include => cfg.user_include_enabled,
-                SiteListKind::Exclude => cfg.user_exclude_enabled,
+            let (section_enabled, fill_target) = match site.list_kind {
+                SiteListKind::Include => (cfg.user_include_enabled, need_build_include),
+                SiteListKind::Exclude => (cfg.user_exclude_enabled, need_build_exclude),
             };
-            if !section_enabled {
+            if !section_enabled || !fill_target {
                 continue;
             }
             let target = match site.list_kind {
@@ -531,6 +848,15 @@ impl TrafficMatcher {
             if !src.enabled {
                 continue;
             }
+            let kind = src.effective_list_kind();
+            let fill_domains = match kind {
+                SiteListKind::Include => need_build_include,
+                SiteListKind::Exclude => need_build_exclude,
+            };
+            let need_cidrs = src.cidr_count > 0 || !src.cached_cidrs.is_empty();
+            if !fill_domains && !need_cidrs {
+                continue;
+            }
             let disk_cache = if src.cached_domains.is_empty() && src.cached_cidrs.is_empty() {
                 Some(crate::sources::load_external_source_cache_arc(&src.id))
             } else {
@@ -544,11 +870,13 @@ impl TrafficMatcher {
                 Some(c) => &c.cidrs,
                 None => &src.cached_cidrs,
             };
-            match src.effective_list_kind() {
+            match kind {
                 SiteListKind::Include => {
-                    for d in src_domains {
-                        if let Some(norm) = normalize_domain_entry(d) {
-                            include_domains.insert(&norm);
+                    if fill_domains {
+                        for d in src_domains {
+                            if let Some(norm) = normalize_domain_entry(d) {
+                                include_domains.insert(&norm);
+                            }
                         }
                     }
                     for c in src_cidrs {
@@ -558,9 +886,11 @@ impl TrafficMatcher {
                     }
                 }
                 SiteListKind::Exclude => {
-                    for d in src_domains {
-                        if let Some(norm) = normalize_domain_entry(d) {
-                            exclude_domains.insert(&norm);
+                    if fill_domains {
+                        for d in src_domains {
+                            if let Some(norm) = normalize_domain_entry(d) {
+                                exclude_domains.insert(&norm);
+                            }
                         }
                     }
                     for c in src_cidrs {
@@ -568,6 +898,20 @@ impl TrafficMatcher {
                             exclude_cidrs.push(cidr);
                         }
                     }
+                }
+            }
+        }
+
+        #[cfg(not(test))]
+        {
+            if need_build_include {
+                if let Some(fp) = inc_fp {
+                    save_compiled_trie("include_trie", fp, &include_domains);
+                }
+            }
+            if need_build_exclude {
+                if let Some(fp) = exc_fp {
+                    save_compiled_trie("exclude_trie", fp, &exclude_domains);
                 }
             }
         }
@@ -833,6 +1177,19 @@ pub fn is_protected_update_domain(domain: &str) -> bool {
 }
 
 fn build_adblock_block_domains(cfg: &AppConfig) -> DomainTrie {
+    let has_ext_adblock = cfg.adblock_sources.iter().any(|s| s.enabled);
+
+    #[cfg(not(test))]
+    let adblock_fp = has_ext_adblock.then(|| compute_adblock_trie_fingerprint(cfg));
+    #[cfg(not(test))]
+    if let Some(fp) = adblock_fp {
+        if let Some(cached) = load_compiled_trie("adblock_trie", fp) {
+            return cached;
+        }
+    }
+    #[cfg(test)]
+    let _ = has_ext_adblock;
+
     let mut block_domains = DomainTrie::new();
 
     // Protect exact domains explicitly added by the user to active Bypass sites
@@ -899,6 +1256,11 @@ fn build_adblock_block_domains(cfg: &AppConfig) -> DomainTrie {
         if let Some(norm) = normalize_domain_entry(&rule.domain) {
             block_domains.insert(&norm);
         }
+    }
+
+    #[cfg(not(test))]
+    if let Some(fp) = adblock_fp {
+        save_compiled_trie("adblock_trie", fp, &block_domains);
     }
 
     block_domains
@@ -1240,5 +1602,60 @@ mod tests {
         assert!(!m.should_block_domain("github.com"));
         assert!(!m.should_block_domain("objects.githubusercontent.com"));
         assert!(!m.should_block_domain("release-assets.githubusercontent.com"));
+    }
+
+    #[test]
+    fn domain_trie_owcache_binary_roundtrip_and_corruption_guard() {
+        let mut trie = DomainTrie::new();
+        for d in [
+            "youtube.com",
+            "googlevideo.com",
+            "discord.com",
+            "edge.ads.twitch.tv",
+            "spade.twitch.tv",
+            "doubleclick.net",
+            "metrics.example.org",
+        ] {
+            trie.insert(d);
+        }
+        let fp = [0xABu8; 32];
+        let encoded = trie.to_owcache_bytes(fp);
+
+        let decoded = DomainTrie::from_owcache_bytes(&encoded, fp).expect("valid owcache");
+        assert_eq!(decoded.len(), trie.len());
+        assert!(decoded.matches_domain("rr1.googlevideo.com"));
+        assert!(decoded.matches_domain("edge.ads.twitch.tv"));
+        assert!(decoded.matches_domain("sub.doubleclick.net"));
+        assert!(!decoded.matches_domain("twitch.tv"));
+        assert!(!decoded.matches_domain("example.org"));
+
+        // Wrong fingerprint must invalidate
+        let wrong_fp = [0xCDu8; 32];
+        assert!(DomainTrie::from_owcache_bytes(&encoded, wrong_fp).is_none());
+
+        // Single bit flip in payload must fail checksum
+        let mut corrupted = encoded.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x01;
+        assert!(DomainTrie::from_owcache_bytes(&corrupted, fp).is_none());
+
+        // Truncated buffer must fail cleanly
+        assert!(DomainTrie::from_owcache_bytes(&encoded[..encoded.len() - 5], fp).is_none());
+    }
+
+    #[test]
+    fn adblock_fingerprint_changes_when_user_bypass_changes() {
+        let mut cfg = AppConfig::default();
+        let fp1 = compute_adblock_trie_fingerprint(&cfg);
+        cfg.user_sites.push(
+            crate::config::create_user_site_entry("custom-ad.example", None, SiteListKind::Include)
+                .unwrap(),
+        );
+        let fp2 = compute_adblock_trie_fingerprint(&cfg);
+        assert_ne!(fp1, fp2);
+
+        let m_fp1 = compute_matcher_trie_fingerprint(&cfg, SiteListKind::Include);
+        let m_fp2 = compute_matcher_trie_fingerprint(&cfg, SiteListKind::Exclude);
+        assert_ne!(m_fp1, m_fp2);
     }
 }

@@ -244,6 +244,12 @@ pub struct ProbeTarget {
     pub extra_urls: Vec<String>,
     pub enabled: bool,
     pub builtin: bool,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub list_group_id: Option<String>,
+    #[serde(default)]
+    pub list_subgroup_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,6 +326,8 @@ pub struct AppConfig {
     pub autostart: bool,
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
     pub first_run_tuned: bool,
     pub auto_start_bypass: bool,
     pub start_minimized: bool,
@@ -349,6 +357,10 @@ pub struct AppConfig {
     pub sources: Vec<ExternalSource>,
     pub probe_targets: Vec<ProbeTarget>,
     #[serde(default)]
+    pub probe_targets_customized: bool,
+    #[serde(default)]
+    pub benchmark_targets_snapshot: Vec<String>,
+    #[serde(default)]
     pub adblock_enabled: bool,
     #[serde(default = "default_adblock_groups")]
     pub adblock_groups: Vec<AdBlockGroup>,
@@ -368,6 +380,7 @@ impl Default for AppConfig {
             sync_with_hub: false,
             autostart: false,
             auto_update: true,
+            onboarding_completed: false,
             first_run_tuned: false,
             auto_start_bypass: false,
             start_minimized: false,
@@ -390,6 +403,8 @@ impl Default for AppConfig {
             ip_rules: default_ip_rules(),
             sources: Vec::new(),
             probe_targets: default_probe_targets(),
+            probe_targets_customized: false,
+            benchmark_targets_snapshot: Vec::new(),
             adblock_enabled: false,
             adblock_groups: default_adblock_groups(),
             adblock_user_rules: Vec::new(),
@@ -1689,33 +1704,37 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
                     ],
                     cidrs: Vec::new(),
                 },
-                SiteSubgroup {
-                    id: "sub-cloudflare".into(),
-                    name: "Cloudflare".into(),
-                    enabled: false,
-                    domains: vec![
-                        "cloudflare.com".into(),
-                        "cloudflare-dns.com".into(),
-                        "cloudflare-ech.com".into(),
-                        "cloudflareclient.com".into(),
-                        "cloudflareaccess.com".into(),
-                        "cloudflareapps.com".into(),
-                        "cloudflarebolt.com".into(),
-                        "cloudflareinsights.com".into(),
-                        "cloudflareok.com".into(),
-                        "cloudflarepartners.com".into(),
-                        "cloudflareportal.com".into(),
-                        "cloudflarepreview.com".into(),
-                        "cloudflareresolve.com".into(),
-                        "cloudflaressl.com".into(),
-                        "cloudflarestatus.com".into(),
-                        "cloudflarestorage.com".into(),
-                        "cloudflarestream.com".into(),
-                        "cloudflaretest.com".into(),
-                    ],
-                    cidrs: Vec::new(),
-                },
             ],
+        },
+        SiteGroup {
+            id: "grp-cloudflare".to_string(),
+            name: "Cloudflare".to_string(),
+            description: "Домены Cloudflare, 1.1.1.1 и защищённые CDN-узлы".to_string(),
+            icon_key: "cloudflare".to_string(),
+            enabled: true,
+            builtin: true,
+            list_kind: SiteListKind::Include,
+            domains: vec![
+                "cloudflare.com".into(),
+                "cloudflare-dns.com".into(),
+                "cloudflare-ech.com".into(),
+                "cloudflareclient.com".into(),
+                "cloudflareaccess.com".into(),
+                "cloudflareapps.com".into(),
+                "cloudflarebolt.com".into(),
+                "cloudflareinsights.com".into(),
+                "cloudflareok.com".into(),
+                "cloudflarepartners.com".into(),
+                "cloudflareportal.com".into(),
+                "cloudflarepreview.com".into(),
+                "cloudflareresolve.com".into(),
+                "cloudflaressl.com".into(),
+                "cloudflarestatus.com".into(),
+                "cloudflarestorage.com".into(),
+                "cloudflarestream.com".into(),
+                "cloudflaretest.com".into(),
+            ],
+            subgroups: Vec::new(),
         },
         SiteGroup {
             id: "grp-exclude-ru".to_string(),
@@ -1825,6 +1844,41 @@ pub fn default_ip_rules() -> Vec<IpRuleEntry> {
     ]
 }
 
+impl AppConfig {
+    pub fn is_probe_target_in_lists(&self, target: &ProbeTarget) -> bool {
+        if self.filter_mode == FilterMode::AllExceptExclude {
+            return true;
+        }
+        let Some(ref group_id) = target.list_group_id else {
+            return true;
+        };
+        let Some(group) = self.site_groups.iter().find(|g| g.id == *group_id) else {
+            return true;
+        };
+        if !group.enabled {
+            return false;
+        }
+        if let Some(ref sub_id) = target.list_subgroup_id {
+            if let Some(sub) = group.subgroups.iter().find(|s| s.id == *sub_id) {
+                return sub.enabled;
+            }
+        }
+        true
+    }
+
+    pub fn effective_benchmark_target_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .probe_targets
+            .iter()
+            .filter(|t| t.enabled && self.is_probe_target_in_lists(t))
+            .map(|t| t.id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+}
+
 pub fn default_probe_targets() -> Vec<ProbeTarget> {
     vec![
         ProbeTarget {
@@ -1834,6 +1888,9 @@ pub fn default_probe_targets() -> Vec<ProbeTarget> {
             extra_urls: Vec::new(),
             enabled: true,
             builtin: true,
+            required: true,
+            list_group_id: Some("grp-youtube".to_string()),
+            list_subgroup_id: Some("sub-youtube".to_string()),
         },
         ProbeTarget {
             id: "probe-google".to_string(),
@@ -1842,6 +1899,9 @@ pub fn default_probe_targets() -> Vec<ProbeTarget> {
             extra_urls: Vec::new(),
             enabled: true,
             builtin: true,
+            required: true,
+            list_group_id: Some("grp-youtube".to_string()),
+            list_subgroup_id: Some("sub-google".to_string()),
         },
         ProbeTarget {
             id: "probe-discord".to_string(),
@@ -1853,46 +1913,130 @@ pub fn default_probe_targets() -> Vec<ProbeTarget> {
             ],
             enabled: true,
             builtin: true,
-        },
-        ProbeTarget {
-            id: "probe-telegram".to_string(),
-            name: "Telegram".to_string(),
-            url: "https://telegram.org/".to_string(),
-            extra_urls: Vec::new(),
-            enabled: true,
-            builtin: true,
-        },
-        ProbeTarget {
-            id: "probe-twitch".to_string(),
-            name: "Twitch".to_string(),
-            url: "https://www.twitch.tv/".to_string(),
-            extra_urls: vec!["https://usher.ttvnw.net/".to_string()],
-            enabled: true,
-            builtin: true,
-        },
-        ProbeTarget {
-            id: "probe-spotify".to_string(),
-            name: "Spotify".to_string(),
-            url: "https://open.spotify.com/".to_string(),
-            extra_urls: Vec::new(),
-            enabled: true,
-            builtin: true,
-        },
-        ProbeTarget {
-            id: "probe-x".to_string(),
-            name: "X (Twitter)".to_string(),
-            url: "https://x.com/".to_string(),
-            extra_urls: Vec::new(),
-            enabled: true,
-            builtin: true,
+            required: true,
+            list_group_id: Some("grp-discord".to_string()),
+            list_subgroup_id: Some("sub-discord-core".to_string()),
         },
         ProbeTarget {
             id: "probe-cloudflare".to_string(),
             name: "Cloudflare".to_string(),
             url: "https://1.1.1.1/cdn-cgi/trace".to_string(),
             extra_urls: Vec::new(),
-            enabled: true,
+            enabled: false,
             builtin: true,
+            required: false,
+            list_group_id: Some("grp-cloudflare".to_string()),
+            list_subgroup_id: None,
+        },
+        ProbeTarget {
+            id: "probe-telegram".to_string(),
+            name: "Telegram".to_string(),
+            url: "https://telegram.org/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-telegram".to_string()),
+            list_subgroup_id: Some("sub-telegram-web".to_string()),
+        },
+        ProbeTarget {
+            id: "probe-twitch".to_string(),
+            name: "Twitch".to_string(),
+            url: "https://www.twitch.tv/".to_string(),
+            extra_urls: vec!["https://usher.ttvnw.net/".to_string()],
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-streaming".to_string()),
+            list_subgroup_id: Some("sub-twitch".to_string()),
+        },
+        ProbeTarget {
+            id: "probe-spotify".to_string(),
+            name: "Spotify".to_string(),
+            url: "https://open.spotify.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-streaming".to_string()),
+            list_subgroup_id: Some("sub-spotify".to_string()),
+        },
+        ProbeTarget {
+            id: "probe-x".to_string(),
+            name: "X (Twitter)".to_string(),
+            url: "https://x.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-social-media".to_string()),
+            list_subgroup_id: Some("sub-x".to_string()),
+        },
+        ProbeTarget {
+            id: "probe-soundcloud".to_string(),
+            name: "SoundCloud".to_string(),
+            url: "https://soundcloud.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-streaming".to_string()),
+            list_subgroup_id: Some("sub-soundcloud".to_string()),
+        },
+        ProbeTarget {
+            id: "probe-steam".to_string(),
+            name: "Steam".to_string(),
+            url: "https://steamcommunity.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-games".to_string()),
+            list_subgroup_id: Some("sub-steam".to_string()),
+        },
+        ProbeTarget {
+            id: "probe-roblox".to_string(),
+            name: "Roblox".to_string(),
+            url: "https://www.roblox.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-games".to_string()),
+            list_subgroup_id: Some("sub-roblox".to_string()),
+        },
+        ProbeTarget {
+            id: "probe-photon".to_string(),
+            name: "Photon".to_string(),
+            url: "https://www.photonengine.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-games".to_string()),
+            list_subgroup_id: Some("sub-photon".to_string()),
+        },
+        ProbeTarget {
+            id: "probe-riot".to_string(),
+            name: "Riot Games".to_string(),
+            url: "https://www.riotgames.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-games".to_string()),
+            list_subgroup_id: Some("sub-riot".to_string()),
+        },
+        ProbeTarget {
+            id: "probe-epic".to_string(),
+            name: "Epic Games".to_string(),
+            url: "https://www.epicgames.com/".to_string(),
+            extra_urls: Vec::new(),
+            enabled: false,
+            builtin: true,
+            required: false,
+            list_group_id: Some("grp-games".to_string()),
+            list_subgroup_id: Some("sub-epic".to_string()),
         },
     ]
 }
@@ -2672,14 +2816,22 @@ fn ensure_builtin_defaults(cfg: &mut AppConfig) {
     cfg.site_groups = merged_groups;
 
     let default_probes = default_probe_targets();
-    let custom_probes: Vec<ProbeTarget> = cfg
-        .probe_targets
-        .iter()
-        .filter(|p| !p.builtin)
-        .cloned()
-        .collect();
-    let mut merged_probes = default_probes;
-    merged_probes.extend(custom_probes);
+    let mut merged_probes = Vec::with_capacity(default_probes.len() + cfg.probe_targets.len());
+    for mut def_p in default_probes {
+        if def_p.required {
+            def_p.enabled = true;
+        } else if cfg.probe_targets_customized {
+            if let Some(old_p) = cfg.probe_targets.iter().find(|p| p.id == def_p.id) {
+                def_p.enabled = old_p.enabled;
+            }
+        }
+        merged_probes.push(def_p);
+    }
+    for custom_p in &cfg.probe_targets {
+        if !custom_p.builtin && !merged_probes.iter().any(|p| p.id == custom_p.id) {
+            merged_probes.push(custom_p.clone());
+        }
+    }
     cfg.probe_targets = merged_probes;
 
     let defaults_ab = default_adblock_groups();
@@ -2806,5 +2958,62 @@ mod tests {
         let domains: Vec<&str> = items.iter().map(|i| i.domain.as_str()).collect();
         assert_eq!(domains, vec!["notion.so", "example.org", "figma.com", "linear.app"]);
         assert_eq!(invalid, 1);
+    }
+
+    #[test]
+    fn probe_targets_respect_required_and_list_enablement() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            cfg.effective_benchmark_target_ids(),
+            vec![
+                "probe-discord",
+                "probe-google",
+                "probe-youtube",
+            ]
+        );
+
+        // Enabling Steam while grp-games is disabled keeps it out of benchmark targets
+        cfg.probe_targets
+            .iter_mut()
+            .find(|p| p.id == "probe-steam")
+            .unwrap()
+            .enabled = true;
+        assert!(!cfg
+            .effective_benchmark_target_ids()
+            .iter()
+            .any(|id| id == "probe-steam"));
+
+        // Enabling grp-games brings Steam into benchmark targets
+        cfg.site_groups
+            .iter_mut()
+            .find(|g| g.id == "grp-games")
+            .unwrap()
+            .enabled = true;
+        assert!(cfg
+            .effective_benchmark_target_ids()
+            .iter()
+            .any(|id| id == "probe-steam"));
+
+        // Disabling sub-steam excludes it again
+        cfg.site_groups
+            .iter_mut()
+            .find(|g| g.id == "grp-games")
+            .unwrap()
+            .subgroups
+            .iter_mut()
+            .find(|s| s.id == "sub-steam")
+            .unwrap()
+            .enabled = false;
+        assert!(!cfg
+            .effective_benchmark_target_ids()
+            .iter()
+            .any(|id| id == "probe-steam"));
+
+        // AllExceptExclude mode includes all enabled probes regardless of list groups
+        cfg.filter_mode = FilterMode::AllExceptExclude;
+        assert!(cfg
+            .effective_benchmark_target_ids()
+            .iter()
+            .any(|id| id == "probe-steam"));
     }
 }

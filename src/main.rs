@@ -1430,6 +1430,26 @@ async fn probe_services_cmd(
 }
 
 #[tauri::command]
+async fn probe_single_service_cmd(
+    state: State<'_, AppState>,
+    target_id: String,
+) -> Result<Option<ServiceProbeResult>, String> {
+    let target: Option<ProbeTarget> = {
+        let cfg = state.config.lock().await;
+        cfg.probe_targets
+            .iter()
+            .find(|t| t.id == target_id)
+            .cloned()
+    };
+    let Some(mut pt) = target else {
+        return Ok(None);
+    };
+    pt.enabled = true;
+    let mut results = probe_services(&[pt]).await;
+    Ok(results.pop())
+}
+
+#[tauri::command]
 async fn run_benchmark_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1442,8 +1462,10 @@ async fn run_benchmark_cmd(
         .to_string());
     }
     let mut cfg_copy = state.config.lock().await.clone();
+    cfg_copy.onboarding_completed = true;
     let summary = run_strategy_benchmark(&app, Arc::clone(&state.engine), &mut cfg_copy).await?;
     let mut cfg = state.config.lock().await;
+    cfg_copy.onboarding_completed = true;
     *cfg = cfg_copy;
     save_config(&cfg)?;
     sync_tray_ui(&state, &cfg);
@@ -2330,6 +2352,7 @@ fn main() {
             add_and_sync_source,
             refresh_source_cmd,
             probe_services_cmd,
+            probe_single_service_cmd,
             run_benchmark_cmd,
             get_hosts_status_cmd,
             reset_hosts_to_default_cmd,

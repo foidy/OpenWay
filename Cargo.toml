@@ -1,6 +1,6 @@
 [package]
 name = "foidy-openway"
-version = "1.0.0"
+version = "1.0.1"
 description = "Foidy OpenWay - native DPI bypass studio for Windows"
 authors = ["foidy"]
 license = "AGPL-3.0-only"

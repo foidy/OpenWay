@@ -78,7 +78,7 @@
 
 - Лицензия: **GNU Affero General Public License v3.0 (AGPL-3.0)** – см. [LICENSE](LICENSE) и [NOTICE](NOTICE) (условия разделов 7(b) и 7(e) по сохранению авторства **Foidy Technologies / foidy** и товарным знакам).
 - Сетевой драйвер: **WinDivert v2.2.2** (Copyright © basil00, [reqrypt.org/windivert.html](https://reqrypt.org/windivert.html), LGPLv3 / GPLv2+).
-- Все сторонние товарные знаки, названия продуктов и домены, упоминаемые для совместимости, определения конфликтов или маршрутизации, принадлежат их правообладателям. Пользователь самостоятельно несёт ответственность за соблюдение применимого законодательства и условий использования сторонних сервисов.
+- Все сторонние товарные знаки, логотипы, названия продуктов и домены, упоминаемые для совместимости, определения конфликтов или маршрутизации, принадлежат их правообладателям. Пользователь самостоятельно несёт ответственность за соблюдение применимого законодательства и условий использования сторонних сервисов.
 
 ---
 
@@ -132,4 +132,4 @@ Windows requires system privileges to run the **WinDivert** driver and recover t
 
 Licensed under **GNU Affero General Public License v3.0 (AGPL-3.0)** – see [LICENSE](LICENSE) and [NOTICE](NOTICE) (including Section 7(b) attribution and Section 7(e) trademark terms for **Foidy Technologies**). Uses **WinDivert v2.2.2** (LGPLv3 / GPLv2+).
 
-All third-party trademarks, product names, and domain names referenced for compatibility, conflict detection, or routing belong to their respective owners. Users are solely responsible for ensuring their use complies with applicable local laws and the terms of third-party services.
+All third-party trademarks, logos, product names, and domain names referenced for compatibility, conflict detection, or routing belong to their respective owners. Users are solely responsible for ensuring their use complies with applicable local laws and the terms of third-party services.

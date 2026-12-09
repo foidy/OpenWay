@@ -458,13 +458,14 @@ pub fn build_udp_packet_into(
     Some(total_len)
 }
 
-pub fn build_udp_reply_packet(
+pub fn build_udp_reply_packet_into(
     orig_query: &[u8],
     parsed: &ParsedPacket,
     reply_payload: &[u8],
-) -> Option<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> bool {
     let TransportKind::Udp { src_port, dst_port } = parsed.transport else {
-        return None;
+        return false;
     };
     let udp_len = 8 + reply_payload.len();
     match parsed.ip_version {
@@ -472,9 +473,10 @@ pub fn build_udp_reply_packet(
             let ip_hdr_len = 20usize;
             let total_len = ip_hdr_len + udp_len;
             if total_len > 65_535 || orig_query.len() < 20 {
-                return None;
+                return false;
             }
-            let mut out = vec![0u8; total_len];
+            out.clear();
+            out.resize(total_len, 0);
             out[0] = 0x45; // IPv4, IHL=5 (clean 20-byte header without options)
             out[1] = 0;
             out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
@@ -489,16 +491,17 @@ pub fn build_udp_reply_packet(
             out[22..24].copy_from_slice(&src_port.to_be_bytes());
             out[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
             out[28..].copy_from_slice(reply_payload);
-            recalc_checksums(&mut out, false);
-            Some(out)
+            recalc_checksums(out, false);
+            true
         }
         6 => {
             let ip_hdr_len = 40usize;
             let total_len = ip_hdr_len + udp_len;
             if total_len > 65_535 || orig_query.len() < 40 {
-                return None;
+                return false;
             }
-            let mut out = vec![0u8; total_len];
+            out.clear();
+            out.resize(total_len, 0);
             out[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
             out[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
             out[6] = PROTO_UDP;
@@ -509,25 +512,43 @@ pub fn build_udp_reply_packet(
             out[42..44].copy_from_slice(&src_port.to_be_bytes());
             out[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
             out[48..].copy_from_slice(reply_payload);
-            recalc_checksums(&mut out, false);
-            Some(out)
+            recalc_checksums(out, false);
+            true
         }
-        _ => None,
+        _ => false,
     }
 }
 
-pub fn build_icmp_port_unreachable(orig_pkt: &[u8], parsed: &ParsedPacket) -> Option<Vec<u8>> {
+pub fn build_udp_reply_packet(
+    orig_query: &[u8],
+    parsed: &ParsedPacket,
+    reply_payload: &[u8],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(48 + reply_payload.len());
+    if build_udp_reply_packet_into(orig_query, parsed, reply_payload, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub fn build_icmp_port_unreachable_into(
+    orig_pkt: &[u8],
+    parsed: &ParsedPacket,
+    out: &mut Vec<u8>,
+) -> bool {
     match parsed.ip_version {
         4 => {
             let ihl = parsed.ip_header_len;
             if ihl < 20 || orig_pkt.len() < ihl + 8 {
-                return None;
+                return false;
             }
             // RFC 792: original IPv4 header + first 64 bits (full 8-byte UDP header)
             let quoted_len = ihl + 8;
             let icmp_len = 8 + quoted_len;
             let total_len = 20 + icmp_len;
-            let mut out = vec![0u8; total_len];
+            out.clear();
+            out.resize(total_len, 0);
 
             out[0] = 0x45;
             out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
@@ -546,17 +567,18 @@ pub fn build_icmp_port_unreachable(orig_pkt: &[u8], parsed: &ParsedPacket) -> Op
             out[28..28 + quoted_len].copy_from_slice(&orig_pkt[..quoted_len]);
             let icmp_sum = finish_checksum(checksum_acc(0, &out[20..]));
             out[22..24].copy_from_slice(&icmp_sum.to_be_bytes());
-            Some(out)
+            true
         }
         6 => {
             if orig_pkt.len() < 48 {
-                return None;
+                return false;
             }
             // RFC 4443: quote original IPv6 header + UDP header (+ up to 80 bytes, <= 1280 MTU)
             let quoted_len = orig_pkt.len().min(128);
             let icmp_len = 8 + quoted_len;
             let total_len = 40 + icmp_len;
-            let mut out = vec![0u8; total_len];
+            out.clear();
+            out.resize(total_len, 0);
 
             out[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
             out[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
@@ -575,9 +597,19 @@ pub fn build_icmp_port_unreachable(orig_pkt: &[u8], parsed: &ParsedPacket) -> Op
             acc = checksum_acc(acc, &[0u8, 0u8, 0u8, PROTO_ICMPV6]);
             let icmp_sum = finish_checksum(checksum_acc(acc, &out[40..]));
             out[42..44].copy_from_slice(&icmp_sum.to_be_bytes());
-            Some(out)
+            true
         }
-        _ => None,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+pub fn build_icmp_port_unreachable(orig_pkt: &[u8], parsed: &ParsedPacket) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(192);
+    if build_icmp_port_unreachable_into(orig_pkt, parsed, &mut out) {
+        Some(out)
+    } else {
+        None
     }
 }
 
