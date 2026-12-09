@@ -53,12 +53,13 @@ const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct DnsQueryInfo {
+    #[allow(dead_code)]
     pub txid: [u8; 2],
     pub qname: String,
     pub qtype: u16,
 }
 
-pub fn parse_dns_query(payload: &[u8]) -> Option<DnsQueryInfo> {
+pub fn parse_dns_query_into(payload: &[u8], name_buf: &mut String) -> Option<([u8; 2], u16)> {
     if payload.len() < 17 {
         return None;
     }
@@ -72,7 +73,7 @@ pub fn parse_dns_query(payload: &[u8]) -> Option<DnsQueryInfo> {
     }
 
     let mut pos = 12usize;
-    let mut name = String::with_capacity(64);
+    name_buf.clear();
     let mut label_count = 0usize;
 
     loop {
@@ -84,8 +85,8 @@ pub fn parse_dns_query(payload: &[u8]) -> Option<DnsQueryInfo> {
         if (len & 0xC0) != 0 || len > 63 || pos + len > payload.len() {
             return None;
         }
-        if !name.is_empty() {
-            name.push('.');
+        if !name_buf.is_empty() {
+            name_buf.push('.');
         }
         let label_bytes = &payload[pos..pos + len];
         if !label_bytes
@@ -95,16 +96,16 @@ pub fn parse_dns_query(payload: &[u8]) -> Option<DnsQueryInfo> {
             return None;
         }
         for &b in label_bytes {
-            name.push((b as char).to_ascii_lowercase());
+            name_buf.push((b as char).to_ascii_lowercase());
         }
         pos += len;
         label_count += 1;
-        if name.len() > 253 || label_count > 64 {
+        if name_buf.len() > 253 || label_count > 64 {
             return None;
         }
     }
 
-    if name.is_empty() || pos + 4 > payload.len() {
+    if name_buf.is_empty() || pos + 4 > payload.len() {
         return None;
     }
     let qtype = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
@@ -116,11 +117,13 @@ pub fn parse_dns_query(payload: &[u8]) -> Option<DnsQueryInfo> {
         return None;
     }
 
-    Some(DnsQueryInfo {
-        txid: [payload[0], payload[1]],
-        qname: name,
-        qtype,
-    })
+    Some(([payload[0], payload[1]], qtype))
+}
+
+pub fn parse_dns_query(payload: &[u8]) -> Option<DnsQueryInfo> {
+    let mut qname = String::with_capacity(64);
+    let (txid, qtype) = parse_dns_query_into(payload, &mut qname)?;
+    Some(DnsQueryInfo { txid, qname, qtype })
 }
 
 fn skip_dns_name(msg: &[u8], mut pos: usize) -> Option<usize> {
@@ -213,13 +216,21 @@ pub fn extract_dns_ips_and_min_ttl(resp: &[u8]) -> (Vec<IpAddr>, u32) {
 }
 
 #[inline]
-pub fn patch_dns_txid(response_template: &[u8], txid: [u8; 2]) -> Vec<u8> {
-    let mut out = response_template.to_vec();
+pub fn patch_dns_txid_into(response_template: &[u8], txid: [u8; 2], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(response_template);
     if out.len() >= 2 {
         out[0] = txid[0];
         out[1] = txid[1];
     }
-    out
+}
+
+#[inline]
+pub fn patch_dns_txid_in_place(buf: &mut [u8], txid: [u8; 2]) {
+    if buf.len() >= 2 {
+        buf[0] = txid[0];
+        buf[1] = txid[1];
+    }
 }
 
 struct CachedDnsReply {
@@ -228,7 +239,10 @@ struct CachedDnsReply {
 }
 
 pub struct DohCache {
-    entries: FastHashMap<(String, u16), CachedDnsReply>,
+    /// Keyed by domain `&str` (zero-allocation lookups via `String: Borrow<str>`);
+    /// each domain holds at most a handful of `(qtype, reply)` entries (A / AAAA / HTTPS).
+    entries: FastHashMap<String, Vec<(u16, CachedDnsReply)>>,
+    total_entries: usize,
 }
 
 impl Default for DohCache {
@@ -241,13 +255,44 @@ impl DohCache {
     pub fn new() -> Self {
         Self {
             entries: FastHashMap::default(),
+            total_entries: 0,
         }
     }
 
-    pub fn get_patched(&self, qname: &str, qtype: u16, txid: [u8; 2]) -> Option<Vec<u8>> {
-        self.get_patched_at(qname, qtype, txid, Instant::now())
+    pub fn get_patched_into(
+        &self,
+        qname: &str,
+        qtype: u16,
+        txid: [u8; 2],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        self.get_patched_into_at(qname, qtype, txid, Instant::now(), out)
     }
 
+    fn get_patched_into_at(
+        &self,
+        qname: &str,
+        qtype: u16,
+        txid: [u8; 2],
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let Some(records) = self.entries.get(qname) else {
+            return false;
+        };
+        for (rt, entry) in records {
+            if *rt == qtype {
+                if now < entry.expires_at {
+                    patch_dns_txid_into(&entry.wire_response, txid, out);
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
     fn get_patched_at(
         &self,
         qname: &str,
@@ -255,10 +300,9 @@ impl DohCache {
         txid: [u8; 2],
         now: Instant,
     ) -> Option<Vec<u8>> {
-        let key = (qname.to_string(), qtype);
-        let entry = self.entries.get(&key)?;
-        if now < entry.expires_at {
-            Some(patch_dns_txid(&entry.wire_response, txid))
+        let mut out = Vec::new();
+        if self.get_patched_into_at(qname, qtype, txid, now, &mut out) {
+            Some(out)
         } else {
             None
         }
@@ -276,24 +320,36 @@ impl DohCache {
         ttl_secs: u32,
         now: Instant,
     ) {
-        if self.entries.len() >= MAX_CACHE_ENTRIES {
-            self.entries.retain(|_, v| now < v.expires_at);
-            if self.entries.len() >= MAX_CACHE_ENTRIES {
+        if self.total_entries >= MAX_CACHE_ENTRIES {
+            let mut kept = 0usize;
+            self.entries.retain(|_, recs| {
+                recs.retain(|(_, v)| now < v.expires_at);
+                kept += recs.len();
+                !recs.is_empty()
+            });
+            self.total_entries = kept;
+            if self.total_entries >= MAX_CACHE_ENTRIES {
                 self.entries.clear();
+                self.total_entries = 0;
             }
         }
         let expires_at = now + Duration::from_secs(u64::from(ttl_secs));
-        self.entries.insert(
-            (qname, qtype),
-            CachedDnsReply {
-                wire_response,
-                expires_at,
-            },
-        );
+        let reply = CachedDnsReply {
+            wire_response,
+            expires_at,
+        };
+        let recs = self.entries.entry(qname).or_insert_with(|| Vec::with_capacity(2));
+        if let Some((_, existing)) = recs.iter_mut().find(|(rt, _)| *rt == qtype) {
+            *existing = reply;
+        } else {
+            recs.push((qtype, reply));
+            self.total_entries += 1;
+        }
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.total_entries = 0;
     }
 }
 
@@ -373,24 +429,28 @@ fn is_telegram_web_edge_domain(qname: &str) -> bool {
         || qname.ends_with(".telesco.pe")
 }
 
-pub fn build_telegram_smart_dns_reply(
+pub fn build_telegram_smart_dns_reply_into(
     wire_query: &[u8],
     qname: &str,
     qtype: u16,
-) -> Option<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> bool {
     if !is_telegram_web_edge_domain(qname) || wire_query.len() < 17 {
-        return None;
+        return false;
     }
-    let q_end = skip_dns_name(wire_query, 12)?.checked_add(4)?;
+    let Some(q_end) = skip_dns_name(wire_query, 12).and_then(|n| n.checked_add(4)) else {
+        return false;
+    };
     if q_end > wire_query.len() {
-        return None;
+        return false;
     }
     let question = &wire_query[12..q_end];
     let rd_flag = wire_query[2] & 0x01;
 
     match qtype {
         DNS_TYPE_A => {
-            let mut out = Vec::with_capacity(12 + question.len() + 16);
+            out.clear();
+            out.reserve(12 + question.len() + 16);
             out.extend_from_slice(&wire_query[0..2]); // TXID
             out.push(0x80 | rd_flag); // QR=1, OPCODE=0, AA=0, TC=0, RD copied
             out.push(0x80); // RA=1, RCODE=0 (NOERROR)
@@ -405,10 +465,11 @@ pub fn build_telegram_smart_dns_reply(
             out.extend_from_slice(&120u32.to_be_bytes());
             out.extend_from_slice(&4u16.to_be_bytes());
             out.extend_from_slice(&TELEGRAM_OFFICIAL_EDGE_IP.octets());
-            Some(out)
+            true
         }
         DNS_TYPE_AAAA | DNS_TYPE_HTTPS => {
-            let mut out = Vec::with_capacity(12 + question.len());
+            out.clear();
+            out.reserve(12 + question.len());
             out.extend_from_slice(&wire_query[0..2]);
             out.push(0x80 | rd_flag);
             out.push(0x80);
@@ -417,27 +478,44 @@ pub fn build_telegram_smart_dns_reply(
             out.extend_from_slice(&0u16.to_be_bytes());
             out.extend_from_slice(&0u16.to_be_bytes());
             out.extend_from_slice(question);
-            Some(out)
+            true
         }
-        _ => None,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+pub fn build_telegram_smart_dns_reply(
+    wire_query: &[u8],
+    qname: &str,
+    qtype: u16,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(64);
+    if build_telegram_smart_dns_reply_into(wire_query, qname, qtype, &mut out) {
+        Some(out)
+    } else {
+        None
     }
 }
 
 /// Used to suppress `HTTPS` (type 65) `alpn="h3"` records when `QuicMode::DropFallbackTcp`
 /// is active so HTTP/3 clients (e.g. Roblox `libcurl`/`ngtcp2`, browsers) connect straight
 /// over bypassed TCP/443 on millisecond 0 without stalling on QUIC handshakes.
-pub fn build_empty_dns_reply(wire_query: &[u8]) -> Option<Vec<u8>> {
+pub fn build_empty_dns_reply_into(wire_query: &[u8], out: &mut Vec<u8>) -> bool {
     if wire_query.len() < 17 {
-        return None;
+        return false;
     }
-    let q_end = skip_dns_name(wire_query, 12)?.checked_add(4)?;
+    let Some(q_end) = skip_dns_name(wire_query, 12).and_then(|n| n.checked_add(4)) else {
+        return false;
+    };
     if q_end > wire_query.len() {
-        return None;
+        return false;
     }
     let question = &wire_query[12..q_end];
     let rd_flag = wire_query[2] & 0x01;
 
-    let mut out = Vec::with_capacity(12 + question.len());
+    out.clear();
+    out.reserve(12 + question.len());
     out.extend_from_slice(&wire_query[0..2]); // TXID
     out.push(0x80 | rd_flag); // QR=1, RD copied
     out.push(0x80); // RA=1, RCODE=0 (NOERROR)
@@ -446,7 +524,17 @@ pub fn build_empty_dns_reply(wire_query: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
     out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
     out.extend_from_slice(question);
-    Some(out)
+    true
+}
+
+#[cfg(test)]
+pub fn build_empty_dns_reply(wire_query: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(64);
+    if build_empty_dns_reply_into(wire_query, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 pub fn build_dns_query(domain: &str, qtype: u16) -> Option<Vec<u8>> {
@@ -480,20 +568,23 @@ pub fn build_dns_query(domain: &str, qtype: u16) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-pub fn build_adblock_dns_reply(wire_query: &[u8], qtype: u16) -> Option<Vec<u8>> {
+pub fn build_adblock_dns_reply_into(wire_query: &[u8], qtype: u16, out: &mut Vec<u8>) -> bool {
     if wire_query.len() < 17 {
-        return None;
+        return false;
     }
-    let q_end = skip_dns_name(wire_query, 12)?.checked_add(4)?;
+    let Some(q_end) = skip_dns_name(wire_query, 12).and_then(|n| n.checked_add(4)) else {
+        return false;
+    };
     if q_end > wire_query.len() {
-        return None;
+        return false;
     }
     let question = &wire_query[12..q_end];
     let rd_flag = wire_query[2] & 0x01;
 
     match qtype {
         DNS_TYPE_A => {
-            let mut out = Vec::with_capacity(12 + question.len() + 16);
+            out.clear();
+            out.reserve(12 + question.len() + 16);
             out.extend_from_slice(&wire_query[0..2]); // TXID
             out.push(0x80 | rd_flag); // QR=1, RD copied
             out.push(0x80); // RA=1, NOERROR
@@ -508,10 +599,11 @@ pub fn build_adblock_dns_reply(wire_query: &[u8], qtype: u16) -> Option<Vec<u8>>
             out.extend_from_slice(&60u32.to_be_bytes()); // TTL=60s
             out.extend_from_slice(&4u16.to_be_bytes());
             out.extend_from_slice(&[0, 0, 0, 0]); // 0.0.0.0
-            Some(out)
+            true
         }
         DNS_TYPE_AAAA => {
-            let mut out = Vec::with_capacity(12 + question.len() + 28);
+            out.clear();
+            out.reserve(12 + question.len() + 28);
             out.extend_from_slice(&wire_query[0..2]);
             out.push(0x80 | rd_flag);
             out.push(0x80);
@@ -526,10 +618,11 @@ pub fn build_adblock_dns_reply(wire_query: &[u8], qtype: u16) -> Option<Vec<u8>>
             out.extend_from_slice(&60u32.to_be_bytes());
             out.extend_from_slice(&16u16.to_be_bytes());
             out.extend_from_slice(&[0u8; 16]); // ::
-            Some(out)
+            true
         }
         DNS_TYPE_HTTPS => {
-            let mut out = Vec::with_capacity(12 + question.len());
+            out.clear();
+            out.reserve(12 + question.len());
             out.extend_from_slice(&wire_query[0..2]);
             out.push(0x80 | rd_flag);
             out.push(0x80);
@@ -538,9 +631,19 @@ pub fn build_adblock_dns_reply(wire_query: &[u8], qtype: u16) -> Option<Vec<u8>>
             out.extend_from_slice(&0u16.to_be_bytes());
             out.extend_from_slice(&0u16.to_be_bytes());
             out.extend_from_slice(question);
-            Some(out)
+            true
         }
-        _ => None,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+pub fn build_adblock_dns_reply(wire_query: &[u8], qtype: u16) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(64);
+    if build_adblock_dns_reply_into(wire_query, qtype, &mut out) {
+        Some(out)
+    } else {
+        None
     }
 }
 

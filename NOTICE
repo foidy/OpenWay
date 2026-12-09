@@ -40,6 +40,10 @@ Third-Party Components & Licenses:
 - Optional external DNS filter lists (e.g., AdGuard DNS Filter, GPLv3):
   Fetched on demand only when explicitly enabled by the user.
 
+- Simple Icons (CC0 1.0 Public Domain):
+  https://simpleicons.org/
+  Embedded SVG brand icons used strictly for identifying third-party services.
+
 - Public DNS resolvers (optional encrypted DNS protection):
   Supports Google Public DNS, Cloudflare, Quad9, AdGuard DNS, and Control D
   fallback endpoints when DNS protection is enabled by the user.
@@ -49,7 +53,7 @@ Disclaimer & Intended Use:
 Foidy OpenWay is provided "AS IS", without warranty of any kind, express or
 implied (GNU AGPL v3.0 Sections 15–16). It is a network diagnostics, DNS
 privacy, and packet-level connection reliability utility. All third-party
-trademarks, product names, and domain names referenced for compatibility,
+trademarks, logos, product names, and domain names referenced for compatibility,
 conflict detection, or routing belong to their respective owners. Users are
 solely responsible for ensuring their use complies with applicable local laws
 and the terms of third-party services.

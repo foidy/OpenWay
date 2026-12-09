@@ -47,7 +47,7 @@
       <div class="titlebar-brand" data-tauri-drag-region>
         <img src="icon.png" alt="" class="titlebar-icon" draggable="false" data-tauri-drag-region />
         <span class="titlebar-title" data-i18n="app.name" data-tauri-drag-region>Foidy OpenWay</span>
-        <span id="titlebar-version-tag" class="titlebar-version-tag" data-i18n="app.version" data-tauri-drag-region>v1.0.0</span>
+        <span id="titlebar-version-tag" class="titlebar-version-tag" data-i18n="app.version" data-tauri-drag-region>v1.0.1</span>
       </div>
 
       <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
@@ -404,6 +404,15 @@
               </svg>
               <span data-i18n="home.checkServices">Проверить</span>
             </button>
+          </div>
+          <div id="probe-retune-hint" class="probe-retune-hint hidden">
+            <div class="probe-retune-left">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+              <span data-i18n="home.retuneHint">Состав проверяемых сервисов изменился – советуем заново подобрать стратегию под провайдера</span>
+            </div>
+            <button id="btn-probe-retune" class="btn-primary btn-xs" type="button" data-i18n="home.retuneBtn">Подобрать</button>
           </div>
           <div id="services-grid" class="services-grid"></div>
         </div>
@@ -1095,51 +1104,57 @@
         </div>
 
         <div id="tab-about" class="settings-pane">
-          <div class="about-hero">
-            <div class="about-brand-row">
-              <img src="icon.png" alt="" class="about-icon" draggable="false" />
-              <div class="about-title">
-                <span data-i18n="app.name">Foidy OpenWay</span>
-                <span id="about-version-tag" class="version-tag" data-i18n="app.version">v1.0.0</span>
+          <div class="about-container">
+            <img src="icon.png" alt="Foidy OpenWay" class="about-logo" draggable="false" />
+            <h3 class="about-title" data-i18n="app.name">Foidy OpenWay</h3>
+            <span id="about-version-tag" class="about-ver">Версия 1.0.1</span>
+            <p class="about-desc" data-i18n="settings.aboutDesc"></p>
+
+            <div class="about-actions-row">
+              <div class="about-actions-btns">
+                <button id="btn-check-app-update" class="btn-primary-hub" type="button">
+                  <span id="btn-check-app-update-label" data-i18n="update.checkBtn">Проверить обновления</span>
+                </button>
+                <button
+                  id="btn-about-welcome"
+                  class="btn-secondary about-welcome-btn"
+                  type="button"
+                  data-tooltip="Пройти начальную настройку заново"
+                  data-i18n-tooltip="settings.welcomeTourTooltip"
+                  data-i18n="settings.welcomeTour"
+                >Экран знакомства</button>
+              </div>
+              <span id="about-update-status" class="about-update-status"></span>
+            </div>
+
+            <div class="about-links">
+              <a href="#" class="foidy-link" data-external-url="https://github.com/foidy/OpenWay" data-i18n="settings.linkGithub">GitHub</a>
+              <span>•</span>
+              <a href="#" class="foidy-link" data-external-url="https://github.com/foidy/OpenWay/blob/main/LICENSE" data-i18n="settings.linkLicense">Лицензия (AGPL-3.0)</a>
+              <span>•</span>
+              <a href="#" class="foidy-link" data-external-url="https://foidytech.github.io" data-i18n="settings.linkSite">Официальный сайт</a>
+              <span>•</span>
+              <a href="#" class="foidy-link" data-external-url="https://telegram.me/+9cPwSK-KIUIyODky" data-i18n="settings.linkTelegram">Telegram</a>
+            </div>
+
+            <div class="about-privacy-card">
+              <div class="about-privacy-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                  <path d="m9 12 2 2 4-4"></path>
+                </svg>
+              </div>
+              <div class="about-privacy-body">
+                <div class="about-privacy-title" data-i18n="settings.privacyTitle">Без телеметрии и слежки</div>
+                <div class="about-privacy-desc" data-i18n="settings.privacyDesc"></div>
               </div>
             </div>
-            <div class="about-desc" data-i18n="settings.aboutDesc"></div>
-          </div>
 
-          <div class="about-actions-row">
-            <button id="btn-check-app-update" class="btn-primary-hub" type="button">
-              <span id="btn-check-app-update-label" data-i18n="update.checkBtn">Проверить обновления</span>
-            </button>
-            <span id="about-update-status" class="about-update-status"></span>
-          </div>
-
-          <div class="about-links">
-            <a href="#" class="foidy-link" data-external-url="https://github.com/foidy/OpenWay" data-i18n="settings.linkGithub">GitHub</a>
-            <span>•</span>
-            <a href="#" class="foidy-link" data-external-url="https://github.com/foidy/OpenWay/blob/main/LICENSE" data-i18n="settings.linkLicense">Лицензия (AGPL-3.0)</a>
-            <span>•</span>
-            <a href="#" class="foidy-link" data-external-url="https://foidytech.github.io" data-i18n="settings.linkSite">Официальный сайт</a>
-            <span>•</span>
-            <a href="#" class="foidy-link" data-external-url="https://telegram.me/+9cPwSK-KIUIyODky" data-i18n="settings.linkTelegram">Telegram</a>
-          </div>
-
-          <div class="about-privacy-card">
-            <div class="about-privacy-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                <path d="m9 12 2 2 4-4"></path>
-              </svg>
+            <div class="about-driver-note">
+              <span data-i18n="settings.windivertPrefix">Сетевой драйвер:</span>
+              <a href="#" class="foidy-link" data-external-url="https://reqrypt.org/windivert.html">WinDivert</a>
+              <span>(LGPLv3)</span>
             </div>
-            <div class="about-privacy-body">
-              <div class="about-privacy-title" data-i18n="settings.privacyTitle">Без телеметрии и слежки</div>
-              <div class="about-privacy-desc" data-i18n="settings.privacyDesc"></div>
-            </div>
-          </div>
-
-          <div class="about-driver-note">
-            <span data-i18n="settings.windivertPrefix">Сетевой драйвер:</span>
-            <a href="#" class="foidy-link" data-external-url="https://reqrypt.org/windivert.html">WinDivert</a>
-            <span>(LGPLv3)</span>
           </div>
         </div>
       </div>
@@ -1205,12 +1220,12 @@
       </div>
       <div class="overlay-body update-modal-body">
         <div class="update-version-row">
-          <span id="update-cur-ver" class="update-ver-pill current">v1.0.0</span>
+          <span id="update-cur-ver" class="update-ver-pill current">v1.0.1</span>
           <svg class="update-ver-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="5" y1="12" x2="19" y2="12"></line>
             <polyline points="12 5 19 12 12 19"></polyline>
           </svg>
-          <span id="update-new-ver" class="update-ver-pill latest">v1.0.1</span>
+          <span id="update-new-ver" class="update-ver-pill latest">v1.0.2</span>
         </div>
 
         <p id="update-modal-desc" class="update-modal-desc" data-i18n="update.modalDesc">
@@ -1298,6 +1313,347 @@
       <div class="overlay-footer confirm-footer">
         <button id="btn-site-meta-cancel" class="btn-cancel-action" type="button" data-i18n="siteMeta.cancel">Отмена</button>
         <button id="btn-site-meta-save" class="btn-primary" type="button" data-i18n="siteMeta.save">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-probe-picker" class="overlay-backdrop hidden" aria-hidden="true">
+    <div class="overlay-container modal-probe-picker-container" role="dialog" aria-modal="true">
+      <div class="overlay-header">
+        <div class="site-meta-modal-head">
+          <h2 class="overlay-title" data-i18n="probePicker.title">Сервисы для проверки</h2>
+          <span id="probe-picker-count" class="badge"></span>
+        </div>
+        <button
+          id="btn-close-probe-picker"
+          class="btn-close-overlay"
+          type="button"
+          data-tooltip="Закрыть"
+          data-i18n-tooltip="titlebar.close"
+          data-tooltip-hotkey="Esc"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="overlay-body probe-picker-body">
+        <p class="probe-picker-desc" data-i18n="probePicker.desc"></p>
+        <div id="probe-picker-grid" class="probe-picker-grid"></div>
+        <p class="probe-picker-footnote" data-i18n="probePicker.mandatoryNote"></p>
+      </div>
+      <div class="overlay-footer confirm-footer">
+        <button id="btn-probe-picker-done" class="btn-primary" type="button" data-i18n="probePicker.done">Готово</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-welcome" class="welcome-screen hidden" aria-hidden="true" data-step="1">
+    <div class="welcome-top-glow" aria-hidden="true"></div>
+
+    <div class="welcome-header-bar" data-tauri-drag-region>
+      <div class="welcome-brand-mark" data-tauri-drag-region>
+        <img src="icon.png" class="welcome-brand-icon" alt="" draggable="false" data-tauri-drag-region />
+        <span class="welcome-brand-name" data-i18n="app.name" data-tauri-drag-region>Foidy OpenWay</span>
+      </div>
+
+      <div class="welcome-stepper no-drag" role="tablist" aria-label="Onboarding steps">
+        <button
+          type="button"
+          class="welcome-stepper-item is-active"
+          data-welcome-step-nav="1"
+          role="tab"
+          aria-selected="true"
+        >
+          <span class="welcome-stepper-num">1</span>
+          <span class="welcome-stepper-label" data-i18n="welcome.step1Short">Интерфейс</span>
+        </button>
+        <span class="welcome-stepper-track" aria-hidden="true">
+          <span class="welcome-stepper-fill"></span>
+        </span>
+        <button
+          type="button"
+          class="welcome-stepper-item"
+          data-welcome-step-nav="2"
+          role="tab"
+          aria-selected="false"
+        >
+          <span class="welcome-stepper-num">2</span>
+          <span class="welcome-stepper-label" data-i18n="welcome.step2Short">Запуск</span>
+        </button>
+      </div>
+
+      <div class="welcome-header-right no-drag">
+        <button
+          id="btn-close-welcome"
+          class="welcome-skip-btn"
+          type="button"
+          data-tooltip="Пропустить настройку"
+          data-i18n-tooltip="welcome.closeTooltip"
+          data-tooltip-hotkey="Esc"
+          aria-label="Пропустить настройку"
+          data-i18n-aria="welcome.closeTooltip"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="welcome-stage">
+      <div class="welcome-steps-viewport">
+        <section id="welcome-step-1" class="welcome-step is-active" data-step="1" aria-hidden="false">
+          <div class="welcome-content-pane">
+            <div class="welcome-hero">
+              <img src="icon.png" class="welcome-hero-logo" alt="Foidy OpenWay" draggable="false" />
+              <h1 class="welcome-title" data-i18n="welcome.step1Title">Добро пожаловать в Foidy OpenWay</h1>
+              <p class="welcome-subtitle" data-i18n="welcome.step1Subtitle">Настройте внешний вид и параметры автозапуска.</p>
+            </div>
+
+            <div class="welcome-panel">
+              <div class="welcome-row-2col">
+                <div class="welcome-setting-group">
+                  <label class="welcome-group-label" data-i18n="welcome.langTitle">Язык</label>
+                  <div class="welcome-segmented" id="welcome-lang-picker">
+                    <button type="button" class="welcome-seg-btn active" data-welcome-lang="ru" data-tooltip="Русский язык" data-i18n-tooltip="settings.langRuTooltip">
+                      <span data-i18n="settings.langRu">Русский</span>
+                    </button>
+                    <button type="button" class="welcome-seg-btn" data-welcome-lang="en" data-tooltip="English language" data-i18n-tooltip="settings.langEnTooltip">
+                      <span data-i18n="settings.langEn">English</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="welcome-setting-group">
+                  <label class="welcome-group-label" data-i18n="welcome.modeTitle">Режим</label>
+                  <div class="welcome-segmented" id="welcome-mode-picker">
+                    <button type="button" class="welcome-seg-btn active" data-welcome-mode="dark" data-tooltip="Тёмная тема" data-i18n-tooltip="settings.modeDarkTooltip">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                      </svg>
+                      <span data-i18n="settings.modeDark">Тёмная</span>
+                    </button>
+                    <button type="button" class="welcome-seg-btn" data-welcome-mode="light" data-tooltip="Светлая тема" data-i18n-tooltip="settings.modeLightTooltip">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="4" />
+                        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                      </svg>
+                      <span data-i18n="settings.modeLight">Светлая</span>
+                    </button>
+                    <button type="button" class="welcome-seg-btn" data-welcome-mode="system" data-tooltip="Следовать настройкам Windows" data-i18n-tooltip="settings.modeSystemTooltip">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <rect width="20" height="14" x="2" y="3" rx="2" />
+                        <line x1="8" x2="16" y1="21" y2="21" />
+                        <line x1="12" x2="12" y1="17" y2="21" />
+                      </svg>
+                      <span data-i18n="settings.modeSystem">Авто</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="welcome-setting-group">
+                <label class="welcome-group-label" data-i18n="welcome.themeTitle">Цветовая тема</label>
+                <div class="welcome-theme-cards" id="welcome-theme-picker" role="radiogroup" aria-label="Цветовая тема" data-i18n-aria="settings.themeLabel">
+                  <button type="button" class="welcome-theme-card active" data-welcome-theme="monochrome" role="radio" aria-checked="true" data-tooltip="Чистая минималистичная палитра" data-i18n-tooltip="welcome.themeMonoTooltip">
+                    <div class="mini-ow-window mini-monochrome" aria-hidden="true">
+                      <div class="mini-ow-titlebar">
+                        <div class="mini-ow-brand">
+                          <span class="mini-ow-brand-dot"></span>
+                          <span class="mini-ow-brand-bar"></span>
+                        </div>
+                        <div class="mini-ow-winbtns"><span></span><span></span><span></span></div>
+                      </div>
+                      <div class="mini-ow-body">
+                        <div class="mini-ow-hero">
+                          <span class="mini-ow-power"></span>
+                          <span class="mini-ow-line-title"></span>
+                        </div>
+                        <div class="mini-ow-side">
+                          <div class="mini-ow-card mini-ow-card-accent">
+                            <span class="mini-ow-line-title"></span>
+                            <span class="mini-ow-pill"></span>
+                          </div>
+                          <div class="mini-ow-card">
+                            <span class="mini-ow-line-meta"></span>
+                            <span class="mini-ow-toggle"></span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <span class="theme-card-name" data-i18n="settings.themeMonochrome">Монохром</span>
+                  </button>
+
+                  <button type="button" class="welcome-theme-card" data-welcome-theme="purple" role="radio" aria-checked="false" data-tooltip="Мягкий фиолетовый акцент" data-i18n-tooltip="welcome.themePurpleTooltip">
+                    <div class="mini-ow-window mini-purple" aria-hidden="true">
+                      <div class="mini-ow-titlebar">
+                        <div class="mini-ow-brand">
+                          <span class="mini-ow-brand-dot"></span>
+                          <span class="mini-ow-brand-bar"></span>
+                        </div>
+                        <div class="mini-ow-winbtns"><span></span><span></span><span></span></div>
+                      </div>
+                      <div class="mini-ow-body">
+                        <div class="mini-ow-hero">
+                          <span class="mini-ow-power"></span>
+                          <span class="mini-ow-line-title"></span>
+                        </div>
+                        <div class="mini-ow-side">
+                          <div class="mini-ow-card mini-ow-card-accent">
+                            <span class="mini-ow-line-title"></span>
+                            <span class="mini-ow-pill"></span>
+                          </div>
+                          <div class="mini-ow-card">
+                            <span class="mini-ow-line-meta"></span>
+                            <span class="mini-ow-toggle"></span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <span class="theme-card-name" data-i18n="settings.themePurple">Фиолетовая</span>
+                  </button>
+
+                  <button type="button" class="welcome-theme-card" data-welcome-theme="oled" role="radio" aria-checked="false" data-tooltip="Глубокий чёрный для OLED" data-i18n-tooltip="welcome.themeOledTooltip">
+                    <div class="mini-ow-window mini-oled" aria-hidden="true">
+                      <div class="mini-ow-titlebar">
+                        <div class="mini-ow-brand">
+                          <span class="mini-ow-brand-dot"></span>
+                          <span class="mini-ow-brand-bar"></span>
+                        </div>
+                        <div class="mini-ow-winbtns"><span></span><span></span><span></span></div>
+                      </div>
+                      <div class="mini-ow-body">
+                        <div class="mini-ow-hero">
+                          <span class="mini-ow-power"></span>
+                          <span class="mini-ow-line-title"></span>
+                        </div>
+                        <div class="mini-ow-side">
+                          <div class="mini-ow-card mini-ow-card-accent">
+                            <span class="mini-ow-line-title"></span>
+                            <span class="mini-ow-pill"></span>
+                          </div>
+                          <div class="mini-ow-card">
+                            <span class="mini-ow-line-meta"></span>
+                            <span class="mini-ow-toggle"></span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <span class="theme-card-name" data-i18n="settings.themeOled">Контрастная (OLED)</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="welcome-panel-divider"></div>
+
+              <div class="welcome-setting-group">
+                <label class="welcome-group-label" data-i18n="welcome.startupTitle">Автозапуск</label>
+                <div class="welcome-toggles-list">
+                  <div class="welcome-toggle-row">
+                    <div class="welcome-toggle-info">
+                      <span class="welcome-toggle-title" data-i18n="settings.autostartWindows">Автозапуск с Windows</span>
+                      <span class="welcome-toggle-desc" data-i18n="settings.autostartWindowsDesc">Запускать Foidy OpenWay при входе в систему</span>
+                    </div>
+                    <label class="toggle-switch">
+                      <input type="checkbox" id="welcome-autostart" />
+                      <span class="toggle-slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="welcome-toggle-row">
+                    <div class="welcome-toggle-info">
+                      <span class="welcome-toggle-title" data-i18n="settings.autoStartBypass">Автозапуск обхода при старте</span>
+                      <span class="welcome-toggle-desc" data-i18n="settings.autoStartBypassDesc">Сразу включать выбранную стратегию при запуске OpenWay</span>
+                    </div>
+                    <label class="toggle-switch">
+                      <input type="checkbox" id="welcome-auto-start-bypass" />
+                      <span class="toggle-slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="welcome-actions">
+              <button
+                id="btn-welcome-next"
+                class="btn-primary welcome-confirm-btn"
+                type="button"
+                data-tooltip="Перейти к первому запуску и подбору стратегии"
+                data-i18n-tooltip="welcome.btnNextTooltip"
+              >
+                <span data-i18n="welcome.btnNext">Далее</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M5 12h14M12 5l7 7-7 7" />
+                </svg>
+              </button>
+              <span class="welcome-hint-text" data-i18n="welcome.hintStep1">Все параметры можно изменить позже в настройках</span>
+            </div>
+          </div>
+        </section>
+
+        <section id="welcome-step-2" class="welcome-step" data-step="2" aria-hidden="true">
+          <div class="welcome-content-pane welcome-step2-pane">
+            <div class="welcome-hero welcome-step2-hero">
+              <h1 id="welcome-step2-title" class="welcome-title" data-i18n="welcome.step2Title">Первый запуск под вашего провайдера</h1>
+              <p id="welcome-step2-subtitle" class="welcome-subtitle" data-i18n="welcome.step2Subtitle">Нажмите кнопку – OpenWay подберёт лучшую стратегию и сразу включит обход.</p>
+            </div>
+
+            <div class="welcome-power-stage">
+              <div class="welcome-power-anchor">
+                <div class="welcome-power-orbit-bg" aria-hidden="true">
+                  <span class="welcome-orbit-ring ring-1"></span>
+                  <span class="welcome-orbit-ring ring-2"></span>
+                </div>
+
+                <button
+                  id="btn-welcome-power"
+                  class="power-btn welcome-power-btn"
+                  type="button"
+                  aria-label="Подобрать стратегию и включить обход"
+                  data-i18n-aria="welcome.powerAria"
+                >
+                  <span class="power-halo" aria-hidden="true"></span>
+                  <span class="power-pulse" aria-hidden="true"></span>
+                  <svg class="power-ring-svg" viewBox="0 0 128 128" aria-hidden="true">
+                    <circle class="power-ring-track" cx="64" cy="64" r="59"></circle>
+                    <circle class="power-ring-progress" cx="64" cy="64" r="59"></circle>
+                  </svg>
+                  <span class="power-core">
+                    <span class="power-core-sheen" aria-hidden="true"></span>
+                    <svg class="power-glyph" viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+                      <line x1="12" y1="2" x2="12" y2="12"></line>
+                    </svg>
+                  </span>
+                </button>
+              </div>
+
+              <div class="welcome-power-caption">
+                <span id="welcome-power-status" class="welcome-power-status" data-i18n="welcome.powerHintReady">Нажмите, чтобы начать подбор</span>
+                <span id="welcome-power-meta" class="welcome-power-meta" data-i18n="welcome.powerHintMeta">Автоматический подбор займёт около 10–20 секунд</span>
+              </div>
+            </div>
+
+            <div class="welcome-step2-footer">
+              <button id="btn-welcome-back" class="welcome-ghost-btn" type="button">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M19 12H5M12 19l-7-7 7-7" />
+                </svg>
+                <span data-i18n="welcome.btnBack">Назад</span>
+              </button>
+              <button
+                id="btn-welcome-skip"
+                class="welcome-link-btn"
+                type="button"
+                data-tooltip="Перейти в основной интерфейс без автоподбора"
+                data-i18n-tooltip="welcome.btnSkipTooltip"
+                data-i18n="welcome.btnSkip"
+              >Настроить позже</button>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
   </div>

@@ -13,9 +13,10 @@ This license does not grant permission to use the trade names, logos, or tradema
 3. THIRD-PARTY COMPONENTS & NETWORK SERVICES
 For packet-level network processing, OpenWay downloads the official open-source WinDivert driver on demand at runtime (Copyright (c) basil00, https://reqrypt.org/windivert.html), licensed under LGPLv3 / GPLv2+. WinDivert binaries are not bundled into the executable or installer.
 Optional external DNS filter lists (e.g., AdGuard DNS Filter, GPLv3) are fetched on demand only when explicitly enabled by the user. When DNS protection is enabled, public DoH/DoT resolvers are supported (Google Public DNS, Cloudflare, Quad9, AdGuard DNS, and Control D fallback).
+Embedded SVG icons for third-party services are sourced from Simple Icons (https://simpleicons.org/, CC0 1.0 Public Domain) and used strictly for identifying the respective services.
 
 4. USER RESPONSIBILITY & TRADEMARKS
-All third-party trademarks, product names, and domain names referenced for compatibility, conflict detection, or routing belong to their respective owners.
+All third-party trademarks, logos, product names, and domain names referenced for compatibility, conflict detection, or routing belong to their respective owners.
 Users are solely responsible for ensuring their use of this software complies with applicable local laws and third-party terms of service.
 
 ==============================================================
