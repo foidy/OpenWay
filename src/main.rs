@@ -170,15 +170,10 @@ static SINGLE_INSTANCE_MUTEX: std::sync::Mutex<Option<isize>> = std::sync::Mutex
 
 #[cfg(windows)]
 fn acquire_named_app_mutex() {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::System::Threading::CreateMutexW;
 
-    let name: Vec<u16> = OsStr::new("FoidyOpenWay_Rust_SingleInstance")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let name = crate::ecosystem::to_wide("FoidyOpenWay_Rust_SingleInstance");
     unsafe {
         if let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
             if !handle.is_invalid() {
@@ -567,6 +562,7 @@ async fn save_config_cmd(
         || guard.game_filter_ports != new_config.game_filter_ports
         || guard.doh_enabled != new_config.doh_enabled
         || guard.adblock_enabled != new_config.adblock_enabled
+        || guard.youtube_ws_enabled != new_config.youtube_ws_enabled
         || engine::config_has_include_cidrs(&guard)
             != engine::config_has_include_cidrs(&new_config)
         || engine::config_needs_roblox_udp(&guard)
@@ -597,6 +593,7 @@ async fn reset_config_cmd(state: State<'_, AppState>) -> Result<AppConfig, Strin
     let prev_filter_mode = guard.filter_mode;
     let prev_quic_mode = guard.quic_mode;
     let prev_doh = guard.doh_enabled;
+    let prev_youtube_ws = guard.youtube_ws_enabled;
     let prev_game_ports = guard.game_filter_ports.clone();
     let prev_tg_port = guard.tg_proxy_port;
 
@@ -612,6 +609,7 @@ async fn reset_config_cmd(state: State<'_, AppState>) -> Result<AppConfig, Strin
     guard.doh_enabled = defaults.doh_enabled;
     guard.doh_provider = defaults.doh_provider;
     guard.auto_hostlist_enabled = defaults.auto_hostlist_enabled;
+    guard.youtube_ws_enabled = defaults.youtube_ws_enabled;
     guard.game_filter_ports = defaults.game_filter_ports;
     guard.tg_proxy_port = defaults.tg_proxy_port;
     guard.filter_mode = defaults.filter_mode;
@@ -622,6 +620,7 @@ async fn reset_config_cmd(state: State<'_, AppState>) -> Result<AppConfig, Strin
     let needs_engine_restart = prev_filter_mode != guard.filter_mode
         || prev_quic_mode != guard.quic_mode
         || prev_doh != guard.doh_enabled
+        || prev_youtube_ws != guard.youtube_ws_enabled
         || prev_game_ports != guard.game_filter_ports;
     if state.engine.is_running() {
         if needs_engine_restart {
@@ -764,7 +763,7 @@ fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> St
         out.push_str(&format!("WinDivert Filters: {filter_summary}\n"));
     }
     out.push_str(&format!(
-        "Settings: filter_mode={:?} quic_mode={:?} game_filter={} ({}) doh={} ({}) adblock={} auto_hostlist={}\n",
+        "Settings: filter_mode={:?} quic_mode={:?} game_filter={} ({}) doh={} ({}) adblock={} auto_hostlist={} youtube_ws={}\n",
         cfg.filter_mode,
         cfg.quic_mode,
         cfg.game_filter_enabled,
@@ -773,6 +772,7 @@ fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> St
         cfg.doh_provider,
         cfg.adblock_enabled,
         cfg.auto_hostlist_enabled,
+        cfg.youtube_ws_enabled,
     ));
 
     let enabled_groups: Vec<String> = cfg
@@ -1465,7 +1465,6 @@ async fn run_benchmark_cmd(
     cfg_copy.onboarding_completed = true;
     let summary = run_strategy_benchmark(&app, Arc::clone(&state.engine), &mut cfg_copy).await?;
     let mut cfg = state.config.lock().await;
-    cfg_copy.onboarding_completed = true;
     *cfg = cfg_copy;
     save_config(&cfg)?;
     sync_tray_ui(&state, &cfg);

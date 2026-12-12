@@ -119,13 +119,28 @@ fn read_quic_varint(data: &[u8], cursor: &mut usize) -> Option<u64> {
     Some(val)
 }
 
-pub fn parse_quic_initial_sni(udp_payload: &[u8]) -> QuicSniResult {
+struct DecryptedQuicInitial {
+    hp_key: HeaderProtectionKey,
+    aead_key: LessSafeKey,
+    nonce_bytes: [u8; 12],
+    pn_offset: usize,
+    pn_len: usize,
+    aad_len: usize,
+    pkt_total: usize,
+    plaintext_len: usize,
+}
+
+fn decrypt_quic_initial(
+    udp_payload: &[u8],
+    min_payload_len: usize,
+    work: &mut [u8; MAX_QUIC_PACKET_LEN],
+) -> Option<DecryptedQuicInitial> {
     if udp_payload.len() < 32 || udp_payload.len() > MAX_QUIC_PACKET_LEN {
-        return QuicSniResult::NotInitial;
+        return None;
     }
     let first = udp_payload[0];
     if (first & 0xC0) != 0xC0 {
-        return QuicSniResult::NotInitial;
+        return None;
     }
 
     let version = u32::from_be_bytes([
@@ -139,73 +154,52 @@ pub fn parse_quic_initial_sni(udp_payload: &[u8]) -> QuicSniResult {
         || (version == 0x6b33_43cf && long_type == 1)
         || ((version & 0xFFFF_FF00) == 0xFF00_0000 && long_type == 0);
     if !is_initial {
-        return QuicSniResult::NotInitial;
+        return None;
     }
 
     let mut pos = 5usize;
-    let dcid_len = *match udp_payload.get(pos) {
-        Some(b) => b,
-        None => return QuicSniResult::NotInitial,
-    } as usize;
+    let dcid_len = *udp_payload.get(pos)? as usize;
     pos += 1;
     if dcid_len > 20 || pos + dcid_len >= udp_payload.len() {
-        return QuicSniResult::NotInitial;
+        return None;
     }
     let dcid = &udp_payload[pos..pos + dcid_len];
     pos += dcid_len;
 
-    let scid_len = *match udp_payload.get(pos) {
-        Some(b) => b,
-        None => return QuicSniResult::NotInitial,
-    } as usize;
+    let scid_len = *udp_payload.get(pos)? as usize;
     pos += 1;
     if scid_len > 20 || pos + scid_len >= udp_payload.len() {
-        return QuicSniResult::NotInitial;
+        return None;
     }
     pos += scid_len;
 
-    let Some(token_len_u64) = read_quic_varint(udp_payload, &mut pos) else {
-        return QuicSniResult::NotInitial;
-    };
-    let token_len = token_len_u64 as usize;
+    let token_len = read_quic_varint(udp_payload, &mut pos)? as usize;
     if pos.checked_add(token_len).is_none_or(|end| end >= udp_payload.len()) {
-        return QuicSniResult::NotInitial;
+        return None;
     }
     pos += token_len;
 
-    let Some(pkt_payload_len_u64) = read_quic_varint(udp_payload, &mut pos) else {
-        return QuicSniResult::NotInitial;
-    };
-    let pkt_payload_len = pkt_payload_len_u64 as usize;
+    let pkt_payload_len = read_quic_varint(udp_payload, &mut pos)? as usize;
     let pn_offset = pos;
-
-    if pkt_payload_len < 20
+    if pkt_payload_len < min_payload_len
         || pn_offset + pkt_payload_len > udp_payload.len()
         || pn_offset + 20 > udp_payload.len()
     {
-        return QuicSniResult::NotInitial;
+        return None;
     }
 
-    let Some(keys) = derive_client_initial_keys(version, dcid) else {
-        return QuicSniResult::NotInitial;
-    };
-
-    let Ok(hp_key) = HeaderProtectionKey::new(&QUIC_HP_AES_128, &keys.hp) else {
-        return QuicSniResult::NotInitial;
-    };
+    let keys = derive_client_initial_keys(version, dcid)?;
+    let hp_key = HeaderProtectionKey::new(&QUIC_HP_AES_128, &keys.hp).ok()?;
     let sample = &udp_payload[pn_offset + 4..pn_offset + 20];
-    let Ok(mask) = hp_key.new_mask(sample) else {
-        return QuicSniResult::NotInitial;
-    };
+    let mask = hp_key.new_mask(sample).ok()?;
 
     let pkt_total = pn_offset + pkt_payload_len;
-    let mut work = [0u8; MAX_QUIC_PACKET_LEN];
     work[..pkt_total].copy_from_slice(&udp_payload[..pkt_total]);
 
     work[0] ^= mask[0] & 0x0F;
     let pn_len = ((work[0] & 0x03) as usize) + 1;
-    if pn_offset + pn_len + 16 > pkt_total {
-        return QuicSniResult::NotInitial;
+    if pn_len > 4 || pn_offset + pn_len + 16 > pkt_total {
+        return None;
     }
 
     let mut pn = 0u64;
@@ -220,22 +214,36 @@ pub fn parse_quic_initial_sni(udp_payload: &[u8]) -> QuicSniResult {
         nonce_bytes[4 + i] ^= pn_be[i];
     }
 
-    let Ok(unbound) = UnboundKey::new(&AES_128_GCM, &keys.key) else {
-        return QuicSniResult::NotInitial;
-    };
-    let aead_key = LessSafeKey::new(unbound);
-
+    let aead_key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &keys.key).ok()?);
     let aad_len = pn_offset + pn_len;
     let (header_aad, cipher_slice) = work[..pkt_total].split_at_mut(aad_len);
-    let Ok(plaintext) = aead_key.open_in_place(
-        Nonce::assume_unique_for_key(nonce_bytes),
-        Aad::from(&*header_aad),
-        cipher_slice,
-    ) else {
+    let plaintext_len = aead_key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(&*header_aad),
+            cipher_slice,
+        )
+        .ok()?
+        .len();
+
+    Some(DecryptedQuicInitial {
+        hp_key,
+        aead_key,
+        nonce_bytes,
+        pn_offset,
+        pn_len,
+        aad_len,
+        pkt_total,
+        plaintext_len,
+    })
+}
+
+pub fn parse_quic_initial_sni(udp_payload: &[u8]) -> QuicSniResult {
+    let mut work = [0u8; MAX_QUIC_PACKET_LEN];
+    let Some(dec) = decrypt_quic_initial(udp_payload, 20, &mut work) else {
         return QuicSniResult::NotInitial;
     };
-
-    extract_sni_from_quic_frames(plaintext)
+    extract_sni_from_quic_frames(&work[dec.aad_len..dec.aad_len + dec.plaintext_len])
 }
 
 fn extract_sni_from_quic_frames(frames: &[u8]) -> QuicSniResult {
@@ -334,7 +342,7 @@ fn extract_sni_from_quic_frames(frames: &[u8]) -> QuicSniResult {
     }
 }
 
-fn encode_quic_varint_2b_pub(v: usize, out: &mut Vec<u8>) {
+fn encode_quic_varint_2b(v: usize, out: &mut Vec<u8>) {
     if v < 64 {
         out.push(v as u8);
     } else {
@@ -435,7 +443,7 @@ pub fn build_valid_quic_v1_initial(sni: &str, dcid: &[u8]) -> Vec<u8> {
     let mut frames = Vec::with_capacity(plaintext_target);
     frames.push(0x06); // CRYPTO frame
     frames.push(0x00); // offset = 0
-    encode_quic_varint_2b_pub(handshake.len(), &mut frames);
+    encode_quic_varint_2b(handshake.len(), &mut frames);
     frames.extend_from_slice(&handshake);
     if frames.len() < plaintext_target {
         frames.resize(plaintext_target, 0x00); // PADDING frames to exact 1200-byte QUIC Initial minimum
@@ -497,96 +505,18 @@ pub fn build_valid_quic_v1_initial(sni: &str, dcid: &[u8]) -> Vec<u8> {
 }
 
 pub fn split_quic_initial_crypto_frames(udp_payload: &[u8]) -> Option<Vec<u8>> {
-    if udp_payload.len() < 32 || udp_payload.len() > MAX_QUIC_PACKET_LEN {
-        return None;
-    }
-    let first = udp_payload[0];
-    if (first & 0xC0) != 0xC0 {
-        return None;
-    }
-
-    let version = u32::from_be_bytes([
-        udp_payload[1],
-        udp_payload[2],
-        udp_payload[3],
-        udp_payload[4],
-    ]);
-    let long_type = (first & 0x30) >> 4;
-    let is_initial = (version == 0x0000_0001 && long_type == 0)
-        || (version == 0x6b33_43cf && long_type == 1)
-        || ((version & 0xFFFF_FF00) == 0xFF00_0000 && long_type == 0);
-    if !is_initial {
-        return None;
-    }
-
-    let mut pos = 5usize;
-    let dcid_len = *udp_payload.get(pos)? as usize;
-    pos += 1;
-    if dcid_len > 20 || pos + dcid_len >= udp_payload.len() {
-        return None;
-    }
-    let dcid = &udp_payload[pos..pos + dcid_len];
-    pos += dcid_len;
-
-    let scid_len = *udp_payload.get(pos)? as usize;
-    pos += 1;
-    if scid_len > 20 || pos + scid_len >= udp_payload.len() {
-        return None;
-    }
-    pos += scid_len;
-
-    let token_len = read_quic_varint(udp_payload, &mut pos)? as usize;
-    if pos.checked_add(token_len).is_none_or(|end| end >= udp_payload.len()) {
-        return None;
-    }
-    pos += token_len;
-
-    let pkt_payload_len = read_quic_varint(udp_payload, &mut pos)? as usize;
-    let pn_offset = pos;
-    if pkt_payload_len < 24
-        || pn_offset + pkt_payload_len > udp_payload.len()
-        || pn_offset + 20 > udp_payload.len()
-    {
-        return None;
-    }
-
-    let keys = derive_client_initial_keys(version, dcid)?;
-    let hp_key = HeaderProtectionKey::new(&QUIC_HP_AES_128, &keys.hp).ok()?;
-    let sample = &udp_payload[pn_offset + 4..pn_offset + 20];
-    let mask = hp_key.new_mask(sample).ok()?;
-
-    let pkt_total = pn_offset + pkt_payload_len;
-    let mut work = udp_payload[..pkt_total].to_vec();
-
-    work[0] ^= mask[0] & 0x0F;
-    let pn_len = ((work[0] & 0x03) as usize) + 1;
-    if pn_len > 4 || pn_offset + pn_len + 16 > pkt_total {
-        return None;
-    }
-
-    let mut pn = 0u64;
-    for i in 0..pn_len {
-        work[pn_offset + i] ^= mask[1 + i];
-        pn = (pn << 8) | u64::from(work[pn_offset + i]);
-    }
-
-    let mut nonce_bytes = keys.iv;
-    let pn_be = pn.to_be_bytes();
-    for i in 0..8 {
-        nonce_bytes[4 + i] ^= pn_be[i];
-    }
-
-    let aead_key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &keys.key).ok()?);
-    let aad_len = pn_offset + pn_len;
-    let (header_aad, cipher_slice) = work.split_at_mut(aad_len);
-    let plaintext = aead_key
-        .open_in_place(
-            Nonce::assume_unique_for_key(nonce_bytes),
-            Aad::from(&*header_aad),
-            cipher_slice,
-        )
-        .ok()?;
-    let orig_pt_len = plaintext.len();
+    let mut work = [0u8; MAX_QUIC_PACKET_LEN];
+    let DecryptedQuicInitial {
+        hp_key,
+        aead_key,
+        nonce_bytes,
+        pn_offset,
+        pn_len,
+        aad_len,
+        pkt_total,
+        plaintext_len: orig_pt_len,
+    } = decrypt_quic_initial(udp_payload, 24, &mut work)?;
+    let plaintext = &work[aad_len..aad_len + orig_pt_len];
 
     let mut fpos = 0usize;
     let mut crypto_data: Option<&[u8]> = None;
@@ -635,13 +565,13 @@ pub fn split_quic_initial_crypto_frames(udp_payload: &[u8]) -> Option<Vec<u8>> {
         new_frames.push(0x01);
     }
     new_frames.push(0x06);
-    encode_quic_varint_2b_pub(split_pos, &mut new_frames);
-    encode_quic_varint_2b_pub(part2.len(), &mut new_frames);
+    encode_quic_varint_2b(split_pos, &mut new_frames);
+    encode_quic_varint_2b(part2.len(), &mut new_frames);
     new_frames.extend_from_slice(part2);
 
     new_frames.push(0x06);
     new_frames.push(0x00); // offset = 0
-    encode_quic_varint_2b_pub(part1.len(), &mut new_frames);
+    encode_quic_varint_2b(part1.len(), &mut new_frames);
     new_frames.extend_from_slice(part1);
 
     // Must fit within the exact original plaintext length so wire header Length varint & coalesced packets stay identical
@@ -686,15 +616,6 @@ pub fn split_quic_initial_crypto_frames(udp_payload: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::engine::proto::build_fake_tls_client_hello;
-
-    fn encode_quic_varint_2b(v: usize, out: &mut Vec<u8>) {
-        if v < 64 {
-            out.push(v as u8);
-        } else {
-            let enc = (v as u16) | 0x4000;
-            out.extend_from_slice(&enc.to_be_bytes());
-        }
-    }
 
     fn build_encrypted_quic_initial(version: u32, dcid: &[u8], pn: u32, frames: &[u8]) -> Vec<u8> {
         let keys = derive_client_initial_keys(version, dcid).expect("valid version");

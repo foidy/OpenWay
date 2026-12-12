@@ -111,7 +111,6 @@ pub struct ArenaEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsRecShift {
-    pub ch_seq: u32,
     pub insert_seq: u32,
     pub ch_end_orig: u32,
     pub delta: u32,
@@ -152,7 +151,7 @@ impl TlsRecShift {
 
 #[derive(Debug, Clone, Copy)]
 pub struct DesyncOutcome {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub packet_count: usize,
     pub tlsrec_shift: Option<TlsRecShift>,
 }
@@ -210,16 +209,23 @@ impl DesyncArena {
 }
 
 #[cfg(test)]
-pub fn estimate_auto_ttl(observed_server_ttl: u8, delta: u8, fallback_ttl: u8) -> u8 {
-    estimate_auto_ttl_from_hops(observed_ttl_to_hops(observed_server_ttl), delta, fallback_ttl)
+pub fn estimate_auto_ttl(observed_server_ttl: u8, delta: u8) -> Option<u8> {
+    let hops = observed_ttl_to_hops(observed_server_ttl)?;
+    estimate_auto_ttl_from_hops(hops, delta)
 }
 
+/// Computes a safe fake TTL strictly less than `hops` so fakes expire before
+/// reaching nearby servers such as local ISP caches.
 #[inline]
-pub fn estimate_auto_ttl_from_hops(hops: u8, delta: u8, fallback_ttl: u8) -> u8 {
-    if hops <= 2 {
-        return fallback_ttl.clamp(3, 12);
+pub fn estimate_auto_ttl_from_hops(hops: u8, delta: u8) -> Option<u8> {
+    if hops <= 1 {
+        return None;
     }
-    hops.saturating_sub(delta).clamp(3, 16)
+    let fake = hops.saturating_sub(delta).min(16);
+    if fake == 0 || fake >= hops {
+        return None;
+    }
+    Some(fake)
 }
 
 fn resolve_position(
@@ -301,12 +307,23 @@ fn resolve_position(
     }
 }
 
+/// Computes maximum safe TCP segment payload respecting IPv6 1280-MTU (RFC 8200),
+/// mobile/PPPoE/tunnel MSS observed in SYN-ACK, and actual TCP option overhead.
 #[inline]
-fn max_tcp_segment_payload(ip_version: u8) -> usize {
-    if ip_version == 6 {
-        1360
+fn max_tcp_segment_payload(
+    ip_version: u8,
+    observed_mss: Option<u16>,
+    tcp_header_len: usize,
+) -> usize {
+    // IPv6 minimum path MTU is 1280 (40B IPv6 + up to 40B TCP options = 1200B safe payload).
+    // IPv4 safe default is 1380B (fits 1460 MTU even with 60B TCP options).
+    let default_cap = if ip_version == 6 { 1200 } else { 1380 };
+    if let Some(mss) = observed_mss {
+        let tcp_opts_extra = tcp_header_len.saturating_sub(20);
+        let mss_cap = (mss as usize).saturating_sub(tcp_opts_extra);
+        default_cap.min(mss_cap).max(512)
     } else {
-        1380
+        default_cap
     }
 }
 
@@ -335,13 +352,15 @@ fn resolve_fake_fooling(
     let use_autottl = strategy.fooling.contains(&FoolingMode::AutoTtl);
     let use_lowttl = strategy.fooling.contains(&FoolingMode::LowTtl);
 
-    let has_ts = use_badts_req && packet_has_tcp_timestamp(orig_packet, parsed);
+    let pkt_has_ts = packet_has_tcp_timestamp(orig_packet, parsed);
+    let mut has_ts = use_badts_req && pkt_has_ts;
     // If BadTs was requested but this specific socket didn't negotiate TCP Timestamps,
     // safely fall back to BadSeq + BadAck so the decoy never corrupts a non-TS stream.
     let badts_fallback = use_badts_req && !has_ts;
-    let effective_badseq = use_badseq || badts_fallback;
-    let effective_badack = use_badack || badts_fallback;
+    let mut effective_badseq = use_badseq || badts_fallback;
+    let mut effective_badack = use_badack || badts_fallback;
 
+    let mut autottl_unsafe_for_close_host = false;
     let fake_ttl = if use_autottl {
         if let Some(tspu_ttl) = strategy.tspu_hop_ttl {
             let floor = tspu_ttl.clamp(1, 16);
@@ -353,13 +372,28 @@ fn resolve_fake_fooling(
                             .clamp(floor, upper),
                     )
                 }
-                _ => Some(floor),
+                Some(_) => {
+                    // Destination server is at or closer than calibrated TSPU floor:
+                    // never send a TTL decoy that would reach the server.
+                    autottl_unsafe_for_close_host = true;
+                    None
+                }
+                None => Some(floor),
             }
         } else {
-            let base = observed_hops.map(|hops| {
-                estimate_auto_ttl_from_hops(hops, strategy.auto_ttl_delta, strategy.fake_ttl)
-            });
-            Some(base.unwrap_or_else(|| strategy.fake_ttl.clamp(3, 12)))
+            match observed_hops {
+                Some(hops) => {
+                    if let Some(safe_ttl) =
+                        estimate_auto_ttl_from_hops(hops, strategy.auto_ttl_delta)
+                    {
+                        Some(safe_ttl)
+                    } else {
+                        autottl_unsafe_for_close_host = true;
+                        None
+                    }
+                }
+                None => Some(strategy.fake_ttl.clamp(3, 12)),
+            }
         }
     } else if use_lowttl {
         Some(strategy.fake_ttl.clamp(1, 16))
@@ -368,6 +402,24 @@ fn resolve_fake_fooling(
     } else {
         None
     };
+
+    // If AutoTTL refused to send a TTL >= hops decoy on a nearby server (e.g. ISP GGC node),
+    // safely substitute PAWS BadTs (if negotiated) or BadSeq+BadAck so DPI is still fooled
+    // without risking decoy acceptance at the destination server.
+    if autottl_unsafe_for_close_host
+        && !use_badsum
+        && !effective_badseq
+        && !effective_badack
+        && !use_md5sig
+        && !has_ts
+    {
+        if pkt_has_ts {
+            has_ts = true;
+        } else {
+            effective_badseq = true;
+            effective_badack = true;
+        }
+    }
 
     let seq_delta = if effective_badseq {
         if strategy.bad_seq_delta != 0 {
@@ -381,7 +433,7 @@ fn resolve_fake_fooling(
 
     ResolvedFakeFooling {
         seq_delta,
-        ack_delta: if effective_badack { -66_000 } else { 0 },
+        ack_delta: if effective_badack { -660_000 } else { 0 },
         ttl_override: fake_ttl,
         add_md5sig: use_md5sig,
         bad_ts: has_ts,
@@ -518,19 +570,21 @@ pub fn apply_tcp_desync_into(
     tls_info: Option<&TlsClientHelloInfo>,
     http_info: Option<&HttpRequestInfo>,
     observed_hops: Option<u8>,
+    observed_mss: Option<u16>,
     allow_fakes: bool,
     allow_tlsrec: bool,
     arena: &mut DesyncArena,
 ) -> Option<DesyncOutcome> {
     apply_tcp_desync_inner(
         orig_packet,
+        None,
         parsed,
         strategy,
         fakes,
         tls_info,
         http_info,
         observed_hops,
-        None,
+        observed_mss,
         tls_info.is_some(),
         allow_fakes,
         allow_tlsrec,
@@ -538,30 +592,36 @@ pub fn apply_tcp_desync_into(
     )
 }
 
+/// Applies the full TCP desync pipeline to a reassembled multi-segment payload
+/// (e.g. a 2-3 segment Post-Quantum ML-KEM TLS ClientHello), using `base_packet` /
+/// `base_parsed` (the first segment's IP/TCP headers and initial SEQ) as the template.
 #[allow(clippy::too_many_arguments)]
-pub fn apply_tcp_desync_explicit_cuts_into(
-    orig_packet: &[u8],
-    parsed: &ParsedPacket,
+pub fn apply_tcp_desync_reassembled_into(
+    base_packet: &[u8],
+    base_parsed: &ParsedPacket,
+    reassembled_payload: &[u8],
     strategy: &StrategyProfile,
     fakes: &PrebuiltFakes,
-    explicit_cuts: &[usize],
-    is_tls: bool,
+    tls_info: Option<&TlsClientHelloInfo>,
     observed_hops: Option<u8>,
+    observed_mss: Option<u16>,
     allow_fakes: bool,
+    allow_tlsrec: bool,
     arena: &mut DesyncArena,
 ) -> Option<DesyncOutcome> {
     apply_tcp_desync_inner(
-        orig_packet,
-        parsed,
+        base_packet,
+        Some(reassembled_payload),
+        base_parsed,
         strategy,
         fakes,
-        None,
+        tls_info,
         None,
         observed_hops,
-        Some(explicit_cuts),
-        is_tls,
+        observed_mss,
+        true,
         allow_fakes,
-        false,
+        allow_tlsrec,
         arena,
     )
 }
@@ -569,13 +629,14 @@ pub fn apply_tcp_desync_explicit_cuts_into(
 #[allow(clippy::too_many_arguments)]
 fn apply_tcp_desync_inner(
     orig_packet: &[u8],
+    override_payload: Option<&[u8]>,
     parsed: &ParsedPacket,
     strategy: &StrategyProfile,
     fakes: &PrebuiltFakes,
     tls_info: Option<&TlsClientHelloInfo>,
     http_info: Option<&HttpRequestInfo>,
     observed_hops: Option<u8>,
-    explicit_cuts: Option<&[usize]>,
+    observed_mss: Option<u16>,
     is_tls: bool,
     allow_fakes: bool,
     allow_tlsrec: bool,
@@ -583,13 +644,19 @@ fn apply_tcp_desync_inner(
 ) -> Option<DesyncOutcome> {
     arena.reset();
 
-    let orig_payload =
-        orig_packet.get(parsed.payload_offset..parsed.payload_offset + parsed.payload_len)?;
+    let orig_payload = match override_payload {
+        Some(p) => p,
+        None => orig_packet.get(parsed.payload_offset..parsed.payload_offset + parsed.payload_len)?,
+    };
     if orig_payload.len() < 4 {
         return None;
     }
 
-    let max_seg = max_tcp_segment_payload(parsed.ip_version);
+    let tcp_hdr_len = match parsed.transport {
+        TransportKind::Tcp { header_len, .. } => header_len,
+        _ => 20,
+    };
+    let max_seg = max_tcp_segment_payload(parsed.ip_version, observed_mss, tcp_hdr_len);
     let mut id_counter: u16 = 1;
 
     if allow_tlsrec
@@ -704,9 +771,9 @@ fn apply_tcp_desync_inner(
             }
 
             return Some(DesyncOutcome {
+                #[cfg(test)]
                 packet_count: arena.entries.len(),
                 tlsrec_shift: Some(TlsRecShift {
-                    ch_seq: orig_seq,
                     insert_seq: orig_seq.wrapping_add(target_cut as u32),
                     ch_end_orig: orig_seq.wrapping_add(orig_payload.len() as u32),
                     delta: 5,
@@ -781,6 +848,7 @@ fn apply_tcp_desync_inner(
             cursor = end;
         }
         return Some(DesyncOutcome {
+            #[cfg(test)]
             packet_count: arena.entries.len(),
             tlsrec_shift: None,
         });
@@ -1015,6 +1083,7 @@ fn apply_tcp_desync_inner(
                 }
 
                 return Some(DesyncOutcome {
+                    #[cfg(test)]
                     packet_count: arena.entries.len(),
                     tlsrec_shift: None,
                 });
@@ -1023,27 +1092,19 @@ fn apply_tcp_desync_inner(
     }
 
     arena.scratch_cuts.clear();
-    if let Some(forced) = explicit_cuts {
-        for &p in forced {
+    for tok in &strategy.split_positions {
+        if let Some(p) = resolve_position(tok, payload_len, tls_info, http_info) {
             if p >= 1 && p < payload_len {
                 arena.scratch_cuts.push(p);
             }
         }
-    } else {
-        for tok in &strategy.split_positions {
-            if let Some(p) = resolve_position(tok, payload_len, tls_info, http_info) {
-                if p >= 1 && p < payload_len {
-                    arena.scratch_cuts.push(p);
-                }
-            }
-        }
-        if let Some(tls) = tls_info {
-            if tls.has_ech {
-                if let Some(ech_off) = tls.ech_ext_offset {
-                    let ech_cut = ech_off.saturating_add(2);
-                    if ech_cut >= 1 && ech_cut < payload_len {
-                        arena.scratch_cuts.push(ech_cut);
-                    }
+    }
+    if let Some(tls) = tls_info {
+        if tls.has_ech {
+            if let Some(ech_off) = tls.ech_ext_offset {
+                let ech_cut = ech_off.saturating_add(2);
+                if ech_cut >= 1 && ech_cut < payload_len {
+                    arena.scratch_cuts.push(ech_cut);
                 }
             }
         }
@@ -1173,7 +1234,7 @@ fn apply_tcp_desync_inner(
         let ovl_len = if decoy_src.is_empty() {
             0
         } else if is_tls {
-            max_ovl.min(decoy_src.len().max(target_ovl))
+            max_ovl
         } else {
             decoy_src.len().min(max_ovl)
         };
@@ -1292,7 +1353,7 @@ fn apply_tcp_desync_inner(
                 let ovl_len = if decoy_src.is_empty() {
                     0
                 } else if is_tls {
-                    max_ovl.min(decoy_src.len().max(target_ovl))
+                    max_ovl
                 } else {
                     decoy_src.len().min(max_ovl)
                 };
@@ -1420,9 +1481,23 @@ fn apply_tcp_desync_inner(
             }
 
             let off = arena.wire_buf.len();
-            let used_seqovl_on_first =
-                allow_fakes && idx == 0 && s == 0 && strategy.seqovl_len > 0 && total_slices >= 2;
-            let len = if used_seqovl_on_first {
+            // In FakedSplit, seqovl prepends before slice 0 (seq = orig_seq - ovl_len).
+            // In FakedDisorder, seqovl applies to logical slice 1 (sent before slice 0)
+            // only when seqovl < split_pos so slice 0 cleanly overwrites it.
+            let used_seqovl_on_split0 = !is_fakeddisorder
+                && allow_fakes
+                && idx == 0
+                && s == 0
+                && strategy.seqovl_len > 0
+                && total_slices >= 2;
+            let used_seqovl_on_disorder1 = is_fakeddisorder
+                && allow_fakes
+                && idx == 1
+                && strategy.seqovl_len > 0
+                && (strategy.seqovl_len as usize) < s
+                && total_slices >= 2;
+            let used_seqovl = used_seqovl_on_split0 || used_seqovl_on_disorder1;
+            let len = if used_seqovl {
                 let decoy_src: &[u8] = if is_tls {
                     fakes.tls_client_hello()
                 } else {
@@ -1433,9 +1508,14 @@ fn apply_tcp_desync_inner(
                 let ovl_len = if decoy_src.is_empty() {
                     0
                 } else if is_tls {
-                    max_ovl.min(decoy_src.len().max(target_ovl))
+                    max_ovl
                 } else {
                     decoy_src.len().min(max_ovl)
+                };
+                let ovl_len = if used_seqovl_on_disorder1 {
+                    ovl_len.min(s.saturating_sub(1))
+                } else {
+                    ovl_len
                 };
                 if ovl_len > 0 {
                     arena.scratch_ovl.clear();
@@ -1451,7 +1531,7 @@ fn apply_tcp_desync_inner(
                         parsed,
                         &arena.scratch_ovl,
                         TcpSegmentOpts {
-                            seq_delta: -(ovl_len as i32),
+                            seq_delta: (s as i32).wrapping_sub(ovl_len as i32),
                             ack_delta: 0,
                             ip_id_delta: id_counter,
                             ip_id_zero: strategy.ip_id_zero,
@@ -1508,8 +1588,9 @@ fn apply_tcp_desync_inner(
                 keep_bad_checksum: false,
             });
 
-            if allow_fakes && seg_len > 0 {
-                if used_seqovl_on_first {
+            let skip_trailing_fake = strategy.nofake4 && step + 1 == total_slices;
+            if allow_fakes && seg_len > 0 && !skip_trailing_fake {
+                if used_seqovl {
                     arena.scratch_ovl.clear();
                     arena.scratch_ovl.resize(seg_len, 0x00);
                 }
@@ -1577,9 +1658,83 @@ fn apply_tcp_desync_inner(
     }
 
     Some(DesyncOutcome {
+        #[cfg(test)]
         packet_count: arena.entries.len(),
         tlsrec_shift: None,
     })
+}
+
+/// Builds a 1200-byte QUIC v2 Long Header decoy reusing the real packet's DCID/SCID.
+pub fn build_quic_upgrade_decoy(orig_quic_payload: &[u8], out: &mut Vec<u8>) -> bool {
+    const QUIC_V1: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
+    const QUIC_V2_LONG_HDR: [u8; 5] = [0xd0, 0x6b, 0x33, 0x43, 0xcf];
+    if orig_quic_payload.len() < 7 || orig_quic_payload[1..5] != QUIC_V1 {
+        return false;
+    }
+    let dcid_len = orig_quic_payload[5] as usize;
+    if !(8..=20).contains(&dcid_len) {
+        return false;
+    }
+    let scid_len_pos = 6 + dcid_len;
+    let Some(&scid_len_u8) = orig_quic_payload.get(scid_len_pos) else {
+        return false;
+    };
+    let scid_len = scid_len_u8 as usize;
+    if scid_len > 20 {
+        return false;
+    }
+    let header_end = scid_len_pos + 1 + scid_len;
+    if orig_quic_payload.len() < header_end {
+        return false;
+    }
+    out.clear();
+    out.reserve(1200);
+    out.extend_from_slice(&QUIC_V2_LONG_HDR);
+    out.extend_from_slice(&orig_quic_payload[5..header_end]);
+    if out.len() < 1200 {
+        out.resize(1200, 0u8);
+    }
+    true
+}
+
+/// Pads a QUIC Initial UDP datagram (1200..=1300B) with trailing zero PADDING bytes
+/// (`+increment`, capped at 1232B on IPv6 to stay within 1280B minimum MTU and 1300B on IPv4).
+/// Never pads short non-QUIC packets (such as 74B Discord Voice IP Discovery or STUN).
+pub fn build_udplen_padded_into(
+    orig_packet: &[u8],
+    parsed: &ParsedPacket,
+    pad_param: u16,
+    scratch_payload: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Option<usize> {
+    if pad_param == 0 {
+        return None;
+    }
+    let orig_payload =
+        orig_packet.get(parsed.payload_offset..parsed.payload_offset + parsed.payload_len)?;
+    // Only pad QUIC-sized packets (1200..=1300B), matching RFC 9000 Initial datagrams.
+    if orig_payload.len() < 1200 || orig_payload.len() >= 1300 {
+        return None;
+    }
+    let increment = if pad_param >= 1200 {
+        32usize
+    } else {
+        (pad_param as usize).clamp(4, 64)
+    };
+    let max_udp_payload = if parsed.ip_version == 6 {
+        1232usize // 40B IPv6 + 8B UDP + 1232B = 1280B RFC 8200 min MTU
+    } else {
+        1300usize
+    };
+    let target = orig_payload.len().saturating_add(increment).min(max_udp_payload);
+    if target <= orig_payload.len() {
+        return None;
+    }
+    scratch_payload.clear();
+    scratch_payload.extend_from_slice(orig_payload);
+    scratch_payload.resize(target, 0u8);
+    out.clear();
+    build_udp_packet_into(orig_packet, parsed, scratch_payload, 0, None, false, out)
 }
 
 pub fn apply_udp_desync_into(
@@ -1627,17 +1782,45 @@ pub fn apply_udp_desync_into(
             ),
         };
 
-    for idx in 0..repeats {
+    let mut id_counter: u16 = 1;
+    if kind == UdpDesyncKind::Quic && strategy.quic_upgrade {
+        if let Some(orig_pl) =
+            orig_packet.get(parsed.payload_offset..parsed.payload_offset + parsed.payload_len)
+        {
+            if build_quic_upgrade_decoy(orig_pl, &mut arena.scratch_fake) {
+                let off = arena.wire_buf.len();
+                if let Some(len) = build_udp_packet_into(
+                    orig_packet,
+                    parsed,
+                    &arena.scratch_fake,
+                    id_counter,
+                    ttl_override,
+                    use_badsum,
+                    &mut arena.wire_buf,
+                ) {
+                    id_counter = id_counter.wrapping_add(1);
+                    arena.entries.push(ArenaEntry {
+                        offset: off,
+                        len,
+                        keep_bad_checksum: use_badsum,
+                    });
+                }
+            }
+        }
+    }
+
+    for _ in 0..repeats {
         let off = arena.wire_buf.len();
         if let Some(len) = build_udp_packet_into(
             orig_packet,
             parsed,
             fake_payload,
-            u16::from(idx) + 1,
+            id_counter,
             ttl_override,
             use_badsum,
             &mut arena.wire_buf,
         ) {
+            id_counter = id_counter.wrapping_add(1);
             arena.entries.push(ArenaEntry {
                 offset: off,
                 len,
@@ -1755,6 +1938,7 @@ mod tests {
             Some(&tls),
             None,
             Some(8),
+            None,
             true,
             false,
             &mut arena,
@@ -1793,6 +1977,7 @@ mod tests {
             Some(&tls),
             None,
             Some(8),
+            None,
             true,
             false,
             &mut arena,
@@ -1835,6 +2020,7 @@ mod tests {
             Some(&tls),
             None,
             Some(8),
+            None,
             true,
             false,
             &mut arena,
@@ -1892,6 +2078,7 @@ mod tests {
             Some(&tls),
             None,
             None,
+            None,
             true,
             true,
             &mut arena,
@@ -1900,7 +2087,6 @@ mod tests {
 
         let shift = outcome.tlsrec_shift.expect("shift returned");
         assert_eq!(shift.delta, 5);
-        assert_eq!(shift.ch_seq, base_seq);
         assert_eq!(shift.ch_end_orig, base_seq + ch.len() as u32);
         assert_eq!(outcome.packet_count, 2);
 
@@ -2003,13 +2189,13 @@ mod tests {
         let fakes = PrebuiltFakes::from_strategy(&strat);
         let mut arena = DesyncArena::new();
 
-        apply_tcp_desync_into(&pkt, &parsed, &strat, &fakes, Some(&tls), None, Some(8), true, false, &mut arena)
+        apply_tcp_desync_into(&pkt, &parsed, &strat, &fakes, Some(&tls), None, Some(8), None, true, false, &mut arena)
             .expect("warmup");
         let cap_before = arena.wire_buf.capacity();
         let ptr_before = arena.wire_buf.as_ptr();
 
         for _ in 0..50 {
-            apply_tcp_desync_into(&pkt, &parsed, &strat, &fakes, Some(&tls), None, Some(8), true, false, &mut arena)
+            apply_tcp_desync_into(&pkt, &parsed, &strat, &fakes, Some(&tls), None, Some(8), None, true, false, &mut arena)
                 .expect("iter");
         }
         assert_eq!(arena.wire_buf.capacity(), cap_before);
@@ -2018,9 +2204,12 @@ mod tests {
 
     #[test]
     fn auto_ttl_estimation_bounds() {
-        assert_eq!(estimate_auto_ttl(55, 2, 5), 7);
-        assert_eq!(estimate_auto_ttl(63, 2, 5), 5);
-        assert_eq!(estimate_auto_ttl(118, 2, 5), 8);
+        assert_eq!(estimate_auto_ttl(55, 2), Some(7));
+        assert_eq!(estimate_auto_ttl(63, 2), None); // 1 hop: fake_ttl would poison server
+        assert_eq!(estimate_auto_ttl(62, 2), None); // 2 hops, delta 2 -> 0 -> None
+        assert_eq!(estimate_auto_ttl(61, 2), Some(1)); // 3 hops, delta 2 -> 1 < 3 (safe)
+        assert_eq!(estimate_auto_ttl(80, 2), None); // dead zone -> None
+        assert_eq!(estimate_auto_ttl(118, 2), Some(8));
     }
 
     #[test]
@@ -2127,6 +2316,7 @@ mod tests {
             Some(&tls),
             None,
             Some(5),
+            None,
             true,
             false,
             &mut arena,
@@ -2176,6 +2366,7 @@ mod tests {
             Some(&tls),
             None,
             Some(6),
+            None,
             true,
             false,
             &mut arena,
@@ -2229,6 +2420,7 @@ mod tests {
             Some(&tls),
             None,
             None,
+            None,
             true,
             false,
             &mut arena,
@@ -2252,6 +2444,7 @@ mod tests {
             Some(&tls),
             None,
             None,
+            None,
             true,
             false,
             &mut arena,
@@ -2263,7 +2456,7 @@ mod tests {
         assert_eq!(first_p.payload_len, 4, "first packet must be 4-byte zero4 precursor");
         if let TransportKind::Tcp { seq, ack, .. } = first_p.transport {
             assert_eq!(seq, 20_002, "bad_seq_delta=+2 must add +2 to SEQ");
-            assert_eq!(ack, 90_000u32.wrapping_sub(66_000));
+            assert_eq!(ack, 90_000u32.wrapping_sub(660_000));
         } else {
             panic!("expected TCP");
         }
@@ -2297,7 +2490,10 @@ mod tests {
         let quic = fakes.quic_initial();
         let discord = fakes.discord_voice();
 
-        assert_eq!(tls, build_fake_tls_client_hello(&strat.fake_sni).as_slice());
+        let parsed_tls = parse_tls_client_hello(tls).expect("valid fake TLS ClientHello");
+        assert_eq!(parsed_tls.sni, strat.fake_sni);
+        assert_eq!(tls.len(), build_fake_tls_client_hello(&strat.fake_sni).len());
+        assert!(!tls.windows(8).any(|w| w == b"OpenWay1"));
         assert_eq!(http, build_fake_http_request(&strat.fake_sni).as_slice());
         assert_eq!(quic, build_fake_quic_initial().as_slice());
         assert_eq!(discord, build_fake_discord_voice_udp().as_slice());
@@ -2340,6 +2536,7 @@ mod tests {
             Some(&tls),
             None,
             Some(8),
+            None,
             true,
             false,
             &mut arena,
@@ -2396,6 +2593,7 @@ mod tests {
             &strat,
             &fakes,
             Some(&tls),
+            None,
             None,
             None,
             true,
@@ -2455,6 +2653,13 @@ mod tests {
         let f3 = resolve_fake_fooling(&pkt, &parsed, &strat, None);
         assert_eq!(f3.ttl_override, Some(3));
 
+        // When destination is closer than or equal to floor=3 (e.g. local GGC at 2 hops),
+        // AutoTTL must NOT send a TTL=3 decoy that reaches the server; fall back safely.
+        let f_close = resolve_fake_fooling(&pkt, &parsed, &strat, Some(2));
+        assert_eq!(f_close.ttl_override, None);
+        assert_ne!(f_close.seq_delta, 0);
+        assert_ne!(f_close.ack_delta, 0);
+
         strat.fooling = vec![FoolingMode::LowTtl];
         strat.fake_ttl = 2;
         let f4 = resolve_fake_fooling(&pkt, &parsed, &strat, None);
@@ -2511,6 +2716,7 @@ mod tests {
                 Some(&tls),
                 None,
                 Some(12),
+                None,
                 true,
                 false,
                 &mut arena,
@@ -2575,5 +2781,422 @@ mod tests {
         );
         let p2 = parse_packet(&syn_ack).unwrap();
         assert!(apply_tcp_syndata_into(&syn_ack, &p2, &strat, &fakes, &mut arena).is_none());
+    }
+
+    #[test]
+    fn ipv6_and_mobile_mss_cap_prevents_oversized_segments() {
+        let mut ch = build_fake_tls_client_hello("rr1---sn.googlevideo.com");
+        ch.resize(2100, 0x33);
+        let pkt_v6 = make_ipv6_tcp_ts_pkt(10_000, 20_000, &ch, TCP_FLAG_PSH | TCP_FLAG_ACK);
+        let parsed_v6 = parse_packet(&pkt_v6).unwrap();
+        let tls = parse_tls_client_hello(&ch).unwrap();
+        let strat = default_strategies()
+            .into_iter()
+            .find(|s| s.id == "ow-multisplit")
+            .unwrap();
+        let fakes = PrebuiltFakes::from_strategy(&strat);
+        let mut arena = DesyncArena::new();
+
+        apply_tcp_desync_into(
+            &pkt_v6,
+            &parsed_v6,
+            &strat,
+            &fakes,
+            Some(&tls),
+            None,
+            Some(10),
+            None,
+            true,
+            false,
+            &mut arena,
+        )
+        .expect("ipv6 multisplit");
+        for &e in &arena.entries {
+            let slice = arena.packet_slice(e);
+            assert!(
+                slice.len() <= 1280,
+                "IPv6 segment {}B exceeded RFC 8200 1280B minimum MTU!",
+                slice.len()
+            );
+        }
+
+        // Mobile LTE IPv4 with MSS=1320 (32B TCP header -> max payload 1308B)
+        let pkt_v4 = make_ipv4_tcp_ts_pkt(10_000, 20_000, &ch);
+        let parsed_v4 = parse_packet(&pkt_v4).unwrap();
+        apply_tcp_desync_into(
+            &pkt_v4,
+            &parsed_v4,
+            &strat,
+            &fakes,
+            Some(&tls),
+            None,
+            Some(10),
+            Some(1320),
+            true,
+            false,
+            &mut arena,
+        )
+        .expect("mobile mss multisplit");
+        for &e in &arena.entries {
+            let slice = arena.packet_slice(e);
+            assert!(
+                slice.len() <= 1360,
+                "Mobile IPv4 segment {}B exceeded MSS=1320 envelope!",
+                slice.len()
+            );
+        }
+    }
+
+    #[test]
+    fn md5sig_compacts_nops_on_44_byte_tcp_header_instead_of_dropping_decoys() {
+        let ch = build_fake_tls_client_hello("discord.com");
+        // Build IPv4 TCP packet with 44B TCP header: 20B base + 24B options (NOPs + TS + SACK)
+        let tcp_hdr_len = 44usize;
+        let total = 20 + tcp_hdr_len + ch.len();
+        let mut pkt = vec![0u8; total];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = PROTO_TCP;
+        pkt[12..16].copy_from_slice(&[192, 168, 1, 2]);
+        pkt[16..20].copy_from_slice(&[162, 159, 135, 232]);
+        pkt[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt[24..28].copy_from_slice(&1000u32.to_be_bytes());
+        pkt[28..32].copy_from_slice(&2000u32.to_be_bytes());
+        pkt[32] = ((tcp_hdr_len / 4) as u8) << 4;
+        pkt[33] = TCP_FLAG_PSH | TCP_FLAG_ACK;
+        // 24B TCP options: 4B NOP + 10B Timestamps + 10B SACK
+        pkt[40..44].copy_from_slice(&[1, 1, 1, 1]);
+        pkt[44..54].copy_from_slice(&[8, 10, 0, 0, 10, 0, 0, 0, 5, 0]);
+        pkt[54..64].copy_from_slice(&[5, 10, 0, 0, 0, 1, 0, 0, 0, 2]);
+        pkt[64..].copy_from_slice(&ch);
+        recalc_checksums(&mut pkt, false);
+
+        let parsed = parse_packet(&pkt).unwrap();
+        let mut out = Vec::new();
+        let len = build_tcp_segment_into(
+            &pkt,
+            &parsed,
+            b"fake",
+            TcpSegmentOpts {
+                add_md5sig: true,
+                bad_ts: true,
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .expect("NOP compaction must allow MD5SIG to fit within 60B TCP header");
+        let sp = parse_packet(&out[..len]).unwrap();
+        assert!(crate::engine::packet::packet_has_tcp_md5_or_ao(&out[..len], &sp));
+    }
+
+    #[test]
+    fn nofake4_quic_upgrade_and_udplen_work_as_expected() {
+        let ch = build_fake_tls_client_hello("rr1---sn-example.googlevideo.com");
+        let pkt = make_ipv4_tcp_ts_pkt(10_000, 20_000, &ch);
+        let parsed = parse_packet(&pkt).unwrap();
+        let tls = parse_tls_client_hello(&ch).unwrap();
+
+        let mut strat = default_strategies()
+            .into_iter()
+            .find(|s| s.id == "ow-fakedsplit-tcp")
+            .unwrap();
+        strat.nofake4 = true;
+        let fakes = PrebuiltFakes::from_strategy(&strat);
+        let mut arena = DesyncArena::new();
+        let out = apply_tcp_desync_into(
+            &pkt,
+            &parsed,
+            &strat,
+            &fakes,
+            Some(&tls),
+            None,
+            Some(8),
+            None,
+            true,
+            false,
+            &mut arena,
+        )
+        .unwrap();
+        // Without nofake4 it was 12; with nofake4 it must skip the trailing fake -> 11
+        assert_eq!(out.packet_count, 11);
+
+        // QUIC upgrade decoy test
+        let quic_v1 = crate::engine::proto::build_fake_quic_initial();
+        let mut upg = Vec::new();
+        assert!(build_quic_upgrade_decoy(&quic_v1, &mut upg));
+        assert_eq!(upg.len(), 1200);
+        assert_eq!(&upg[..5], &[0xd0, 0x6b, 0x33, 0x43, 0xcf]);
+        assert_eq!(upg[5], quic_v1[5]); // preserved DCID length
+        assert_eq!(&upg[6..6 + quic_v1[5] as usize], &quic_v1[6..6 + quic_v1[5] as usize]);
+
+        // udplen test: pads 1200B QUIC Initial by +32B (1232B), never pads 74B Discord Voice
+        let mut udp_quic = vec![0u8; 28 + 1200];
+        udp_quic[0] = 0x45;
+        udp_quic[2..4].copy_from_slice(&((28 + 1200) as u16).to_be_bytes());
+        udp_quic[8] = 64;
+        udp_quic[9] = 17;
+        udp_quic[12..16].copy_from_slice(&[192, 168, 1, 2]);
+        udp_quic[16..20].copy_from_slice(&[142, 250, 74, 14]);
+        udp_quic[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        udp_quic[22..24].copy_from_slice(&443u16.to_be_bytes());
+        udp_quic[24..26].copy_from_slice(&((8 + 1200) as u16).to_be_bytes());
+        udp_quic[28..28 + 1200].copy_from_slice(&quic_v1);
+        let up = parse_packet(&udp_quic).unwrap();
+        let mut pad_pl = Vec::new();
+        let mut pad_out = Vec::new();
+        let padded_len = build_udplen_padded_into(&udp_quic, &up, 32, &mut pad_pl, &mut pad_out)
+            .expect("QUIC Initial 1200B must pad by +32B");
+        assert_eq!(padded_len, 28 + 1232);
+
+        let mut udp_voice = vec![0u8; 28 + 74];
+        udp_voice[0] = 0x45;
+        udp_voice[2..4].copy_from_slice(&((28 + 74) as u16).to_be_bytes());
+        udp_voice[8] = 64;
+        udp_voice[9] = 17;
+        udp_voice[12..16].copy_from_slice(&[192, 168, 1, 2]);
+        udp_voice[16..20].copy_from_slice(&[66, 22, 196, 1]);
+        udp_voice[20..22].copy_from_slice(&50001u16.to_be_bytes());
+        udp_voice[22..24].copy_from_slice(&50002u16.to_be_bytes());
+        udp_voice[24..26].copy_from_slice(&((8 + 74) as u16).to_be_bytes());
+        let vp = parse_packet(&udp_voice).unwrap();
+        assert!(
+            build_udplen_padded_into(&udp_voice, &vp, 32, &mut pad_pl, &mut pad_out).is_none(),
+            "74B Discord Voice packet must never be padded"
+        );
+    }
+
+    #[test]
+    fn pq_reassembled_client_hello_works_with_hostfakesplit_and_fakeddisorder_seqovl() {
+        // Simulate a 2000B Post-Quantum ML-KEM ClientHello split across 2 TCP segments
+        let mut ch = build_fake_tls_client_hello("rr2---sn-pq.googlevideo.com");
+        ch.resize(2000, 0x5A);
+        let seg1_pkt = make_ipv4_tcp_ts_pkt(50_000, 70_000, &ch[..1400]);
+        let seg1_parsed = parse_packet(&seg1_pkt).unwrap();
+        let tls = parse_tls_client_hello(&ch).unwrap();
+
+        let strat = default_strategies()
+            .into_iter()
+            .find(|s| s.id == "ow-hostfakesplit")
+            .unwrap();
+        let fakes = PrebuiltFakes::from_strategy(&strat);
+        let mut arena = DesyncArena::new();
+        apply_tcp_desync_reassembled_into(
+            &seg1_pkt,
+            &seg1_parsed,
+            &ch,
+            &strat,
+            &fakes,
+            Some(&tls),
+            Some(9),
+            Some(1340),
+            true,
+            false,
+            &mut arena,
+        )
+        .expect("reassembled PQ HostFakeSplit must succeed");
+
+        let mut real = vec![0u8; ch.len()];
+        let mut covered = vec![false; ch.len()];
+        for &e in &arena.entries {
+            let slice = arena.packet_slice(e);
+            assert!(slice.len() <= 1380, "segment {}B exceeded mobile MSS", slice.len());
+            let tsval = u32::from_be_bytes([slice[44], slice[45], slice[46], slice[47]]);
+            if tsval != 1_000_000 {
+                continue;
+            }
+            let sp = parse_packet(slice).unwrap();
+            let TransportKind::Tcp { seq, .. } = sp.transport else {
+                panic!("tcp");
+            };
+            let pl = &slice[sp.payload_offset..sp.payload_offset + sp.payload_len];
+            for (i, &b) in pl.iter().enumerate() {
+                let rel = seq.wrapping_add(i as u32).wrapping_sub(50_000) as usize;
+                if rel < ch.len() {
+                    real[rel] = b;
+                    covered[rel] = true;
+                }
+            }
+        }
+        assert!(covered.iter().all(|&c| c));
+        assert_eq!(real, ch);
+
+        // Verify FakedDisorder + seqovl < split_pos overlaps slice 1 without underflowing below base_seq
+        let mut fd_strat = default_strategies()
+            .into_iter()
+            .find(|s| s.id == "ow-fakeddisorder-ts")
+            .unwrap();
+        fd_strat.split_positions = vec!["10".to_string()];
+        fd_strat.seqovl_len = 6; // strictly < split_pos=10
+        let fd_fakes = PrebuiltFakes::from_strategy(&fd_strat);
+        let small_ch = build_fake_tls_client_hello("discord.com");
+        let small_pkt = make_ipv4_tcp_ts_pkt(80_000, 90_000, &small_ch);
+        let small_parsed = parse_packet(&small_pkt).unwrap();
+        let small_tls = parse_tls_client_hello(&small_ch).unwrap();
+        apply_tcp_desync_into(
+            &small_pkt,
+            &small_parsed,
+            &fd_strat,
+            &fd_fakes,
+            Some(&small_tls),
+            None,
+            Some(8),
+            None,
+            true,
+            false,
+            &mut arena,
+        )
+        .expect("fakeddisorder seqovl");
+
+        for &e in &arena.entries {
+            let slice = arena.packet_slice(e);
+            let tsval = u32::from_be_bytes([slice[44], slice[45], slice[46], slice[47]]);
+            if tsval != 1_000_000 {
+                continue;
+            }
+            let sp = parse_packet(slice).unwrap();
+            let TransportKind::Tcp { seq, .. } = sp.transport else {
+                panic!("tcp");
+            };
+            assert!(
+                seq >= 80_000,
+                "FakedDisorder seqovl must never underflow below base_seq (got {seq})"
+            );
+        }
+    }
+
+    #[test]
+    fn all_builtin_strategies_reassemble_cleanly_across_ipv4_ipv6_no_ts_and_mobile_mss() {
+        let ch = build_fake_tls_client_hello("rr1---sn-check.googlevideo.com");
+        let tls = parse_tls_client_hello(&ch).unwrap();
+        let pkt_v4_ts = make_ipv4_tcp_ts_pkt(100_000, 200_000, &ch);
+        let parsed_v4_ts = parse_packet(&pkt_v4_ts).unwrap();
+
+        // Plain 20B TCP header without TCP Timestamps option (BadTs fallback)
+        let mut pkt_v4_nots = vec![0u8; 40 + ch.len()];
+        pkt_v4_nots[0] = 0x45;
+        let pkt_v4_nots_len = (40 + ch.len()) as u16;
+        pkt_v4_nots[2..4].copy_from_slice(&pkt_v4_nots_len.to_be_bytes());
+        pkt_v4_nots[8] = 64;
+        pkt_v4_nots[9] = 6;
+        pkt_v4_nots[12..16].copy_from_slice(&[192, 168, 1, 2]);
+        pkt_v4_nots[16..20].copy_from_slice(&[142, 250, 74, 14]);
+        pkt_v4_nots[20..22].copy_from_slice(&51234u16.to_be_bytes());
+        pkt_v4_nots[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt_v4_nots[24..28].copy_from_slice(&100_000u32.to_be_bytes());
+        pkt_v4_nots[28..32].copy_from_slice(&200_000u32.to_be_bytes());
+        pkt_v4_nots[32] = 0x50;
+        pkt_v4_nots[33] = 0x18;
+        pkt_v4_nots[34..36].copy_from_slice(&64240u16.to_be_bytes());
+        pkt_v4_nots[40..].copy_from_slice(&ch);
+        let parsed_v4_nots = parse_packet(&pkt_v4_nots).unwrap();
+
+        // IPv6 with TCP Timestamps
+        let mut pkt_v6 = vec![0u8; 40 + 32 + ch.len()];
+        pkt_v6[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
+        pkt_v6[4..6].copy_from_slice(&((32 + ch.len()) as u16).to_be_bytes());
+        pkt_v6[6] = 6;
+        pkt_v6[7] = 64;
+        pkt_v6[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        pkt_v6[24..40].copy_from_slice(&[0x2a, 0x00, 0x14, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt_v6[40..42].copy_from_slice(&51234u16.to_be_bytes());
+        pkt_v6[42..44].copy_from_slice(&443u16.to_be_bytes());
+        pkt_v6[44..48].copy_from_slice(&100_000u32.to_be_bytes());
+        pkt_v6[48..52].copy_from_slice(&200_000u32.to_be_bytes());
+        pkt_v6[52] = 0x80; // 32B TCP header
+        pkt_v6[53] = 0x18;
+        pkt_v6[54..56].copy_from_slice(&64240u16.to_be_bytes());
+        pkt_v6[60..72].copy_from_slice(&[1, 1, 8, 10, 0, 0x0F, 0x42, 0x40, 0, 0, 0, 1]);
+        pkt_v6[72..].copy_from_slice(&ch);
+        let parsed_v6 = parse_packet(&pkt_v6).unwrap();
+
+        let mut arena = DesyncArena::new();
+        for strat in default_strategies() {
+            let fakes = PrebuiltFakes::from_strategy(&strat);
+            for (label, pkt, parsed, hops, mss, allow_tlsrec) in [
+                ("v4_ts", &pkt_v4_ts, &parsed_v4_ts, Some(8u8), Some(1340u16), strat.tcp_method.uses_tlsrec()),
+                ("v4_close_host", &pkt_v4_ts, &parsed_v4_ts, Some(2u8), Some(1280u16), strat.tcp_method.uses_tlsrec()),
+                ("v4_no_ts", &pkt_v4_nots, &parsed_v4_nots, Some(8u8), Some(1340u16), strat.tcp_method.uses_tlsrec()),
+                ("v6_ts", &pkt_v6, &parsed_v6, Some(8u8), Some(1220u16), strat.tcp_method.uses_tlsrec()),
+            ] {
+                let outcome = apply_tcp_desync_into(
+                    pkt,
+                    parsed,
+                    &strat,
+                    &fakes,
+                    Some(&tls),
+                    None,
+                    hops,
+                    mss,
+                    true,
+                    allow_tlsrec,
+                    &mut arena,
+                )
+                .unwrap_or_else(|| panic!("strategy {} failed on {}", strat.id, label));
+                assert!(outcome.packet_count > 0, "{} produced 0 packets on {}", strat.id, label);
+
+                if outcome.tlsrec_shift.is_some() {
+                    continue; // TLSRec intentionally inserts +5B TLS record header (tested separately)
+                }
+
+                let mut real = vec![0u8; ch.len()];
+                let mut covered = vec![false; ch.len()];
+                for &e in &arena.entries {
+                    let slice = arena.packet_slice(e);
+                    if parsed.ip_version == 6 {
+                        assert!(
+                            slice.len() <= 1280,
+                            "{} emitted oversized {}B IPv6 segment on {}",
+                            strat.id,
+                            slice.len(),
+                            label
+                        );
+                    }
+                    let sp = parse_packet(slice).expect("valid emitted IP/TCP packet");
+                    let TransportKind::Tcp { seq, ack, header_len, .. } = sp.transport else {
+                        panic!("tcp");
+                    };
+                    // Detect whether this segment is a fooled decoy that the server will discard
+                    let is_bad_ts = parsed.ip_version == 4
+                        && label != "v4_no_ts"
+                        && slice.len() >= 48
+                        && header_len >= 32
+                        && u32::from_be_bytes([slice[44], slice[45], slice[46], slice[47]]) != 1_000_000;
+                    let is_bad_ts_v6 = parsed.ip_version == 6
+                        && slice.len() >= 68
+                        && header_len >= 32
+                        && u32::from_be_bytes([slice[64], slice[65], slice[66], slice[67]]) != 1_000_000;
+                    let is_md5 = crate::engine::packet::packet_has_tcp_md5_or_ao(slice, &sp);
+                    let is_low_ttl = hops.is_some_and(|h| sp.ttl < h);
+                    let is_bad_ack = ack != 200_000;
+                    let is_fooled_fake = e.keep_bad_checksum || is_bad_ts || is_bad_ts_v6 || is_md5 || is_low_ttl || is_bad_ack;
+                    if is_fooled_fake {
+                        continue;
+                    }
+                    let pl = &slice[sp.payload_offset..sp.payload_offset + sp.payload_len];
+                    for (i, &b) in pl.iter().enumerate() {
+                        let rel = seq.wrapping_add(i as u32).wrapping_sub(100_000) as usize;
+                        if rel < ch.len() {
+                            // Never overwrite an already-written real byte with a different byte
+                            // (unless FakedDisorder/seqovl where slice 0 cleanly overwrites earlier bytes).
+                            real[rel] = b;
+                            covered[rel] = true;
+                        }
+                    }
+                }
+                assert!(
+                    covered.iter().all(|&c| c),
+                    "strategy {} left uncovered bytes on {}",
+                    strat.id,
+                    label
+                );
+                assert_eq!(
+                    real, ch,
+                    "strategy {} corrupted ClientHello payload on {}",
+                    strat.id, label
+                );
+            }
+        }
     }
 }

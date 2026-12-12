@@ -36,24 +36,43 @@ impl SubnetKey {
 #[derive(Debug, Clone, Copy)]
 struct HopEntry {
     hops: u8,
+    raw_ttl: u8,
     updated_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MssEntry {
+    mss: u16,
+    updated_at: Instant,
+}
+
+/// Converts an observed inbound server TTL to estimated hop count using
+/// unambiguous initial-TTL bands (33..=64 -> 64, 97..=128 -> 128, 224..=255 -> 255).
+/// Returns `None` for dead-zone TTLs (<=32, 65..=96, 129..=223) or 0-hop paths.
 #[inline]
-pub fn observed_ttl_to_hops(observed_server_ttl: u8) -> u8 {
-    let initial = if observed_server_ttl <= 64 {
-        64u8
-    } else if observed_server_ttl <= 128 {
-        128u8
-    } else {
+pub fn observed_ttl_to_hops(observed_server_ttl: u8) -> Option<u8> {
+    let initial = if observed_server_ttl > 223 {
         255u8
+    } else if observed_server_ttl > 96 && observed_server_ttl <= 128 {
+        128u8
+    } else if observed_server_ttl > 32 && observed_server_ttl <= 64 {
+        64u8
+    } else {
+        return None;
     };
-    initial.saturating_sub(observed_server_ttl)
+    let hops = initial.saturating_sub(observed_server_ttl);
+    if hops == 0 {
+        None
+    } else {
+        Some(hops)
+    }
 }
 
 pub struct HopCache {
     by_ip: FastHashMap<IpAddr, HopEntry>,
     by_subnet: FastHashMap<SubnetKey, HopEntry>,
+    mss_by_ip: FastHashMap<IpAddr, MssEntry>,
+    mss_by_subnet: FastHashMap<SubnetKey, MssEntry>,
 }
 
 impl Default for HopCache {
@@ -67,6 +86,8 @@ impl HopCache {
         Self {
             by_ip: FastHashMap::default(),
             by_subnet: FastHashMap::default(),
+            mss_by_ip: FastHashMap::default(),
+            mss_by_subnet: FastHashMap::default(),
         }
     }
 
@@ -75,10 +96,9 @@ impl HopCache {
     }
 
     fn record_observed_ttl_at(&mut self, ip: IpAddr, observed_ttl: u8, now: Instant) {
-        let hops = observed_ttl_to_hops(observed_ttl);
-        if hops == 0 {
+        let Some(hops) = observed_ttl_to_hops(observed_ttl) else {
             return;
-        }
+        };
 
         if self.by_ip.len() >= MAX_IP_ENTRIES {
             self.by_ip
@@ -91,6 +111,7 @@ impl HopCache {
             ip,
             HopEntry {
                 hops,
+                raw_ttl: observed_ttl,
                 updated_at: now,
             },
         );
@@ -108,6 +129,7 @@ impl HopCache {
             Some(existing) if now.duration_since(existing.updated_at) < HOP_CACHE_TTL => {
                 if hops < existing.hops {
                     existing.hops = hops;
+                    existing.raw_ttl = observed_ttl;
                 }
                 existing.updated_at = now;
             }
@@ -116,6 +138,57 @@ impl HopCache {
                     subnet,
                     HopEntry {
                         hops,
+                        raw_ttl: observed_ttl,
+                        updated_at: now,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn record_observed_mss(&mut self, ip: IpAddr, mss: u16) {
+        self.record_observed_mss_at(ip, mss, Instant::now());
+    }
+
+    fn record_observed_mss_at(&mut self, ip: IpAddr, mss: u16, now: Instant) {
+        if !(536..=1460).contains(&mss) {
+            return;
+        }
+        if self.mss_by_ip.len() >= MAX_IP_ENTRIES {
+            self.mss_by_ip
+                .retain(|_, v| now.duration_since(v.updated_at) < HOP_CACHE_TTL);
+            if self.mss_by_ip.len() >= MAX_IP_ENTRIES {
+                self.mss_by_ip.clear();
+            }
+        }
+        self.mss_by_ip.insert(
+            ip,
+            MssEntry {
+                mss,
+                updated_at: now,
+            },
+        );
+
+        let subnet = SubnetKey::from_ip(ip);
+        if self.mss_by_subnet.len() >= MAX_SUBNET_ENTRIES {
+            self.mss_by_subnet
+                .retain(|_, v| now.duration_since(v.updated_at) < HOP_CACHE_TTL);
+            if self.mss_by_subnet.len() >= MAX_SUBNET_ENTRIES {
+                self.mss_by_subnet.clear();
+            }
+        }
+        match self.mss_by_subnet.get_mut(&subnet) {
+            Some(existing) if now.duration_since(existing.updated_at) < HOP_CACHE_TTL => {
+                if mss < existing.mss {
+                    existing.mss = mss;
+                }
+                existing.updated_at = now;
+            }
+            _ => {
+                self.mss_by_subnet.insert(
+                    subnet,
+                    MssEntry {
+                        mss,
                         updated_at: now,
                     },
                 );
@@ -125,6 +198,20 @@ impl HopCache {
 
     pub fn lookup_hops(&self, ip: IpAddr) -> Option<u8> {
         self.lookup_hops_at(ip, Instant::now())
+    }
+
+    pub fn lookup_mss(&self, ip: IpAddr) -> Option<u16> {
+        self.lookup_mss_at(ip, Instant::now())
+    }
+
+    pub fn lookup_raw_ttl(&self, ip: IpAddr) -> Option<u8> {
+        let now = Instant::now();
+        if let Some(entry) = self.by_ip.get(&ip) {
+            if now.duration_since(entry.updated_at) < HOP_CACHE_TTL {
+                return Some(entry.raw_ttl);
+            }
+        }
+        None
     }
 
     pub fn observed_typical_hops(&self) -> Option<u8> {
@@ -152,6 +239,21 @@ impl HopCache {
         if let Some(entry) = self.by_subnet.get(&subnet) {
             if now.duration_since(entry.updated_at) < HOP_CACHE_TTL {
                 return Some(entry.hops);
+            }
+        }
+        None
+    }
+
+    fn lookup_mss_at(&self, ip: IpAddr, now: Instant) -> Option<u16> {
+        if let Some(entry) = self.mss_by_ip.get(&ip) {
+            if now.duration_since(entry.updated_at) < HOP_CACHE_TTL {
+                return Some(entry.mss);
+            }
+        }
+        let subnet = SubnetKey::from_ip(ip);
+        if let Some(entry) = self.mss_by_subnet.get(&subnet) {
+            if now.duration_since(entry.updated_at) < HOP_CACHE_TTL {
+                return Some(entry.mss);
             }
         }
         None
@@ -202,5 +304,35 @@ mod tests {
 
         let expired = t0 + HOP_CACHE_TTL + Duration::from_secs(1);
         assert_eq!(cache.lookup_hops_at(ip, expired), None);
+    }
+
+    #[test]
+    fn rejects_ambiguous_dead_zone_ttls_and_tracks_min_mss() {
+        assert_eq!(observed_ttl_to_hops(32), None);
+        assert_eq!(observed_ttl_to_hops(65), None);
+        assert_eq!(observed_ttl_to_hops(80), None);
+        assert_eq!(observed_ttl_to_hops(96), None);
+        assert_eq!(observed_ttl_to_hops(129), None);
+        assert_eq!(observed_ttl_to_hops(223), None);
+        assert_eq!(observed_ttl_to_hops(64), None);
+        assert_eq!(observed_ttl_to_hops(55), Some(9));
+        assert_eq!(observed_ttl_to_hops(118), Some(10));
+        assert_eq!(observed_ttl_to_hops(245), Some(10));
+
+        let mut cache = HopCache::new();
+        let t0 = Instant::now();
+        let ip1 = IpAddr::V4(Ipv4Addr::new(142, 250, 74, 14));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(142, 250, 74, 206));
+        cache.record_observed_ttl_at(ip1, 80, t0); // dead zone ignored
+        assert_eq!(cache.lookup_hops_at(ip1, t0), None);
+
+        cache.record_observed_mss_at(ip1, 1460, t0);
+        assert_eq!(cache.lookup_mss_at(ip1, t0), Some(1460));
+        assert_eq!(cache.lookup_mss_at(ip2, t0), Some(1460));
+        cache.record_observed_mss_at(ip2, 1340, t0); // tighter LTE/PPPoE MSS
+        assert_eq!(cache.lookup_mss_at(ip2, t0), Some(1340));
+        assert_eq!(cache.lookup_mss_at(IpAddr::V4(Ipv4Addr::new(142, 250, 74, 99)), t0), Some(1340));
+        cache.record_observed_mss_at(ip1, 100, t0); // implausible MSS ignored
+        assert_eq!(cache.lookup_mss_at(ip1, t0), Some(1460));
     }
 }

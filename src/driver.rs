@@ -1,12 +1,9 @@
-use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::ecosystem::{get_app_data_dir, is_english, is_process_elevated, loc};
 
@@ -15,9 +12,6 @@ const WINDIVERT_ZIP_URLS: &[&str] = &[
     "https://reqrypt.org/download/WinDivert-2.2.2-A.zip",
 ];
 
-type ShaCacheEntry = (Option<SystemTime>, u64, String);
-static DRIVER_SHA_CACHE: OnceLock<Mutex<HashMap<PathBuf, ShaCacheEntry>>> = OnceLock::new();
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverStatus {
     pub installed: bool,
@@ -25,8 +19,6 @@ pub struct DriverStatus {
     pub driver_dir: String,
     pub dll_exists: bool,
     pub sys_exists: bool,
-    pub dll_sha256: Option<String>,
-    pub sys_sha256: Option<String>,
 }
 
 pub fn get_driver_dir() -> PathBuf {
@@ -99,16 +91,6 @@ pub fn check_driver_status() -> DriverStatus {
         driver_dir: dir.to_string_lossy().to_string(),
         dll_exists,
         sys_exists,
-        dll_sha256: if dll_exists {
-            cached_file_sha256(&dll).ok()
-        } else {
-            None
-        },
-        sys_sha256: if sys_exists {
-            cached_file_sha256(&sys).ok()
-        } else {
-            None
-        },
     }
 }
 
@@ -124,31 +106,6 @@ fn is_valid_pe_file(path: &Path) -> bool {
     }
     let mut magic = [0u8; 2];
     file.read_exact(&mut magic).is_ok() && &magic == b"MZ"
-}
-
-fn cached_file_sha256(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-    let mtime = meta.modified().ok();
-    let len = meta.len();
-
-    let cache = DRIVER_SHA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_mtime, cached_len, digest)) = guard.get(path) {
-            if *cached_mtime == mtime && *cached_len == len {
-                return Ok(digest.clone());
-            }
-        }
-    }
-
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.to_path_buf(), (mtime, len, digest.clone()));
-    }
-    Ok(digest)
 }
 
 pub async fn download_and_install_driver() -> Result<DriverStatus, String> {

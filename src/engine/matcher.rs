@@ -1,6 +1,8 @@
 use std::net::IpAddr;
 #[cfg(not(test))]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 use sha2::{Digest, Sha256};
 
@@ -151,11 +153,9 @@ impl DomainTrie {
                 self.nodes[child_idx].is_terminal = true;
             } else {
                 self.nodes[child_idx].is_terminal = false;
-                let leaf_first = key[pos];
                 let leaf_idx = self.alloc_node(&key[pos..], true);
                 self.nodes[leaf_idx as usize].next_sibling = moved_idx;
                 self.nodes[child_idx].first_child = leaf_idx;
-                let _ = leaf_first;
             }
             self.count += 1;
             return true;
@@ -704,7 +704,8 @@ pub struct TrafficMatcher {
     ru_exclude_domains: DomainTrie,
     include_cidrs: CidrSet,
     exclude_cidrs: CidrSet,
-    auto_domains: DomainTrie,
+    auto_domains: Arc<RwLock<DomainTrie>>,
+    auto_domains_count: Arc<AtomicUsize>,
 }
 
 impl TrafficMatcher {
@@ -923,17 +924,38 @@ impl TrafficMatcher {
             ru_exclude_domains,
             include_cidrs: CidrSet::from_entries(include_cidrs),
             exclude_cidrs: CidrSet::from_entries(exclude_cidrs),
-            auto_domains: DomainTrie::new(),
+            auto_domains: Arc::new(RwLock::new(DomainTrie::new())),
+            auto_domains_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    pub fn add_auto_domain(&mut self, domain: &str) -> bool {
+    /// Inserts a domain into the runtime auto-hostlist without cloning `ActiveRuntime`
+    /// or invalidating active TCP/UDP flow tables.
+    pub fn add_auto_domain(&self, domain: &str) -> bool {
         if let Some(norm) = normalize_domain_entry(domain) {
-            if !self.exclude_domains.matches_domain(&norm) {
-                return self.auto_domains.insert(&norm);
+            if !self.exclude_domains.matches_domain(&norm)
+                && !self.include_domains.matches_domain(&norm)
+            {
+                if let Ok(mut trie) = self.auto_domains.write() {
+                    if trie.insert(&norm) {
+                        self.auto_domains_count.store(trie.len(), Ordering::Release);
+                        return true;
+                    }
+                }
             }
         }
         false
+    }
+
+    #[inline]
+    fn matches_auto_domain(&self, domain: &str) -> bool {
+        if self.auto_domains_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.auto_domains
+            .read()
+            .ok()
+            .is_some_and(|trie| trie.matches_domain(domain))
     }
 
     #[inline]
@@ -983,7 +1005,7 @@ impl TrafficMatcher {
             FilterMode::AllExceptExclude => true,
             FilterMode::IncludeLists => {
                 self.include_domains.matches_domain(domain)
-                    || (!self.auto_domains.is_empty() && self.auto_domains.matches_domain(domain))
+                    || self.matches_auto_domain(domain)
                     || self.include_cidrs.contains(dst_ip)
             }
         }
@@ -1040,9 +1062,7 @@ impl TrafficMatcher {
         if self.exclude_domains.matches_domain(domain) {
             return false;
         }
-        if self.include_domains.matches_domain(domain)
-            || (!self.auto_domains.is_empty() && self.auto_domains.matches_domain(domain))
-        {
+        if self.include_domains.matches_domain(domain) || self.matches_auto_domain(domain) {
             return true;
         }
         if ends_with_ascii_ci(trimmed, b".ru")
@@ -1058,7 +1078,7 @@ impl TrafficMatcher {
 
     pub fn stats(&self) -> (usize, usize) {
         (
-            self.include_domains.len() + self.auto_domains.len(),
+            self.include_domains.len() + self.auto_domains_count.load(Ordering::Relaxed),
             self.exclude_domains.len(),
         )
     }

@@ -7,6 +7,9 @@
     HIGH_CONTRAST: 'foidy_high_contrast',
   };
 
+  const VALID_THEMES = ['monochrome', 'purple', 'oled'];
+  const VALID_MODES = ['dark', 'light', 'system'];
+
   function normalizeThemePreset(id) {
     if (!id) return 'monochrome';
     const lower = String(id).trim().toLowerCase();
@@ -15,36 +18,6 @@
     if (lower === 'midnight' || lower === 'oled') return 'oled';
     return lower;
   }
-
-  const THEMES = [
-    {
-      id: 'monochrome',
-      name: 'Монохром',
-      description: 'Чистая минималистичная палитра',
-      badge: 'По умолчанию',
-      accentColor: '#333333',
-    },
-    {
-      id: 'purple',
-      name: 'Фиолетовая',
-      description: 'Мягкий фиолетовый акцент',
-      badge: 'Цветная',
-      accentColor: '#8a5cf5',
-    },
-    {
-      id: 'oled',
-      name: 'Контрастная (OLED)',
-      description: 'Глубокий чёрный и чистый белый',
-      badge: 'Контраст',
-      accentColor: '#000000',
-    },
-  ];
-
-  const MODES = [
-    { id: 'dark', name: 'Тёмная', icon: '🌙' },
-    { id: 'light', name: 'Светлая', icon: '☀️' },
-    { id: 'system', name: 'Системная', icon: '💻' },
-  ];
 
   class ThemeEngine {
     constructor() {
@@ -183,14 +156,6 @@
       }, 240);
     }
 
-    getAvailableThemes() {
-      return [...THEMES];
-    }
-
-    getAvailableModes() {
-      return [...MODES];
-    }
-
     init(options = {}) {
       if (this.isInitialized) return this;
 
@@ -251,8 +216,7 @@
 
     setTheme(themeId, persist = true, transitionOpts = null) {
       const normalized = normalizeThemePreset(themeId);
-      const valid = THEMES.some((t) => t.id === normalized);
-      const targetTheme = valid ? normalized : 'monochrome';
+      const targetTheme = VALID_THEMES.includes(normalized) ? normalized : 'monochrome';
       const didVisualChange = targetTheme !== this.currentTheme;
 
       this.currentTheme = targetTheme;
@@ -276,8 +240,7 @@
     }
 
     setMode(mode, persist = true, transitionOpts = null) {
-      const valid = MODES.some((m) => m.id === mode);
-      const targetMode = valid ? mode : 'dark';
+      const targetMode = VALID_MODES.includes(mode) ? mode : 'dark';
       const nextResolved = this._resolveModeFor(targetMode);
       const didVisualChange = nextResolved !== this.resolvedMode;
 
@@ -326,47 +289,6 @@
       return this;
     }
 
-    setThemeAndMode(themeId, mode, persist = true, transitionOpts = null, highContrast = undefined) {
-      const normalized = normalizeThemePreset(themeId);
-      const validTheme = THEMES.some((t) => t.id === normalized);
-      const targetTheme = validTheme ? normalized : 'monochrome';
-      const validMode = MODES.some((m) => m.id === mode);
-      const targetMode = validMode ? mode : 'dark';
-      const targetHighContrast =
-        typeof highContrast === 'boolean' ? highContrast : this.highContrast;
-      const nextResolved = this._resolveModeFor(targetMode);
-      const didVisualChange =
-        targetTheme !== this.currentTheme ||
-        nextResolved !== this.resolvedMode ||
-        targetHighContrast !== this.highContrast;
-
-      this.currentTheme = targetTheme;
-      this.currentMode = targetMode;
-      this.highContrast = targetHighContrast;
-      if (persist) {
-        try {
-          localStorage.setItem(STORAGE_KEYS.THEME, targetTheme);
-          localStorage.setItem(STORAGE_KEYS.MODE, targetMode);
-          if (typeof highContrast === 'boolean') {
-            localStorage.setItem(STORAGE_KEYS.HIGH_CONTRAST, targetHighContrast ? 'true' : 'false');
-          }
-        } catch (_) {}
-      }
-      this._resolveMode();
-
-      const paint = () => {
-        this.applyToDOM();
-        this._notify();
-      };
-
-      if (didVisualChange && transitionOpts) {
-        this._runWithTransition(paint, transitionOpts);
-      } else {
-        paint();
-      }
-      return this;
-    }
-
     applyToDOM() {
       const root = document.documentElement;
       const body = document.body;
@@ -380,11 +302,6 @@
       root.style.colorScheme = isDark ? 'dark' : 'light';
       if (root.style.backgroundColor) root.style.backgroundColor = '';
       if (root.style.color) root.style.color = '';
-
-      const csMeta = document.querySelector('meta[name="color-scheme"]');
-      if (csMeta) {
-        csMeta.setAttribute('content', isDark ? 'dark' : 'light');
-      }
 
       if (body) {
         body.setAttribute('data-theme', this.currentTheme);
@@ -403,15 +320,7 @@
     }
 
     _resolveMode() {
-      if (this.currentMode === 'system') {
-        if (this.systemMediaQuery) {
-          this.resolvedMode = this.systemMediaQuery.matches ? 'dark' : 'light';
-        } else {
-          this.resolvedMode = 'dark';
-        }
-      } else {
-        this.resolvedMode = this.currentMode;
-      }
+      this.resolvedMode = this._resolveModeFor(this.currentMode);
     }
 
     subscribe(callback) {
@@ -437,8 +346,6 @@
           console.error('[ThemeManager] listener error:', e);
         }
       });
-
-      window.dispatchEvent(new CustomEvent('foidy-theme-changed', { detail }));
     }
 
     getTheme() {
@@ -458,11 +365,5 @@
     }
   }
 
-  const instance = new ThemeEngine();
-
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = instance;
-  }
-  global.ThemeManager = instance;
-
+  global.ThemeManager = new ThemeEngine();
 })(typeof window !== 'undefined' ? window : this);

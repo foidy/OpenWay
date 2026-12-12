@@ -51,12 +51,12 @@ const DOH_HEDGE_DELAY: Duration = Duration::from_millis(220);
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
-pub struct DnsQueryInfo {
-    #[allow(dead_code)]
-    pub txid: [u8; 2],
-    pub qname: String,
-    pub qtype: u16,
+struct DnsQueryInfo {
+    txid: [u8; 2],
+    qname: String,
+    qtype: u16,
 }
 
 pub fn parse_dns_query_into(payload: &[u8], name_buf: &mut String) -> Option<([u8; 2], u16)> {
@@ -120,7 +120,8 @@ pub fn parse_dns_query_into(payload: &[u8], name_buf: &mut String) -> Option<([u
     Some(([payload[0], payload[1]], qtype))
 }
 
-pub fn parse_dns_query(payload: &[u8]) -> Option<DnsQueryInfo> {
+#[cfg(test)]
+fn parse_dns_query(payload: &[u8]) -> Option<DnsQueryInfo> {
     let mut qname = String::with_capacity(64);
     let (txid, qtype) = parse_dns_query_into(payload, &mut qname)?;
     Some(DnsQueryInfo { txid, qname, qtype })
@@ -776,13 +777,14 @@ fn resolve_doh_profile(provider: &str) -> ([&'static str; 3], &'static [(&'stati
 }
 
 fn needs_empty_cname_a_fallback(wire_query: &[u8], wire_reply: &[u8]) -> bool {
-    let Some(q) = parse_dns_query(wire_query) else {
+    let mut qname = String::with_capacity(64);
+    let Some((_, qtype)) = parse_dns_query_into(wire_query, &mut qname) else {
         return false;
     };
-    if q.qtype != DNS_TYPE_A
+    if qtype != DNS_TYPE_A
         || wire_reply.len() < 12
-        || q.qname == "controld.com"
-        || q.qname.ends_with(".controld.com")
+        || qname == "controld.com"
+        || qname.ends_with(".controld.com")
     {
         return false;
     }

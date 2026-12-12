@@ -1,25 +1,16 @@
 use std::path::Path;
 
 #[cfg(windows)]
-use crate::ecosystem::is_english;
+use crate::ecosystem::{is_english, to_wide, CREATE_NO_WINDOW};
 
 pub const AUTOSTART_REG_VALUE: &str = "Foidy OpenWay";
-pub const LEGACY_AUTOSTART_TASK_NAME: &str = "FoidyOpenWayAutostart";
+const LEGACY_AUTOSTART_TASK_NAME: &str = "FoidyOpenWayAutostart";
 
 #[cfg(windows)]
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn format_autostart_command(exe_path: &Path) -> String {
     format!("\"{}\" --autostart", exe_path.to_string_lossy())
-}
-
-#[cfg(windows)]
-fn to_wide(s: &str) -> Vec<u16> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
 #[cfg(windows)]

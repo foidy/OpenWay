@@ -9,6 +9,33 @@ use serde_json::Value;
 
 pub const FOIDY_APP_ID: &str = "openway";
 
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+pub fn to_wide(s: &str) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(windows)]
+pub fn flush_windows_dns_quiet() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    Command::new("ipconfig")
+        .args(["/flushdns"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn flush_windows_dns_quiet() -> bool {
+    false
+}
+
 static IS_ENGLISH: AtomicBool = AtomicBool::new(false);
 
 #[inline]
@@ -28,15 +55,6 @@ pub fn loc<'a>(ru: &'a str, en: &'a str) -> &'a str {
     } else {
         ru
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HubSyncSnapshot {
-    pub theme: Option<String>,
-    pub theme_mode: Option<String>,
-    pub language: Option<String>,
-    pub high_contrast: Option<bool>,
-    pub hub_installed: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,27 +146,19 @@ pub fn is_foidy_hub_installed() -> bool {
 }
 
 #[cfg(windows)]
-fn read_reg_sz_value(
+pub fn read_reg_sz_value(
     root: windows::Win32::System::Registry::HKEY,
     subkey_str: &str,
     value_name: &str,
 ) -> Option<String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ,
         REG_VALUE_TYPE,
     };
 
-    let subkey: Vec<u16> = OsStr::new(subkey_str)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let val_w: Vec<u16> = OsStr::new(value_name)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let subkey = to_wide(subkey_str);
+    let val_w = to_wide(value_name);
     let val_ptr = if value_name.is_empty() {
         PCWSTR::null()
     } else {
@@ -341,14 +351,11 @@ pub fn read_hub_sync_fast() -> HubSyncFastPayload {
     payload
 }
 
-pub fn read_hub_snapshot() -> HubSyncSnapshot {
+pub fn read_hub_snapshot() -> HubSyncFastPayload {
     let hub_installed = is_foidy_hub_installed();
-    let mut snapshot = HubSyncSnapshot {
-        theme: None,
-        theme_mode: None,
-        language: None,
-        high_contrast: None,
+    let mut snapshot = HubSyncFastPayload {
         hub_installed,
+        ..Default::default()
     };
 
     if !hub_installed {

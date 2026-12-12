@@ -87,6 +87,327 @@ pub fn packet_has_tcp_timestamp(pkt: &[u8], parsed: &ParsedPacket) -> bool {
     false
 }
 
+/// Extracts TCP MSS option (kind=2, len=4) from a SYN or SYN-ACK packet.
+#[inline]
+pub fn parse_tcp_mss_option(pkt: &[u8], parsed: &ParsedPacket) -> Option<u16> {
+    let TransportKind::Tcp { header_len, .. } = parsed.transport else {
+        return None;
+    };
+    if header_len <= 20 {
+        return None;
+    }
+    let ip_hdr_len = parsed.ip_header_len;
+    let opts_end = (ip_hdr_len + header_len).min(pkt.len());
+    let mut pos = ip_hdr_len + 20;
+    while pos < opts_end {
+        match pkt[pos] {
+            0 => break,
+            1 => pos += 1,
+            2 => {
+                if pos + 4 <= opts_end && pkt[pos + 1] == 4 {
+                    return Some(u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]));
+                }
+                break;
+            }
+            _ => {
+                if pos + 1 >= opts_end {
+                    break;
+                }
+                let len = pkt[pos + 1] as usize;
+                if len < 2 || pos + len > opts_end {
+                    break;
+                }
+                pos += len;
+            }
+        }
+    }
+    None
+}
+
+/// Extracts TCP Window Scale shift (kind=3, len=3, value<=14) from a SYN / SYN-ACK packet.
+#[inline]
+pub fn parse_tcp_wscale_option(pkt: &[u8], parsed: &ParsedPacket) -> Option<u8> {
+    let TransportKind::Tcp { header_len, .. } = parsed.transport else {
+        return None;
+    };
+    if header_len <= 20 {
+        return None;
+    }
+    let ip_hdr_len = parsed.ip_header_len;
+    let opts_end = (ip_hdr_len + header_len).min(pkt.len());
+    let mut pos = ip_hdr_len + 20;
+    while pos < opts_end {
+        match pkt[pos] {
+            0 => break,
+            1 => pos += 1,
+            3 => {
+                if pos + 3 <= opts_end && pkt[pos + 1] == 3 {
+                    let shift = pkt[pos + 2];
+                    if shift <= 14 {
+                        return Some(shift);
+                    }
+                }
+                break;
+            }
+            _ => {
+                if pos + 1 >= opts_end {
+                    break;
+                }
+                let len = pkt[pos + 1] as usize;
+                if len < 2 || pos + len > opts_end {
+                    break;
+                }
+                pos += len;
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if the TCP header carries TCP MD5 (kind=19) or TCP-AO (kind=29) authentication.
+#[inline]
+pub fn packet_has_tcp_md5_or_ao(pkt: &[u8], parsed: &ParsedPacket) -> bool {
+    let TransportKind::Tcp { header_len, .. } = parsed.transport else {
+        return false;
+    };
+    if header_len <= 20 {
+        return false;
+    }
+    let ip_hdr_len = parsed.ip_header_len;
+    let opts_end = (ip_hdr_len + header_len).min(pkt.len());
+    let mut pos = ip_hdr_len + 20;
+    while pos < opts_end {
+        match pkt[pos] {
+            0 => break,
+            1 => pos += 1,
+            19 | 29 => return true,
+            _ => {
+                if pos + 1 >= opts_end {
+                    break;
+                }
+                let len = pkt[pos + 1] as usize;
+                if len < 2 || pos + len > opts_end {
+                    break;
+                }
+                pos += len;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if the packet is a fragmented IPv4 or IPv6 packet.
+#[inline]
+pub fn packet_is_ip_fragment(pkt: &[u8]) -> bool {
+    if pkt.len() < 20 {
+        return false;
+    }
+    match pkt[0] >> 4 {
+        4 => {
+            let flags_frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+            (flags_frag & 0x3FFF) != 0
+        }
+        6 => {
+            if pkt.len() < 40 {
+                return false;
+            }
+            let mut offset = 40usize;
+            let mut next_hdr = pkt[6];
+            for _ in 0..8 {
+                match next_hdr {
+                    44 => return true,
+                    0 | 43 | 60 => {
+                        if offset + 2 > pkt.len() {
+                            return false;
+                        }
+                        let ext_next = pkt[offset];
+                        let ext_len = (pkt[offset + 1] as usize + 1) * 8;
+                        if offset + ext_len > pkt.len() {
+                            return false;
+                        }
+                        offset += ext_len;
+                        next_hdr = ext_next;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Reads the 16-bit TCP advertised window field (`th_win`).
+#[inline]
+pub fn read_tcp_window(pkt: &[u8], parsed: &ParsedPacket) -> Option<u16> {
+    if !matches!(parsed.transport, TransportKind::Tcp { .. }) {
+        return None;
+    }
+    let off = parsed.ip_header_len + 14;
+    if off + 2 > pkt.len() {
+        return None;
+    }
+    Some(u16::from_be_bytes([pkt[off], pkt[off + 1]]))
+}
+
+/// Rewrites TCP `th_win` and/or clamps TCP Window Scale option (`kind=3`) down to `max_scale`
+/// (never increasing it). Recalculates checksums if modified.
+pub fn rewrite_tcp_window_and_scale_in_place(
+    pkt: &mut [u8],
+    parsed: &ParsedPacket,
+    new_win: Option<u16>,
+    max_scale: Option<u8>,
+) -> bool {
+    let TransportKind::Tcp { header_len, .. } = parsed.transport else {
+        return false;
+    };
+    let ip_hdr = parsed.ip_header_len;
+    if ip_hdr + header_len > pkt.len() {
+        return false;
+    }
+
+    let mut changed = false;
+    if let Some(win) = new_win {
+        let cur = u16::from_be_bytes([pkt[ip_hdr + 14], pkt[ip_hdr + 15]]);
+        if cur != win {
+            pkt[ip_hdr + 14..ip_hdr + 16].copy_from_slice(&win.to_be_bytes());
+            changed = true;
+        }
+    }
+
+    if let Some(scale_cap) = max_scale {
+        if header_len > 20 {
+            let mut pos = ip_hdr + 20;
+            let opt_end = ip_hdr + header_len;
+            while pos < opt_end {
+                match pkt[pos] {
+                    0 => break,
+                    1 => pos += 1,
+                    3 => {
+                        if pos + 3 <= opt_end && pkt[pos + 1] == 3 {
+                            let old_scale = pkt[pos + 2];
+                            if old_scale > scale_cap {
+                                pkt[pos + 2] = scale_cap;
+                                changed = true;
+                            }
+                        }
+                        break;
+                    }
+                    _ => {
+                        if pos + 1 >= opt_end {
+                            break;
+                        }
+                        let len = pkt[pos + 1] as usize;
+                        if len < 2 || pos + len > opt_end {
+                            break;
+                        }
+                        pos += len;
+                    }
+                }
+            }
+        }
+    }
+
+    if changed {
+        recalc_checksums(pkt, false);
+    }
+    changed
+}
+
+/// Builds a clean 0-payload, 0-options TCP RST (or RST+ACK) packet either in the same
+/// direction (`reverse = false`) or reversed (`reverse = true`, server -> client).
+pub fn build_tcp_rst_into(
+    orig: &[u8],
+    parsed: &ParsedPacket,
+    reverse: bool,
+    rstack: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    let TransportKind::Tcp {
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        ..
+    } = parsed.transport
+    else {
+        return false;
+    };
+
+    let (out_sport, out_dport, out_seq, out_ack) = if reverse {
+        (dst_port, src_port, ack, seq)
+    } else {
+        (src_port, dst_port, seq, ack)
+    };
+    let flags = if rstack {
+        TCP_FLAG_RST | TCP_FLAG_ACK
+    } else {
+        TCP_FLAG_RST
+    };
+
+    match parsed.ip_version {
+        4 => {
+            if orig.len() < 20 {
+                return false;
+            }
+            let total_len = 40usize;
+            out.clear();
+            out.resize(total_len, 0);
+            out[0] = 0x45;
+            out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            let id = u16::from_be_bytes([orig[4], orig[5]]).wrapping_add(1);
+            out[4..6].copy_from_slice(&id.to_be_bytes());
+            out[6..8].copy_from_slice(&[0x40, 0x00]); // DF
+            out[8] = 64;
+            out[9] = PROTO_TCP;
+            if reverse {
+                out[12..16].copy_from_slice(&orig[16..20]);
+                out[16..20].copy_from_slice(&orig[12..16]);
+            } else {
+                out[12..16].copy_from_slice(&orig[12..16]);
+                out[16..20].copy_from_slice(&orig[16..20]);
+            }
+            out[20..22].copy_from_slice(&out_sport.to_be_bytes());
+            out[22..24].copy_from_slice(&out_dport.to_be_bytes());
+            out[24..28].copy_from_slice(&out_seq.to_be_bytes());
+            out[28..32].copy_from_slice(&out_ack.to_be_bytes());
+            out[32] = 0x50; // 20B TCP header, no options
+            out[33] = flags;
+            // win = 0
+            recalc_checksums(out, false);
+            true
+        }
+        6 => {
+            if orig.len() < 40 {
+                return false;
+            }
+            let total_len = 60usize;
+            out.clear();
+            out.resize(total_len, 0);
+            out[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
+            out[4..6].copy_from_slice(&20u16.to_be_bytes());
+            out[6] = PROTO_TCP;
+            out[7] = 64;
+            if reverse {
+                out[8..24].copy_from_slice(&orig[24..40]);
+                out[24..40].copy_from_slice(&orig[8..24]);
+            } else {
+                out[8..24].copy_from_slice(&orig[8..24]);
+                out[24..40].copy_from_slice(&orig[24..40]);
+            }
+            out[40..42].copy_from_slice(&out_sport.to_be_bytes());
+            out[42..44].copy_from_slice(&out_dport.to_be_bytes());
+            out[44..48].copy_from_slice(&out_seq.to_be_bytes());
+            out[48..52].copy_from_slice(&out_ack.to_be_bytes());
+            out[52] = 0x50;
+            out[53] = flags;
+            recalc_checksums(out, false);
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn parse_packet(buf: &[u8]) -> Option<ParsedPacket> {
     if buf.len() < 20 {
         return None;
@@ -292,11 +613,56 @@ pub fn build_tcp_segment_into(
     };
 
     let ip_hdr_len = parsed.ip_header_len;
-    let extra_opts = if opts.add_md5sig { 20 } else { 0 };
-    let new_tcp_hdr_len = orig_tcp_hdr_len + extra_opts;
-    if new_tcp_hdr_len > 60 {
-        return None;
-    }
+
+    // If adding MD5SIG (+18B) overflows the 60B TCP header limit, strip NOP (kind=1)
+    // padding from existing options so decoys are not dropped on SACK+Timestamps flows.
+    let mut compacted_opts = [0u8; 40];
+    let mut compacted_len = 0usize;
+    let use_compacted = opts.add_md5sig && orig_tcp_hdr_len + 20 > 60;
+    let new_tcp_hdr_len = if use_compacted {
+        let raw_opts = &orig[ip_hdr_len + 20..ip_hdr_len + orig_tcp_hdr_len];
+        let mut p = 0usize;
+        while p < raw_opts.len() {
+            match raw_opts[p] {
+                0 => break,
+                1 => p += 1,
+                _ => {
+                    if p + 1 >= raw_opts.len() {
+                        break;
+                    }
+                    let olen = raw_opts[p + 1] as usize;
+                    if olen < 2 || p + olen > raw_opts.len() {
+                        break;
+                    }
+                    if compacted_len + olen + 18 <= 40 {
+                        compacted_opts[compacted_len..compacted_len + olen]
+                            .copy_from_slice(&raw_opts[p..p + olen]);
+                        compacted_len += olen;
+                    }
+                    p += olen;
+                }
+            }
+        }
+        if compacted_len + 18 > 40 {
+            return None;
+        }
+        compacted_opts[compacted_len] = 19;
+        compacted_opts[compacted_len + 1] = 18;
+        compacted_opts[compacted_len + 2..compacted_len + 18].fill(0xA5);
+        compacted_len += 18;
+        while !compacted_len.is_multiple_of(4) {
+            compacted_opts[compacted_len] = 1; // NOP pad
+            compacted_len += 1;
+        }
+        20 + compacted_len
+    } else {
+        let extra_opts = if opts.add_md5sig { 20 } else { 0 };
+        let l = orig_tcp_hdr_len + extra_opts;
+        if l > 60 {
+            return None;
+        }
+        l
+    };
 
     let total_len = ip_hdr_len + new_tcp_hdr_len + new_payload.len();
     if total_len > 65_535 {
@@ -306,14 +672,18 @@ pub fn build_tcp_segment_into(
     let base = out.len();
     out.reserve(total_len);
     out.extend_from_slice(&orig[..ip_hdr_len]);
-    out.extend_from_slice(&orig[ip_hdr_len..ip_hdr_len + orig_tcp_hdr_len]);
-
-    if opts.add_md5sig {
-        out.push(19);
-        out.push(18);
-        out.extend_from_slice(&[0xA5; 16]);
-        out.push(1);
-        out.push(1);
+    if use_compacted {
+        out.extend_from_slice(&orig[ip_hdr_len..ip_hdr_len + 20]);
+        out.extend_from_slice(&compacted_opts[..compacted_len]);
+    } else {
+        out.extend_from_slice(&orig[ip_hdr_len..ip_hdr_len + orig_tcp_hdr_len]);
+        if opts.add_md5sig {
+            out.push(19);
+            out.push(18);
+            out.extend_from_slice(&[0xA5; 16]);
+            out.push(1);
+            out.push(1);
+        }
     }
 
     out.extend_from_slice(new_payload);
@@ -360,8 +730,8 @@ pub fn build_tcp_segment_into(
     // RFC 7323 PAWS TCP Timestamp fooling:
     // Decrement TSval by 600_000 so DPI parses the decoy while
     // remote TCP stacks drop it cleanly via PAWS.
-    if opts.bad_ts && orig_tcp_hdr_len > 20 {
-        let opts_end = ip_hdr_len + orig_tcp_hdr_len;
+    if opts.bad_ts && new_tcp_hdr_len > 20 {
+        let opts_end = ip_hdr_len + new_tcp_hdr_len;
         let mut pos = ip_hdr_len + 20;
         while pos < opts_end {
             match seg[pos] {

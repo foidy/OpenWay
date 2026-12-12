@@ -90,7 +90,6 @@ pub struct StrategyProfile {
     pub builtin: bool,
     #[serde(default)]
     pub auto_generated: bool,
-    pub source_id: Option<String>,
     pub tcp_method: TcpDesyncMethod,
     pub split_positions: Vec<String>,
     pub fooling: Vec<FoolingMode>,
@@ -116,6 +115,12 @@ pub struct StrategyProfile {
     pub dupsid: bool,
     #[serde(default)]
     pub syndata_enabled: bool,
+    #[serde(default)]
+    pub nofake4: bool,
+    #[serde(default)]
+    pub udp_len_pad: u16,
+    #[serde(default)]
+    pub quic_upgrade: bool,
     #[serde(default)]
     pub quic_override: Option<QuicMode>,
     #[serde(default)]
@@ -337,6 +342,8 @@ pub struct AppConfig {
     pub game_filter_enabled: bool,
     pub game_filter_ports: String,
     pub auto_hostlist_enabled: bool,
+    #[serde(default)]
+    pub youtube_ws_enabled: bool,
     #[serde(default = "default_true")]
     pub doh_enabled: bool,
     #[serde(default = "default_doh_provider")]
@@ -390,6 +397,7 @@ impl Default for AppConfig {
             game_filter_enabled: false,
             game_filter_ports: "1024-65535".to_string(),
             auto_hostlist_enabled: false,
+            youtube_ws_enabled: false,
             doh_enabled: true,
             doh_provider: default_doh_provider(),
             tg_proxy_enabled: false,
@@ -422,7 +430,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakedSplit,
             split_positions: vec![
                 "1".to_string(),
@@ -447,17 +454,19 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-fakedsplit-tcp".to_string(),
             name: "OpenWay Стабильный TCP".to_string(),
-            description: "Классический глубокий обход по TCP – стабильно для видео и стримов"
+            description: "Классический стабильный режим – хорошо подходит для видео и стримов"
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakedSplit,
             split_positions: vec!["2".to_string()],
             fooling: vec![FoolingMode::BadTs],
@@ -478,17 +487,19 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-fakeddisorder-ts".to_string(),
             name: "OpenWay Обратный сдвиг".to_string(),
-            description: "Обратный порядок сегментов – если базовый режим режется"
+            description: "Альтернативный порядок отправки – если базовый режим не помогает"
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakedDisorder,
             split_positions: vec![
                 "1".to_string(),
@@ -513,6 +524,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
@@ -523,7 +537,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::HostFakeSplit,
             split_positions: vec!["midsld-1".to_string()],
             fooling: vec![FoolingMode::BadTs],
@@ -544,17 +557,19 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-fake-seqovl-ts".to_string(),
             name: "OpenWay Перекрытие Плюс".to_string(),
-            description: "Перекрытие сегментов с маскировкой – для сложных сетей"
+            description: "Усиленная маскировка трафика – для сложных провайдеров"
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakeSeqOvl,
             split_positions: vec![
                 "1".to_string(),
@@ -579,17 +594,19 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-seqovl".to_string(),
             name: "OpenWay Перекрытие".to_string(),
-            description: "Перекрытие сегментов без лишних повторов – быстро и надёжно"
+            description: "Лёгкий сбалансированный режим – быстро и без лишней нагрузки"
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::SeqOvlSplit,
             split_positions: vec!["1".to_string(), "midsld".to_string()],
             fooling: Vec::new(),
@@ -610,6 +627,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
@@ -620,7 +640,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakeMultiDisorder,
             split_positions: vec![
                 "1".to_string(),
@@ -646,17 +665,19 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-fakedsplit-seq2".to_string(),
             name: "OpenWay Сдвиг окна".to_string(),
-            description: "Для сетей, которые отсекают стандартные метки времени"
+            description: "Резервный режим для сетей, где не срабатывают базовые профили"
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakedSplit,
             split_positions: vec![
                 "1".to_string(),
@@ -681,17 +702,19 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-fake-only-ts".to_string(),
             name: "OpenWay Мягкий".to_string(),
-            description: "Не дробит пакеты – для строгих роутеров и мобильной сети"
+            description: "Щадящий режим – подходит для капризных роутеров и мобильной сети"
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakeOnly,
             split_positions: Vec::new(),
             fooling: vec![FoolingMode::BadTs],
@@ -712,6 +735,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
@@ -721,7 +747,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             description: "Баланс минимальной задержки и стабильного обхода".to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakeMultiDisorder,
             split_positions: vec!["1".to_string(), "midsld".to_string()],
             fooling: vec![FoolingMode::BadAck],
@@ -742,16 +767,18 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-disorder".to_string(),
             name: "OpenWay Прямой".to_string(),
-            description: "Минимальная задержка без подставных пакетов".to_string(),
+            description: "Минимальная задержка – максимально лёгкий режим обхода".to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::MultiDisorder,
             split_positions: vec!["1".to_string(), "midsld".to_string()],
             fooling: Vec::new(),
@@ -772,17 +799,19 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-disorder2".to_string(),
             name: "OpenWay Обратное перекрытие".to_string(),
-            description: "Обратный порядок с перекрытием без дублей – минимальный пинг"
+            description: "Быстрый альтернативный режим с минимальным пингом"
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::Disorder2,
             split_positions: vec!["1".to_string(), "midsld".to_string()],
             fooling: Vec::new(),
@@ -803,16 +832,18 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-multisplit".to_string(),
             name: "OpenWay Совместимый".to_string(),
-            description: "Простое разделение пакетов для любых роутеров".to_string(),
+            description: "Максимальная совместимость с любыми роутерами и сетями".to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::MultiSplit,
             split_positions: vec!["1".to_string(), "midsld".to_string()],
             fooling: Vec::new(),
@@ -833,6 +864,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
@@ -842,7 +876,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             description: "Подстраивается под длину маршрута до серверов".to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakeMultiDisorder,
             split_positions: vec!["2".to_string(), "midsld".to_string()],
             fooling: vec![FoolingMode::AutoTtl],
@@ -863,6 +896,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
@@ -873,7 +909,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakeMultiDisorder,
             split_positions: vec!["1".to_string(), "midsld".to_string()],
             fooling: vec![FoolingMode::Md5Sig],
@@ -894,17 +929,19 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-tlsrec".to_string(),
             name: "OpenWay Разделение TLS".to_string(),
-            description: "Делит TLS-заголовок на две записи – пробивает глубокую фильтрацию"
+            description: "Глубокий режим обхода для особо строгих фильтров"
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::TlsRecSplit,
             split_positions: vec!["midsld".to_string()],
             fooling: Vec::new(),
@@ -925,17 +962,19 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: false,
             quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
             last_score: None,
             last_latency_ms: None,
         },
         StrategyProfile {
             id: "ow-syndata".to_string(),
             name: "OpenWay Ранний старт".to_string(),
-            description: "Добавляет маскировку в стартовый пакет – резерв для сложных сетей"
+            description: "Маскировка с самого начала соединения – резерв для сложных сетей"
                 .to_string(),
             builtin: true,
             auto_generated: false,
-            source_id: None,
             tcp_method: TcpDesyncMethod::FakedSplit,
             split_positions: vec!["1".to_string(), "midsld+1".to_string()],
             fooling: vec![FoolingMode::BadTs],
@@ -956,6 +995,46 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             syndata_enabled: true,
             quic_override: Some(QuicMode::CryptoSplit),
             route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-mobile".to_string(),
+            name: "OpenWay Мобильный".to_string(),
+            description: "Оптимизирован для раздачи мобильного интернета и нестабильных сетей"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            tcp_method: TcpDesyncMethod::FakedSplit,
+            split_positions: vec![
+                "1".to_string(),
+                "sld+1".to_string(),
+                "midsld+1".to_string(),
+            ],
+            fooling: vec![FoolingMode::BadTs],
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 5,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 4,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: true,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            seqovl_len: 620,
+            dupsid: true,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::Desync),
+            route_overrides: Vec::new(),
+            nofake4: true,
+            udp_len_pad: 32,
+            quic_upgrade: true,
             last_score: None,
             last_latency_ms: None,
         },
@@ -2764,7 +2843,7 @@ fn ensure_builtin_defaults(cfg: &mut AppConfig) {
     let preserved: Vec<StrategyProfile> = cfg
         .strategies
         .iter()
-        .filter(|s| !s.builtin && s.auto_generated && s.source_id.is_none())
+        .filter(|s| !s.builtin && s.auto_generated)
         .cloned()
         .collect();
 
@@ -2909,7 +2988,7 @@ mod tests {
 
     #[test]
     fn parses_full_youtube_url() {
-        let info = parse_site_input("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s")
+        let info = parse_site_input("https://www.youtube.com/watch?v=example1234&t=12s")
             .expect("should parse");
         assert_eq!(info.domain, "youtube.com");
         assert_eq!(info.label, "YouTube");
@@ -2972,7 +3051,6 @@ mod tests {
             ]
         );
 
-        // Enabling Steam while grp-games is disabled keeps it out of benchmark targets
         cfg.probe_targets
             .iter_mut()
             .find(|p| p.id == "probe-steam")
@@ -2983,7 +3061,6 @@ mod tests {
             .iter()
             .any(|id| id == "probe-steam"));
 
-        // Enabling grp-games brings Steam into benchmark targets
         cfg.site_groups
             .iter_mut()
             .find(|g| g.id == "grp-games")
@@ -2994,7 +3071,6 @@ mod tests {
             .iter()
             .any(|id| id == "probe-steam"));
 
-        // Disabling sub-steam excludes it again
         cfg.site_groups
             .iter_mut()
             .find(|g| g.id == "grp-games")
@@ -3009,7 +3085,6 @@ mod tests {
             .iter()
             .any(|id| id == "probe-steam"));
 
-        // AllExceptExclude mode includes all enabled probes regardless of list groups
         cfg.filter_mode = FilterMode::AllExceptExclude;
         assert!(cfg
             .effective_benchmark_target_ids()

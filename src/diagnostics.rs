@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use sysinfo::{Networks, System};
 
 use crate::driver::{check_driver_status, DriverStatus};
+#[cfg(windows)]
+use crate::ecosystem::{flush_windows_dns_quiet, to_wide, CREATE_NO_WINDOW};
 use crate::ecosystem::{is_english, is_process_elevated, loc};
 use crate::service::ServiceStatusInfo;
 
@@ -77,10 +79,6 @@ pub struct DiagnosticsReport {
 }
 
 const CONFLICT_PROCESSES: &[(&str, &str)] = &[
-    ("winws.exe", "zapret / winws"),
-    ("winws2.exe", "zapret2 / winws2"),
-    ("goodbyedpi.exe", "GoodbyeDPI"),
-    ("ciadpi.exe", "ByeDPI"),
     ("openvpn.exe", "OpenVPN"),
     ("wireguard.exe", "WireGuard VPN"),
     ("xray.exe", "Xray / VLESS VPN"),
@@ -106,6 +104,19 @@ const CONFLICT_PROCESSES: &[(&str, &str)] = &[
     ("karing.exe", "Karing VPN"),
     ("throne.exe", "Throne VPN"),
     ("adguardvpn.exe", "AdGuard VPN"),
+    ("adguardsvc.exe", "AdGuard (WFP)"),
+];
+
+/// Network filter services known to interfere with WinDivert packet injection.
+const WFP_CONFLICT_SERVICES: &[(&str, &str)] = &[
+    ("Killer Network Service", "Killer Network Service"),
+    ("KNDBWM", "Killer Network Bandwidth"),
+    ("KAPSService", "Killer Analytics Service"),
+    ("Intel(R) Connectivity Network Service", "Intel Connectivity Network Service"),
+    ("ICPS", "Intel Connectivity Performance Suite"),
+    ("TracSrvWrapper", "Check Point Endpoint Security"),
+    ("EPWD", "Check Point Watchdog"),
+    ("SmartByte Network Service", "SmartByte Network Service"),
 ];
 
 const VPN_DAEMON_PROCESSES: &[(&str, &str)] = &[
@@ -340,18 +351,13 @@ fn inspect_windows_up_vpn_adapters() -> Vec<(String, &'static str)> {
 
 #[cfg(windows)]
 fn is_named_windows_service_running(service_name: &str) -> bool {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
         SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
     };
 
-    let svc_name: Vec<u16> = OsStr::new(service_name)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let svc_name = to_wide(service_name);
     unsafe {
         let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
             return false;
@@ -571,7 +577,6 @@ pub fn stop_conflicting_dpi_tools() -> Result<Vec<String>, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut stopped: Vec<String> = Vec::new();
 
     for &(svc, label) in DPI_TOOL_SERVICES {
@@ -827,10 +832,47 @@ pub fn run_diagnostics(
         .into(),
     });
 
+    #[cfg(windows)]
+    {
+        let bfe_running = is_named_windows_service_running("BFE");
+        checks.push(DiagnosticCheck {
+            id: "bfe".into(),
+            status: if bfe_running { "ok" } else { "error" }.into(),
+            title: if en {
+                "Base Filtering Engine (BFE)"
+            } else {
+                "Служба фильтрации Windows (BFE)"
+            }
+            .into(),
+            detail: if bfe_running {
+                if en {
+                    "Base Filtering Engine is running – required for network filtering."
+                } else {
+                    "Служба BFE активна – необходима для работы сетевого драйвера."
+                }
+            } else if en {
+                "Base Filtering Engine (BFE) is stopped! WinDivert bypass cannot work until BFE is enabled in Windows Services."
+            } else {
+                "Служба Base Filtering Engine (BFE) остановлена! Обход не сможет работать, пока BFE не запущена в службах Windows."
+            }
+            .into(),
+        });
+    }
+
     let mut conflict_items = conflicts.clone();
     for dpi in &vpn.detected_dpi_tools {
         if !conflict_items.iter().any(|c| c == dpi) {
             conflict_items.push(dpi.clone());
+        }
+    }
+    #[cfg(windows)]
+    {
+        for &(svc, label) in WFP_CONFLICT_SERVICES {
+            if is_named_windows_service_running(svc)
+                && !conflict_items.iter().any(|c| c == label)
+            {
+                conflict_items.push(label.to_string());
+            }
         }
     }
     if let Some(ref proxy) = vpn.system_proxy {
@@ -1060,7 +1102,7 @@ fn detect_conflicting_processes_with_system(sys: &System) -> Vec<String> {
 
     for proc in sys.processes().values() {
         let name = proc.name().to_string_lossy().to_ascii_lowercase();
-        for (exe, label) in CONFLICT_PROCESSES {
+        for (exe, label) in DPI_TOOL_PROCESSES.iter().chain(CONFLICT_PROCESSES.iter()) {
             if name == *exe && !found.iter().any(|f: &String| f == label) {
                 found.push((*label).to_string());
             }
@@ -1223,11 +1265,7 @@ pub fn save_hosts_backup_to_desktop() -> Result<String, String> {
 
 #[cfg(windows)]
 pub fn write_default_hosts_only() -> Result<HostsStatus, String> {
-    use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::Command;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let hosts_path = PathBuf::from(WINDOWS_HOSTS_PATH);
     if let Ok(meta) = std::fs::metadata(&hosts_path) {
@@ -1249,10 +1287,7 @@ pub fn write_default_hosts_only() -> Result<HostsStatus, String> {
         }
     })?;
 
-    let _ = Command::new("ipconfig")
-        .args(["/flushdns"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let _ = flush_windows_dns_quiet();
 
     crate::benchmark::clear_youtube_ggc_cache();
     Ok(inspect_hosts_file())
@@ -1282,43 +1317,8 @@ pub fn reset_hosts_to_default() -> Result<HostsResetResult, String> {
     .to_string())
 }
 
-#[cfg(windows)]
 pub fn is_windivert_service_running() -> bool {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Services::{
-        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-        SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
-    };
-
-    let svc_name: Vec<u16> = OsStr::new("WinDivert")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-
-    unsafe {
-        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
-            return false;
-        };
-        let running = match OpenServiceW(scm, PCWSTR(svc_name.as_ptr()), SERVICE_QUERY_STATUS) {
-            Ok(svc) => {
-                let mut status = SERVICE_STATUS::default();
-                let ok = QueryServiceStatus(svc, &mut status).is_ok()
-                    && status.dwCurrentState == SERVICE_RUNNING;
-                let _ = CloseServiceHandle(svc);
-                ok
-            }
-            Err(_) => false,
-        };
-        let _ = CloseServiceHandle(scm);
-        running
-    }
-}
-
-#[cfg(not(windows))]
-pub fn is_windivert_service_running() -> bool {
-    false
+    is_named_windows_service_running("WinDivert")
 }
 
 #[cfg(windows)]
@@ -1528,8 +1528,6 @@ pub fn repair_stopped_windivert_service(force_stop: bool) {
     use std::process::Command;
     use std::time::Duration;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     let running = is_windivert_service_running();
     if running && !force_stop {
         return;
@@ -1560,7 +1558,6 @@ pub fn ensure_windows_tcp_timestamps_enabled() {
     use std::process::Command;
     use std::sync::Once;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let out = Command::new("netsh")
@@ -1593,8 +1590,6 @@ pub fn emergency_reset_network_driver() -> Result<String, String> {
     use std::process::Command;
     use std::time::Duration;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     let was_running = is_windivert_service_running();
     if was_running {
         let _ = Command::new("sc")
@@ -1613,12 +1608,7 @@ pub fn emergency_reset_network_driver() -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    let dns_ok = Command::new("ipconfig")
-        .args(["/flushdns"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let dns_ok = flush_windows_dns_quiet();
 
     let en = is_english();
     let driver_note = if !was_running {

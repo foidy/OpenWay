@@ -63,23 +63,22 @@
     benchmarkProgressPct: 0,
     benchmarkBaselineKey: null,
     probingSingleIds: new Set(),
+    stratPingRefreshing: false,
+    helpOpenIds: new Set(),
     powerToggling: false,
     lastPowerActive: false,
     clipboardSuggestion: null,
     dismissedClipboardRaw: null,
-    bulkInputCount: 0,
     editingSiteMetaId: null,
     editingSiteMetaTags: [],
     activeContextTriggerBtn: null,
     hubInstalled: false,
-    appVersion: '1.0.1',
+    appVersion: '1.0.2',
     updateInfo: null,
     updateBannerDismissed: false,
     updateInstalling: false,
     checkingUpdate: false,
     previewTimer: null,
-    pollTimer: null,
-    hubSyncTimer: null,
     openDropdownId: null,
     welcomeOpen: false,
     welcomeStep: 1,
@@ -376,6 +375,23 @@
     return g?.description || '';
   }
 
+  function formatUserError(err) {
+    const raw = String(err ?? '')
+      .replace(/^Error:\s*/i, '')
+      .split(/\r?\n/)[0]
+      .trim();
+    if (!raw) return t('toasts.genericError');
+    if (
+      /(\bos error\b|\bpipe\b|\bwindivert\b|hyper::|reqwest::|HRESULT|0x80[0-9a-f]{6}|panicked at|tcp connect|dns error|connection refused|connection reset|sending request for url)/i.test(
+        raw
+      ) ||
+      raw.length > 180
+    ) {
+      return t('toasts.genericError');
+    }
+    return raw;
+  }
+
   function formatProbeError(rawErr) {
     if (!rawErr) return t('home.serviceFail');
     const str = String(rawErr);
@@ -387,7 +403,7 @@
       case 'timeout': return t('home.probeTimeout');
       case 'reset': return t('home.probeReset');
       case 'unreachable': return t('home.probeUnreachable');
-      default: return str;
+      default: return t('home.serviceFail');
     }
   }
 
@@ -586,7 +602,7 @@
             showToast(t('toasts.undoRestored'), 'success');
           }
         } catch (err) {
-          showToast(String(err), 'error');
+          showToast(formatUserError(err), 'error');
         }
       }
     });
@@ -1466,7 +1482,7 @@
             renderListsTab();
             renderHomeTab();
           } catch (err) {
-            showToast(String(err), 'error');
+            showToast(formatUserError(err), 'error');
           }
         } else if (action === 'copy_domain') {
           try {
@@ -1529,12 +1545,6 @@
       { passive: false }
     );
     document.addEventListener('keydown', (e) => {
-      if (state.shieldLocked) {
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-
       if (/^F([1-9]|1[0-2])$/.test(e.key)) {
         e.preventDefault();
         return;
@@ -1615,8 +1625,7 @@
       isModalVisible('modal-settings') ||
       isModalVisible('modal-confirm') ||
       isModalVisible('modal-site-meta') ||
-      isModalVisible('modal-probe-picker') ||
-      isModalVisible('modal-hub-guard')
+      isModalVisible('modal-probe-picker')
     );
   }
 
@@ -1915,14 +1924,14 @@
         await refreshAdblockRuleCount();
       }
     } catch (err) {
-      showToast(String(err), 'error');
+      showToast(formatUserError(err), 'error');
     } finally {
       configSaveInFlight = false;
     }
   }
 
   function updateVersionBadges() {
-    const ver = state.appVersion || '1.0.1';
+    const ver = state.appVersion || '1.0.2';
     const tb = document.getElementById('titlebar-version-tag');
     const ab = document.getElementById('about-version-tag');
     if (tb) tb.textContent = `v${ver}`;
@@ -1939,6 +1948,187 @@
       const verEl = document.getElementById('update-banner-version');
       if (verEl) verEl.textContent = `v${info.latest_version}`;
     }
+  }
+
+  function classifyReleaseNotesSection(title) {
+    const lower = String(title || '').toLowerCase();
+    if (
+      lower.includes('добав') ||
+      lower.includes('новое') ||
+      lower.includes('added') ||
+      lower.includes('new')
+    ) {
+      return 'is-added';
+    }
+    if (
+      lower.includes('улучш') ||
+      lower.includes('измен') ||
+      lower.includes('оптим') ||
+      lower.includes('improv') ||
+      lower.includes('chang') ||
+      lower.includes('optim')
+    ) {
+      return 'is-improved';
+    }
+    if (
+      lower.includes('исправ') ||
+      lower.includes('фикс') ||
+      lower.includes('fix') ||
+      lower.includes('bug')
+    ) {
+      return 'is-fixed';
+    }
+    return 'is-default';
+  }
+
+  function appendReleaseNotesInline(parent, text) {
+    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      }
+      const tok = match[0];
+      if (tok.startsWith('**') && tok.endsWith('**')) {
+        const strong = document.createElement('strong');
+        strong.textContent = tok.slice(2, -2);
+        parent.appendChild(strong);
+      } else if (tok.startsWith('`') && tok.endsWith('`')) {
+        const code = document.createElement('code');
+        code.className = 'update-notes-code';
+        code.textContent = tok.slice(1, -1);
+        parent.appendChild(code);
+      } else if (match[2]) {
+        parent.appendChild(document.createTextNode(match[2]));
+      }
+      lastIndex = tokenRe.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+  }
+
+  function parseReleaseNotes(markdown, latestVersion) {
+    const raw = String(markdown || '').replace(/\r\n?/g, '\n').trim();
+    if (!raw) return [];
+
+    const normVer = String(latestVersion || '').replace(/^v/i, '').trim().toLowerCase();
+    const sections = [];
+    let current = null;
+
+    const ensureSection = (title) => {
+      current = { title, items: [], paragraphs: [] };
+      sections.push(current);
+    };
+
+    for (const rawLine of raw.split('\n')) {
+      const line = rawLine.trim();
+      if (!line || /^(-{3,}|\*{3,}|_{3,})$/.test(line)) continue;
+
+      const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        const headingText = headingMatch[2].trim();
+        const lowerHeading = headingText.toLowerCase();
+        const strippedVer = lowerHeading.replace(/^v/i, '');
+        const isDuplicateVersionHeading =
+          level <= 2 &&
+          normVer &&
+          (strippedVer === normVer ||
+            lowerHeading.endsWith(`v${normVer}`) ||
+            lowerHeading.endsWith(` ${normVer}`));
+        if (isDuplicateVersionHeading) {
+          continue;
+        }
+        ensureSection(headingText);
+        continue;
+      }
+
+      const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+      if (bulletMatch) {
+        if (!current) ensureSection('');
+        current.items.push(bulletMatch[1].trim());
+        continue;
+      }
+
+      if (!current) ensureSection('');
+      current.paragraphs.push(line);
+    }
+
+    return sections.filter((s) => s.items.length > 0 || s.paragraphs.length > 0);
+  }
+
+  function syncUpdateNotesScrollFade() {
+    const contentEl = document.getElementById('update-notes-content');
+    if (!contentEl) return;
+    const hasOverflow = contentEl.scrollHeight > contentEl.clientHeight + 2;
+    const atBottom = contentEl.scrollTop + contentEl.clientHeight >= contentEl.scrollHeight - 4;
+    contentEl.classList.toggle('has-scroll-fade', hasOverflow && !atBottom);
+  }
+
+  function renderUpdateReleaseNotes(markdown, latestVersion) {
+    const wrapEl = document.getElementById('update-notes-wrap');
+    const contentEl = document.getElementById('update-notes-content');
+    if (!wrapEl || !contentEl) return;
+
+    contentEl.replaceChildren();
+    contentEl.scrollTop = 0;
+
+    const sections = parseReleaseNotes(markdown, latestVersion);
+    if (sections.length === 0) {
+      wrapEl.classList.add('hidden');
+      contentEl.classList.remove('has-scroll-fade');
+      return;
+    }
+
+    for (const sec of sections) {
+      const secEl = document.createElement('div');
+      secEl.className = 'update-notes-section';
+
+      if (sec.title) {
+        const badge = document.createElement('span');
+        badge.className = `update-notes-cat ${classifyReleaseNotesSection(sec.title)}`;
+        const dot = document.createElement('span');
+        dot.className = 'update-notes-cat-dot';
+        badge.appendChild(dot);
+        badge.appendChild(document.createTextNode(sec.title));
+        secEl.appendChild(badge);
+      }
+
+      for (const paraText of sec.paragraphs) {
+        const p = document.createElement('p');
+        p.className = 'update-notes-para';
+        appendReleaseNotesInline(p, paraText);
+        secEl.appendChild(p);
+      }
+
+      if (sec.items.length > 0) {
+        const ul = document.createElement('ul');
+        ul.className = 'update-notes-list';
+        for (const itemText of sec.items) {
+          const li = document.createElement('li');
+          li.className = 'update-notes-item';
+
+          const bullet = document.createElement('span');
+          bullet.className = 'update-notes-bullet';
+          bullet.setAttribute('aria-hidden', 'true');
+
+          const textSpan = document.createElement('span');
+          textSpan.className = 'update-notes-item-text';
+          appendReleaseNotesInline(textSpan, itemText);
+
+          li.appendChild(bullet);
+          li.appendChild(textSpan);
+          ul.appendChild(li);
+        }
+        secEl.appendChild(ul);
+      }
+
+      contentEl.appendChild(secEl);
+    }
+
+    wrapEl.classList.remove('hidden');
   }
 
   function openUpdateModal(mandatory = false) {
@@ -1976,11 +2166,16 @@
     if (ghLink) {
       ghLink.dataset.externalUrl = info.release_page_url || 'https://github.com/foidy/OpenWay/releases/latest';
     }
+    const startText = document.getElementById('btn-start-update-text');
+    renderUpdateReleaseNotes(info.release_notes, info.latest_version);
     if (!state.updateInstalling) {
       errBox?.classList.add('hidden');
       progWrap?.classList.add('hidden');
+      modalEl?.classList.remove('has-progress', 'has-error');
+      if (startText) startText.textContent = t('update.updateBtn');
     }
     openModal('modal-app-update');
+    requestAnimationFrame(syncUpdateNotesScrollFade);
   }
 
   async function checkForAppUpdates(manual = false) {
@@ -2021,7 +2216,7 @@
       }
     } catch (err) {
       if (manual) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       }
     } finally {
       state.checkingUpdate = false;
@@ -2034,6 +2229,7 @@
     if (!invoke || state.updateInstalling || !state.updateInfo?.download_url) return;
     state.updateInstalling = true;
 
+    const modalEl = document.getElementById('modal-app-update');
     const startBtn = document.getElementById('btn-start-app-update');
     const startText = document.getElementById('btn-start-update-text');
     const laterBtn = document.getElementById('btn-update-later');
@@ -2050,9 +2246,12 @@
     if (startText) startText.textContent = t('update.downloadingBtn');
     errBox?.classList.add('hidden');
     progWrap?.classList.remove('hidden');
+    modalEl?.classList.add('has-progress');
+    modalEl?.classList.remove('has-error');
     if (stageEl) stageEl.textContent = t('update.stageDownloading');
     if (statsEl) statsEl.textContent = '0%';
     if (fillEl) fillEl.style.width = '2%';
+    requestAnimationFrame(syncUpdateNotesScrollFade);
 
     try {
       await invoke('install_app_update_cmd', {
@@ -2064,11 +2263,14 @@
       if (startBtn) startBtn.disabled = false;
       if (laterBtn) laterBtn.disabled = false;
       if (closeBtn) closeBtn.disabled = false;
-      if (startText) startText.textContent = t('update.updateBtn');
+      if (startText) startText.textContent = t('update.retryBtn');
+      modalEl?.classList.remove('has-progress');
+      modalEl?.classList.add('has-error');
       if (errBox) {
         errBox.textContent = String(err);
         errBox.classList.remove('hidden');
       }
+      requestAnimationFrame(syncUpdateNotesScrollFade);
     }
   }
 
@@ -2214,16 +2416,16 @@
     const tgPort = state.tgProxy?.port || state.config.tg_proxy_port || 1080;
     const tgActive = Boolean(state.tgProxy?.running && tgEnabled);
     if (tgStatusEl) {
-      tgStatusEl.textContent = tgActive
-        ? t(
-            state.tgProxy?.auto_reassigned
-              ? 'home.tgProxyRunningReassigned'
-              : 'home.tgProxyRunning',
-            { port: tgPort }
-          )
-        : tgEnabled && state.tgProxy?.last_error
-        ? state.tgProxy.last_error
-        : t('home.tgProxyStopped');
+      if (tgActive) {
+        tgStatusEl.textContent = t('home.tgProxyRunning');
+        tgStatusEl.dataset.tooltip = t('home.tgProxyRunningTooltip', { port: tgPort });
+      } else {
+        delete tgStatusEl.dataset.tooltip;
+        tgStatusEl.textContent =
+          tgEnabled && state.tgProxy?.last_error
+            ? formatUserError(state.tgProxy.last_error)
+            : t('home.tgProxyStopped');
+      }
     }
     if (tgConnectBtn) {
       tgConnectBtn.disabled = !tgActive;
@@ -2286,11 +2488,6 @@
     return unique.size + externalExtra;
   }
 
-  const ODO_REDUCED_MOTION = () =>
-    typeof window !== 'undefined' &&
-    window.matchMedia &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
   const ODO_SETTLE_MS = 360;
 
   function commitOdometerStatic(el, text) {
@@ -2309,7 +2506,7 @@
     if (prevStr === nextStr) return;
     el.dataset.odoValue = nextStr;
 
-    const animate = !document.hidden && !ODO_REDUCED_MOTION() && el.offsetParent !== null;
+    const animate = !document.hidden && !prefersReducedMotion() && el.offsetParent !== null;
     if (!animate) {
       commitOdometerStatic(el, nextStr);
       return;
@@ -2344,7 +2541,6 @@
         if (ch >= '0' && ch <= '9') {
           const strip = existingSlots[i].firstElementChild;
           if (strip) {
-            strip.classList.remove('no-anim');
             strip.style.setProperty('--odo-d', ch);
           }
         } else {
@@ -2601,7 +2797,7 @@
         state.serviceProbes.set(res.id, res);
       }
     } catch (err) {
-      showToast(String(err), 'error');
+      showToast(formatUserError(err), 'error');
     } finally {
       state.probingSingleIds.delete(targetId);
       state.lastProbesSig = null;
@@ -2970,17 +3166,18 @@
       const dotClass = !res || isProbing ? '' : res.reachable ? 'ok' : 'fail';
       const metaClass = !inLists ? 'off-lists' : !res || isProbing ? '' : res.reachable ? 'ok' : 'fail';
 
+      const msUnit = t('home.msUnit');
       let metaText;
       if (isProbing) {
         metaText = t('home.serviceCheckingOne');
       } else if (!inLists) {
         metaText = res?.reachable
-          ? `${t('home.serviceOffLists')} · ${res.latency_ms ?? 0} ms`
+          ? `${t('home.serviceOffLists')} · ${res.latency_ms ?? 0} ${msUnit}`
           : t('home.serviceOffLists');
       } else if (!res) {
         metaText = t('home.serviceIdle');
       } else if (res.reachable) {
-        metaText = `${res.latency_ms ?? 0} ms · ${t('home.serviceOk')}`;
+        metaText = `${res.latency_ms ?? 0} ${msUnit} · ${t('home.serviceOk')}`;
       } else {
         metaText = formatProbeError(res.error);
       }
@@ -3064,6 +3261,19 @@
       btnBench.disabled = !state.driverStatus?.installed || state.driverInstalling || state.benchmarkRunning;
     }
 
+    const btnPing = document.getElementById('btn-strat-refresh-ping');
+    if (btnPing) {
+      btnPing.disabled =
+        state.stratPingRefreshing || state.benchmarkRunning || state.driverInstalling;
+      btnPing.classList.toggle('is-spinning', state.stratPingRefreshing);
+      const labelEl = btnPing.querySelector('span');
+      if (labelEl) {
+        labelEl.textContent = state.stratPingRefreshing
+          ? t('strategies.refreshingPing')
+          : t('strategies.refreshPing');
+      }
+    }
+
     state.config.strategies.forEach((s) => {
       const isSelected = s.id === state.config.active_strategy_id;
       const originBadge = s.auto_generated
@@ -3072,7 +3282,7 @@
 
       const scoreBadge =
         s.last_score !== null && s.last_score !== undefined
-          ? `<span class="badge ${s.last_score >= 70 ? 'badge-success' : s.last_score > 0 ? 'badge-warn' : 'badge-danger'}">${s.last_score}%${s.last_latency_ms ? ` · ${s.last_latency_ms} ms` : ''}</span>`
+          ? `<span class="badge ${s.last_score >= 70 ? 'badge-success' : s.last_score > 0 ? 'badge-warn' : 'badge-danger'}">${s.last_score}%${s.last_latency_ms ? ` · ${s.last_latency_ms} ${escapeHtml(t('home.msUnit'))}` : ''}</span>`
           : '';
 
       const routeBadges = Array.isArray(s.route_overrides) && s.route_overrides.length > 0
@@ -3140,9 +3350,7 @@
       }
     );
 
-    const reduceMotion =
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduceMotion = prefersReducedMotion();
     const shouldFlip = Boolean(options.flipUserSites && !isIp && !reduceMotion);
 
     const firstCardSnapshots = new Map();
@@ -3630,8 +3838,7 @@
       id: 'preset-adguard-dns',
       name: 'AdGuard DNS Filter',
       url: 'https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt',
-      descRu: 'Открытый фильтр AdGuard с хорошим покрытием RU-сегмента и мировых сетей',
-      descEn: 'Open-source AdGuard DNS filter with strong regional and global coverage',
+      descKey: 'adblock.presetAdguardDesc',
       badgeKey: 'adblock.presetBadgeRuGlobal',
     },
   ];
@@ -3808,7 +4015,6 @@
     const abSources = (state.config.adblock_sources || []).filter(
       (s) => !state.pendingDeleteAdblockSources.has(s.id)
     );
-    const isRu = (window.I18nManager?.getLanguage() || 'ru') === 'ru';
     if (presetsGrid) {
       presetsGrid.innerHTML = '';
       ADBLOCK_PRESETS.forEach((p) => {
@@ -3822,7 +4028,7 @@
               <span class="adblock-preset-name">${escapeHtml(p.name)}</span>
               <span class="badge">${escapeHtml(t(p.badgeKey))}</span>
             </div>
-            <div class="adblock-preset-desc">${escapeHtml(isRu ? p.descRu : p.descEn)}</div>
+            <div class="adblock-preset-desc">${escapeHtml(t(p.descKey))}</div>
           </div>
           <button
             class="${connected ? 'btn-secondary' : 'btn-primary'} btn-sm"
@@ -4034,20 +4240,80 @@
     } catch (_) {}
   }
 
+  const activeDiagFlipAnims = new Set();
+
   function renderDiagnosticsTab(forceRebuild = false) {
     const checksGrid = document.getElementById('diag-checks-grid');
+    const issuesSection = document.getElementById('diag-issues-section');
+    const issuesGrid = document.getElementById('diag-issues-grid');
+    const issuesCountEl = document.getElementById('diag-issues-count');
+    const okHeading = document.getElementById('diag-ok-heading');
+
     if (checksGrid) {
       const checks = state.diagnostics?.checks || [];
       const checksSig = checks.length > 0
-        ? checks.map((chk) => `${chk.status}|${chk.title}|${chk.detail}`).join('||')
+        ? checks.map((chk) => `${chk.id}|${chk.status}|${chk.title}|${chk.detail}`).join('||')
         : 'skeleton';
-      if (forceRebuild || checksSig !== state.lastDiagChecksSig || checksGrid.childElementCount === 0) {
+
+      if (forceRebuild || checksSig !== state.lastDiagChecksSig || (checksGrid.childElementCount === 0 && (!issuesGrid || issuesGrid.childElementCount === 0))) {
+        const reduceMotion = prefersReducedMotion();
+        const firstRects = new Map();
+        const wasIssuesHidden = issuesSection ? issuesSection.classList.contains('hidden') : true;
+
+        if (!reduceMotion && checks.length > 0) {
+          for (const anim of activeDiagFlipAnims) {
+            try {
+              anim.cancel();
+            } catch (_) {}
+          }
+          activeDiagFlipAnims.clear();
+
+          [issuesGrid, checksGrid].forEach((g) => {
+            if (!g || g.offsetParent === null) return;
+            g.querySelectorAll('.diag-card[data-check-id]').forEach((card) => {
+              const id = card.dataset.checkId;
+              if (!id) return;
+              const r = card.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {
+                firstRects.set(id, r);
+              }
+            });
+          });
+        }
+
         state.lastDiagChecksSig = checksSig;
         checksGrid.innerHTML = '';
+        if (issuesGrid) issuesGrid.innerHTML = '';
+
         if (checks.length > 0) {
-          checks.forEach((chk) => {
+          const statusRank = { error: 0, warn: 1 };
+          const issueChecks = checks
+            .filter((chk) => chk.status !== 'ok')
+            .sort((a, b) => (statusRank[a.status] ?? 2) - (statusRank[b.status] ?? 2));
+          const okChecks = checks.filter((chk) => chk.status === 'ok');
+
+          const hasIssues = issueChecks.length > 0;
+          if (issuesSection) {
+            issuesSection.classList.toggle('hidden', !hasIssues);
+            if (hasIssues && wasIssuesHidden && !reduceMotion) {
+              issuesSection.classList.remove('is-revealing');
+              void issuesSection.offsetWidth;
+              issuesSection.classList.add('is-revealing');
+            }
+          }
+          if (issuesCountEl) {
+            issuesCountEl.textContent = String(issueChecks.length);
+            const hasError = issueChecks.some((c) => c.status === 'error');
+            issuesCountEl.className = `badge ${hasError ? 'badge-danger' : 'badge-warn'}`;
+          }
+          if (okHeading) {
+            okHeading.classList.toggle('hidden', okChecks.length === 0);
+          }
+
+          issueChecks.forEach((chk) => {
             const card = document.createElement('div');
-            card.className = 'diag-card';
+            card.className = `diag-card is-issue is-${escapeHtml(chk.status)}`;
+            card.dataset.checkId = chk.id || chk.title;
             card.innerHTML = `
               <span class="diag-indicator ${escapeHtml(chk.status)}"></span>
               <div class="diag-card-body">
@@ -4055,25 +4321,67 @@
                 <div class="diag-detail">${escapeHtml(chk.detail)}</div>
               </div>
             `;
+            (issuesGrid || checksGrid).appendChild(card);
+          });
+
+          okChecks.forEach((chk) => {
+            const card = document.createElement('div');
+            card.className = 'diag-card is-ok-slim';
+            card.dataset.checkId = chk.id || chk.title;
+            card.innerHTML = `
+              <span class="diag-indicator ok"></span>
+              <div class="diag-card-body">
+                <div class="diag-title">${escapeHtml(chk.title)}</div>
+              </div>
+            `;
             checksGrid.appendChild(card);
           });
+
+          if (!reduceMotion && firstRects.size > 0) {
+            [issuesGrid, checksGrid].forEach((g) => {
+              if (!g || g.offsetParent === null) return;
+              g.querySelectorAll('.diag-card[data-check-id]').forEach((card) => {
+                const id = card.dataset.checkId;
+                const first = id ? firstRects.get(id) : null;
+                if (!first) return;
+                const last = card.getBoundingClientRect();
+                const dx = first.left - last.left;
+                const dy = first.top - last.top;
+                if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+                const anim = card.animate(
+                  [
+                    { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+                    { transform: 'translate3d(0, 0, 0)' },
+                  ],
+                  {
+                    duration: 360,
+                    easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+                  }
+                );
+                activeDiagFlipAnims.add(anim);
+                anim.onfinish = () => activeDiagFlipAnims.delete(anim);
+                anim.oncancel = () => activeDiagFlipAnims.delete(anim);
+              });
+            });
+          }
         } else {
+          if (issuesSection) issuesSection.classList.add('hidden');
+          if (okHeading) okHeading.classList.remove('hidden');
           for (let i = 0; i < 5; i++) {
             const skel = document.createElement('div');
-            skel.className = 'diag-card is-skeleton';
+            skel.className = 'diag-card is-ok-slim is-skeleton';
             skel.setAttribute('aria-hidden', 'true');
             skel.innerHTML = `
               <span class="skeleton-dot"></span>
               <div class="diag-card-body">
                 <div class="skeleton-line w-title"></div>
-                <div class="skeleton-line w-detail"></div>
-                <div class="skeleton-line w-detail-short"></div>
               </div>
             `;
             checksGrid.appendChild(skel);
           }
         }
         snapshotGridFlip(checksGrid);
+        if (issuesGrid) snapshotGridFlip(issuesGrid);
       }
     }
 
@@ -4127,7 +4435,6 @@
                 <span class="badge ${badgeClass}">${escapeHtml(badgeText)}</span>
                 <span class="site-domain-code selectable-text">${escapeHtml(item.domain)}</span>
                 ${endpointStr ? `<span class="recent-domain-endpoint selectable-text">${escapeHtml(endpointStr)}</span>` : ''}
-                ${item.detail ? `<span class="recent-domain-detail" title="${escapeHtml(item.detail)}">${escapeHtml(item.detail)}</span>` : ''}
                 <span class="badge">${escapeHtml(item.protocol)} ×${item.hits}</span>
               </div>
               <div class="recent-domain-actions">
@@ -4280,6 +4587,8 @@
     }
 
     document.getElementById('set-auto-hostlist').checked = Boolean(state.config.auto_hostlist_enabled);
+    const setYoutubeWs = document.getElementById('set-youtube-ws');
+    if (setYoutubeWs) setYoutubeWs.checked = Boolean(state.config.youtube_ws_enabled);
     const setDoh = document.getElementById('set-doh-enabled');
     const dohOn = state.config.doh_enabled !== false;
     if (setDoh) setDoh.checked = dohOn;
@@ -4343,9 +4652,126 @@
     renderAdblockTab();
     renderSourcesTab();
     renderDiagnosticsTab(true);
+    renderHelpTab();
     renderSettingsModal();
     if (state.welcomeOpen) {
       syncWelcomeUiState();
+    }
+  }
+
+  function getLocalizedHelpData() {
+    const lang = window.I18nManager ? window.I18nManager.getLanguage() : 'ru';
+    const root = window.OPENWAY_LOCALES || {};
+    return root[lang]?.help || root.ru?.help || { items: [] };
+  }
+
+  function renderHelpTab() {
+    const listWrap = document.getElementById('help-faq-list');
+    if (!listWrap) return;
+
+    const help = getLocalizedHelpData();
+    const items = help.items || [];
+
+    listWrap.innerHTML = '';
+    items.forEach((item) => {
+      const isOpen = state.helpOpenIds.has(item.id);
+      const card = document.createElement('div');
+      card.className = `help-faq-item${isOpen ? ' is-open' : ''}`;
+      card.dataset.helpId = item.id;
+
+      const stepsHtml = (item.steps || [])
+        .map((step) => `<li>${escapeHtml(step)}</li>`)
+        .join('');
+
+      card.innerHTML = `
+        <button class="help-faq-trigger" type="button" aria-expanded="${isOpen ? 'true' : 'false'}">
+          <div class="help-faq-head-text">
+            <span class="help-faq-question">${escapeHtml(item.question)}</span>
+            <span class="help-faq-summary">${escapeHtml(item.summary)}</span>
+          </div>
+          ${CHEVRON_DOWN_SVG}
+        </button>
+        <div class="help-faq-collapse">
+          <div class="help-faq-body">
+            <ol class="help-faq-steps">${stepsHtml}</ol>
+          </div>
+        </div>
+      `;
+      listWrap.appendChild(card);
+    });
+  }
+
+  async function navigateToTab(tab) {
+    if (!tab) return;
+    closeAllDropdowns();
+    hideContextMenu();
+    state.activeTab = tab;
+    document.querySelectorAll('#main-nav .nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
+    if (tab === 'home') {
+      snapshotGridFlip(document.getElementById('services-grid'));
+    } else if (tab === 'lists') {
+      checkClipboardForSiteSuggestion();
+    } else if (tab === 'adblock') {
+      renderAdblockTab();
+    } else if (tab === 'diagnostics') {
+      renderDiagnosticsTab(false);
+      snapshotGridFlip(document.getElementById('diag-checks-grid'));
+      snapshotGridFlip(document.getElementById('diag-issues-grid'));
+      await refreshDiagnostics(false);
+    } else if (tab === 'help') {
+      renderHelpTab();
+    }
+  }
+
+  async function refreshActiveStrategyPing() {
+    if (!invoke || !state.config || state.stratPingRefreshing || state.benchmarkRunning) return;
+    if (!state.snapshot?.running) {
+      showToast(t('strategies.refreshPingNeedBypass'), 'info');
+      return;
+    }
+
+    state.stratPingRefreshing = true;
+    renderStrategiesTab();
+    try {
+      const results = await invoke('probe_services_cmd');
+      if (Array.isArray(results) && results.length > 0) {
+        state.serviceProbes.clear();
+        results.forEach((r) => state.serviceProbes.set(r.id, r));
+        renderServiceProbes();
+
+        const total = results.length;
+        const reachable = results.filter((r) => r.reachable).length;
+        const score = Math.round((reachable * 100) / total);
+        const lats = results
+          .filter((r) => r.reachable)
+          .map((r) => r.tcp_rtt_ms ?? r.latency_ms)
+          .filter((v) => typeof v === 'number' && v > 0);
+        const avgMs = lats.length > 0
+          ? Math.round(lats.reduce((a, b) => a + b, 0) / lats.length)
+          : null;
+
+        const activeStrat = state.config.strategies.find(
+          (s) => s.id === state.config.active_strategy_id
+        );
+        if (activeStrat) {
+          activeStrat.last_score = score;
+          activeStrat.last_latency_ms = avgMs;
+          await saveCurrentConfig();
+        }
+        showToast(
+          avgMs
+            ? t('strategies.refreshPingDone', { score, ms: avgMs })
+            : t('strategies.refreshPingDoneNoMs', { score }),
+          score >= 70 ? 'success' : 'info'
+        );
+      }
+    } catch (err) {
+      showToast(formatUserError(err), 'error');
+    } finally {
+      state.stratPingRefreshing = false;
+      renderStrategiesTab();
+      renderHomeTab();
     }
   }
 
@@ -4889,7 +5315,7 @@
         renderSettingsModal();
       } catch (err) {
         e.target.checked = Boolean(state.config.autostart);
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       } finally {
         e.target.disabled = false;
       }
@@ -4937,7 +5363,7 @@
         }
       }
     } catch (err) {
-      showToast(String(err), 'error');
+      showToast(formatUserError(err), 'error');
     } finally {
       state.powerToggling = false;
       renderHomeTab();
@@ -4956,7 +5382,7 @@
       await refreshDiagnostics();
     } catch (err) {
       state.driverInstallError = String(err);
-      showToast(String(err), 'error');
+      showToast(formatUserError(err), 'error');
     } finally {
       state.driverInstalling = false;
       renderAll();
@@ -4995,7 +5421,7 @@
       state.hostsResetting = false;
       renderHostsBanner();
     renderVpnBanner();
-      showToast(String(err), 'error');
+      showToast(formatUserError(err), 'error');
     }
   }
 
@@ -5012,7 +5438,7 @@
       results.forEach((r) => state.serviceProbes.set(r.id, r));
       renderServiceProbes();
     } catch (err) {
-      showToast(String(err), 'error');
+      showToast(formatUserError(err), 'error');
     } finally {
       state.probingServices = false;
       if (btn) btn.disabled = false;
@@ -5065,7 +5491,7 @@
         showToast(t('toasts.benchmarkNoWinner'), 'error');
       }
     } catch (err) {
-      showToast(String(err), 'error');
+      showToast(formatUserError(err), 'error');
     } finally {
       state.benchmarkRunning = false;
       state.benchmarkProgressPct = 0;
@@ -5102,7 +5528,7 @@
         showToast(t('toasts.diagRefreshed'), 'success');
       }
     } catch (err) {
-      if (showFeedback) showToast(String(err), 'error');
+      if (showFeedback) showToast(formatUserError(err), 'error');
     } finally {
       state.diagBusy = false;
       if (btn) {
@@ -5207,9 +5633,7 @@
       ctrl.rects.clear();
       return;
     }
-    const reduceMotion =
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduceMotion = prefersReducedMotion();
     if (ctrl.rects.size === 0 || reduceMotion) {
       snapshotGridFlip(grid);
       return;
@@ -5277,7 +5701,7 @@
 
   function setupGridResizeFlip() {
     if (typeof ResizeObserver !== 'function') return;
-    const ids = ['services-grid', 'diag-checks-grid'];
+    const ids = ['services-grid', 'diag-checks-grid', 'diag-issues-grid'];
     ids.forEach((id) => {
       const grid = document.getElementById(id);
       if (!grid) return;
@@ -5341,25 +5765,8 @@
     window.addEventListener('resize', updateMaximizeState);
 
     document.querySelectorAll('#main-nav .nav-tab').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const tab = btn.dataset.tab;
-        if (!tab) return;
-        closeAllDropdowns();
-        hideContextMenu();
-        state.activeTab = tab;
-        document.querySelectorAll('#main-nav .nav-tab').forEach((b) => b.classList.toggle('active', b === btn));
-        document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
-        if (tab === 'home') {
-          snapshotGridFlip(document.getElementById('services-grid'));
-        } else if (tab === 'lists') {
-          checkClipboardForSiteSuggestion();
-        } else if (tab === 'adblock') {
-          renderAdblockTab();
-        } else if (tab === 'diagnostics') {
-          renderDiagnosticsTab(false);
-          snapshotGridFlip(document.getElementById('diag-checks-grid'));
-          await refreshDiagnostics(false);
-        }
+      btn.addEventListener('click', () => {
+        navigateToTab(btn.dataset.tab);
       });
     });
 
@@ -5382,7 +5789,7 @@
           showToast(t('toasts.serviceReady'), 'success');
         }
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       } finally {
         if (btn) {
           btn.disabled = false;
@@ -5416,10 +5823,11 @@
       try {
         await invoke('open_tg_proxy_link_cmd');
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       }
     });
 
+    document.getElementById('btn-strat-refresh-ping')?.addEventListener('click', refreshActiveStrategyPing);
     document.getElementById('btn-strat-benchmark')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('strategies-list')?.addEventListener('click', async (e) => {
       const btn = e.target.closest('button[data-select-strat]');
@@ -5474,7 +5882,6 @@
     }
 
     function syncBulkInputUi(bulkCount) {
-      state.bulkInputCount = bulkCount;
       if (labelInput) {
         labelInput.disabled = bulkCount > 1;
         labelInput.classList.toggle('hidden', bulkCount > 1);
@@ -5687,7 +6094,7 @@
         renderListsTab();
         renderHomeTab();
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       }
     });
 
@@ -5731,7 +6138,7 @@
         renderHomeTab();
         checkClipboardForSiteSuggestion();
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       }
     });
 
@@ -5755,7 +6162,7 @@
         showToast(t('toasts.ipAdded'), 'success');
         renderListsTab();
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       }
     });
 
@@ -6005,7 +6412,7 @@
         renderStrategiesTab();
         renderHomeTab();
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       } finally {
         btn.disabled = false;
       }
@@ -6080,7 +6487,7 @@
           renderSourcesTab();
           renderHomeTab();
         } catch (err) {
-          showToast(String(err), 'error');
+          showToast(formatUserError(err), 'error');
         } finally {
           refBtn.disabled = false;
         }
@@ -6107,7 +6514,7 @@
         renderHomeTab();
         await refreshDiagnostics(false);
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       } finally {
         if (btn) {
           btn.disabled = false;
@@ -6123,7 +6530,7 @@
         await navigator.clipboard.writeText(report);
         showToast(t('toasts.recentCopied'), 'success');
       } catch (e) {
-        showToast(String(e), 'error');
+        showToast(formatUserError(e), 'error');
       }
     });
 
@@ -6134,7 +6541,7 @@
         const file = String(savedPath).split(/[\\/]/).pop() || savedPath;
         showToast(t('toasts.recentSaved', { file }), 'success');
       } catch (e) {
-        showToast(String(e), 'error');
+        showToast(formatUserError(e), 'error');
       }
     });
 
@@ -6158,6 +6565,14 @@
       }
     });
 
+    document.getElementById('btn-toggle-diag-logs')?.addEventListener('click', () => {
+      const panel = document.getElementById('diag-logs-panel');
+      const btn = document.getElementById('btn-toggle-diag-logs');
+      if (!panel) return;
+      const collapsed = panel.classList.toggle('collapsed');
+      if (btn) btn.setAttribute('aria-expanded', String(!collapsed));
+    });
+
     document.getElementById('btn-logs-clear')?.addEventListener('click', async () => {
       if (!invoke) return;
       await invoke('clear_engine_logs');
@@ -6175,6 +6590,27 @@
     document.getElementById('btn-open-settings')?.addEventListener('click', () => {
       renderSettingsModal();
       openModal('modal-settings');
+    });
+
+    document.getElementById('help-faq-list')?.addEventListener('click', (e) => {
+      const trigger = e.target.closest('.help-faq-trigger');
+      if (!trigger) return;
+      const item = trigger.closest('.help-faq-item');
+      const id = item?.dataset.helpId;
+      if (!item || !id) return;
+      const nowOpen = item.classList.toggle('is-open');
+      trigger.setAttribute('aria-expanded', String(nowOpen));
+      if (nowOpen) {
+        state.helpOpenIds.add(id);
+      } else {
+        state.helpOpenIds.delete(id);
+      }
+    });
+
+    document.getElementById('btn-help-telegram')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      const url = e.currentTarget.dataset.externalUrl;
+      if (url) invoke?.('open_external_url', { url });
     });
 
     document.querySelectorAll('.settings-tab-btn').forEach((btn) => {
@@ -6250,7 +6686,7 @@
         renderSettingsModal();
       } catch (err) {
         e.target.checked = Boolean(state.config.autostart);
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       } finally {
         e.target.disabled = false;
       }
@@ -6287,9 +6723,17 @@
       const url = e.currentTarget.dataset.externalUrl || 'https://github.com/foidy/OpenWay/releases/latest';
       invoke?.('open_external_url', { url });
     });
+    document.getElementById('update-notes-content')?.addEventListener('scroll', syncUpdateNotesScrollFade, {
+      passive: true,
+    });
     document.getElementById('set-auto-hostlist')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.auto_hostlist_enabled = e.target.checked;
+      await saveCurrentConfig();
+    });
+    document.getElementById('set-youtube-ws')?.addEventListener('change', async (e) => {
+      if (!state.config) return;
+      state.config.youtube_ws_enabled = e.target.checked;
       await saveCurrentConfig();
     });
     document.getElementById('set-doh-enabled')?.addEventListener('change', async (e) => {
@@ -6380,7 +6824,7 @@
           refreshDiagnostics(false);
         }
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       } finally {
         if (btn) {
           btn.disabled = false;
@@ -6546,7 +6990,7 @@
         }
         renderAdblockTab();
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       }
     });
 
@@ -6602,7 +7046,7 @@
             showToast(t('toasts.adblockSourceAdded', { count: res.added_count }), 'success');
           }
         } catch (err) {
-          showToast(String(err), 'error');
+          showToast(formatUserError(err), 'error');
         } finally {
           state.adblockSyncingUrls.delete(preset.url);
           renderAdblockTab();
@@ -6620,7 +7064,7 @@
           await refreshAdblockRuleCount();
           showToast(t('toasts.adblockSourceUpdated', { count: res.added_count }), 'success');
         } catch (err) {
-          showToast(String(err), 'error');
+          showToast(formatUserError(err), 'error');
         } finally {
           renderAdblockTab();
         }
@@ -6726,7 +7170,7 @@
         }
         renderAdblockTab();
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -6752,7 +7196,7 @@
         showToast(t('toasts.resetDone'), 'success');
         renderAll();
       } catch (err) {
-        showToast(String(err), 'error');
+        showToast(formatUserError(err), 'error');
       }
     });
 
@@ -6941,8 +7385,11 @@
             ringPct = Math.min(92, 66 + Math.round((p.index / Math.max(1, p.total_strategies)) * 26));
             key = 'strategies.benchmarkSynth';
           } else if (p.phase === 'sni_rotate') {
-            ringPct = Math.min(98, 92 + Math.round((p.index / Math.max(1, p.total_strategies)) * 6));
+            ringPct = Math.min(94, 88 + Math.round((p.index / Math.max(1, p.total_strategies)) * 6));
             key = 'strategies.benchmarkSniRotate';
+          } else if (p.phase === 'verify') {
+            ringPct = Math.min(99, 94 + Math.round((p.index / Math.max(1, p.total_strategies)) * 5));
+            key = 'strategies.benchmarkVerify';
           } else {
             ringPct = Math.max(12, Math.min(66, 12 + Math.round((p.index / Math.max(1, p.total_strategies)) * 54)));
             key = 'strategies.benchmarkBase';
@@ -7005,12 +7452,12 @@
         state.checkClipboardSuggestion();
       }
     });
-    state.hubSyncTimer = setInterval(async () => {
+    setInterval(async () => {
       if (document.hidden || !state.hubInstalled || !state.config?.sync_with_hub) return;
       await syncThemeAndLangFromHub();
     }, 2000);
 
-    state.pollTimer = setInterval(() => {
+    setInterval(() => {
       if (document.hidden) return;
       pollRuntimeTelemetry();
     }, 1000);

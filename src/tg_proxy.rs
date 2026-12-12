@@ -26,7 +26,8 @@ const TG_DC3_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0x0b28, 0xf23d, 0xf003, 0, 0
 const TG_DC5_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0x0b28, 0xf23f, 0xf005, 0, 0, 0, 0x000a);
 
 const WS_POOL_MAX_PER_KEY: usize = 3;
-const WS_POOL_FRESH_TTL: Duration = Duration::from_secs(25);
+const WS_POOL_FRESH_TTL: Duration = Duration::from_secs(20);
+const WS_BLACKLIST_TTL: Duration = Duration::from_secs(120);
 
 type TgTlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 
@@ -39,9 +40,31 @@ struct PooledWs {
 struct WsStreamPool {
     buckets: Mutex<HashMap<(u8, bool), VecDeque<PooledWs>>>,
     inflight: Mutex<HashMap<(u8, bool), usize>>,
+    blacklist: Mutex<HashMap<(u8, bool), Instant>>,
 }
 
 impl WsStreamPool {
+    fn is_blacklisted(&self, dc: u8, is_media: bool) -> bool {
+        let now = Instant::now();
+        if let Ok(mut g) = self.blacklist.lock() {
+            if let Some(&ts) = g.get(&(dc, is_media)) {
+                if now.duration_since(ts) < WS_BLACKLIST_TTL {
+                    return true;
+                }
+                g.remove(&(dc, is_media));
+            }
+        }
+        false
+    }
+
+    fn mark_blacklisted(&self, dc: u8, is_media: bool) {
+        if let Ok(mut g) = self.blacklist.lock() {
+            g.insert((dc, is_media), Instant::now());
+        }
+        if let Ok(mut b) = self.buckets.lock() {
+            b.remove(&(dc, is_media));
+        }
+    }
     fn take(&self, dc: u8, is_media: bool) -> Option<TgTlsStream> {
         let now = Instant::now();
         let mut guard = self.buckets.lock().ok()?;
@@ -119,6 +142,9 @@ impl WsStreamPool {
         if let Ok(mut g) = self.inflight.lock() {
             g.clear();
         }
+        if let Ok(mut g) = self.blacklist.lock() {
+            g.clear();
+        }
     }
 }
 
@@ -135,6 +161,7 @@ pub struct TgProxySnapshot {
 
 pub struct TgProxyManager {
     running: Arc<AtomicBool>,
+    session_id: Arc<AtomicU64>,
     port: Arc<AtomicU16>,
     preferred_port: Arc<AtomicU16>,
     auto_reassigned: Arc<AtomicBool>,
@@ -156,6 +183,7 @@ impl TgProxyManager {
     pub fn new() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
+            session_id: Arc::new(AtomicU64::new(0)),
             port: Arc::new(AtomicU16::new(1080)),
             preferred_port: Arc::new(AtomicU16::new(1080)),
             auto_reassigned: Arc::new(AtomicBool::new(false)),
@@ -210,6 +238,7 @@ impl TgProxyManager {
         self.port.store(bound_port, Ordering::Relaxed);
         self.auto_reassigned
             .store(bound_port != preferred, Ordering::Relaxed);
+        let my_session = self.session_id.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.running.store(true, Ordering::Relaxed);
 
         let (tx, mut rx) = watch::channel(false);
@@ -218,6 +247,7 @@ impl TgProxyManager {
         }
 
         let running_flag = Arc::clone(&self.running);
+        let session_ref = Arc::clone(&self.session_id);
         let active_cnt = Arc::clone(&self.active_connections);
         let total_cnt = Arc::clone(&self.total_connections);
         let ws_pool = Arc::clone(&self.ws_pool);
@@ -253,7 +283,9 @@ impl TgProxyManager {
                     }
                 }
             }
-            running_flag.store(false, Ordering::Relaxed);
+            if session_ref.load(Ordering::SeqCst) == my_session {
+                running_flag.store(false, Ordering::Relaxed);
+            }
         });
 
         if let Ok(mut guard) = self.task.lock() {
@@ -264,6 +296,7 @@ impl TgProxyManager {
     }
 
     pub fn stop(&self) {
+        self.session_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut tx) = self.shutdown_tx.lock() {
             if let Some(sender) = tx.take() {
                 let _ = sender.send(true);
@@ -446,8 +479,45 @@ async fn handle_socks5_client(
             read_so_far += n;
         }
 
-        let (dc_id, is_media) = extract_mtproto_dc(&init_buf).unwrap_or((ip_dc_hint, false));
-        relay_telegram_websocket(client, &init_buf, dc_id, is_media, connector, ws_pool).await
+        let fallback_addr = match target {
+            SocksTarget::Ip(ip, port) => Some(SocketAddr::new(ip, port)),
+            SocksTarget::Domain(_, _) => None,
+        };
+
+        match extract_mtproto_raw_dc(&init_buf) {
+            Some(MtprotoInitDc::Standard { dc, is_media }) => {
+                relay_telegram_websocket(
+                    client,
+                    &init_buf,
+                    dc,
+                    is_media,
+                    fallback_addr,
+                    connector,
+                    ws_pool,
+                )
+                .await
+            }
+            Some(MtprotoInitDc::NonStandard(_)) => {
+                // CDN / extended DCs (such as DC203 on 91.105.192.x) are not served by
+                // kws1..5.web.telegram.org; relay directly over TCP instead of rejecting them.
+                relay_direct_tcp(client, &init_buf[..read_so_far], fallback_addr).await
+            }
+            None if looks_like_tls_or_http(&init_buf) => {
+                relay_direct_tcp(client, &init_buf[..read_so_far], fallback_addr).await
+            }
+            None => {
+                relay_telegram_websocket(
+                    client,
+                    &init_buf,
+                    ip_dc_hint,
+                    false,
+                    fallback_addr,
+                    connector,
+                    ws_pool,
+                )
+                .await
+            }
+        }
     } else {
         let upstream = match target {
             SocksTarget::Ip(ip, port) => {
@@ -482,21 +552,22 @@ async fn handle_socks5_client(
     }
 }
 
+fn looks_like_tls_or_http(buf: &[u8]) -> bool {
+    (buf.len() >= 3 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] <= 0x04)
+        || buf.starts_with(b"GET ")
+        || buf.starts_with(b"POST ")
+        || buf.starts_with(b"HEAD ")
+        || buf.starts_with(b"PUT ")
+        || buf.starts_with(b"CONNECT ")
+}
+
 fn classify_telegram_target(target: &SocksTarget) -> Option<u8> {
     match target {
         SocksTarget::Ip(IpAddr::V4(v4), _) => classify_telegram_ipv4(*v4),
         SocksTarget::Ip(IpAddr::V6(v6), _) => classify_telegram_ipv6(*v6),
-        SocksTarget::Domain(host, _) => {
-            if host == "telegram.org"
-                || host.ends_with(".telegram.org")
-                || host == "t.me"
-                || host.ends_with(".t.me")
-            {
-                Some(2)
-            } else {
-                None
-            }
-        }
+        // Domain requests (t.me, telegram.org, update endpoints) are standard HTTPS,
+        // never raw MTProto DC connections; forward them over normal TCP.
+        SocksTarget::Domain(_, _) => None,
     }
 }
 
@@ -587,21 +658,73 @@ fn build_ws_candidates(dc: u8, is_media: bool) -> Vec<(String, Option<IpAddr>)> 
     candidates
 }
 
+/// Staggered parallel connect (Happy Eyeballs, 350 ms head-start):
+/// primary route runs alone if healthy; if blocked/blackholed, fallback routes race in parallel
+/// instead of waiting 10-15 seconds per sequential timeout.
 async fn connect_best_telegram_ws(
     dc: u8,
     is_media: bool,
     connector: &TlsConnector,
 ) -> Result<TgTlsStream, String> {
     let candidates = build_ws_candidates(dc, is_media);
+    if candidates.is_empty() {
+        return Err("WebSocket connect failed".to_string());
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
     let mut last_err = String::new();
-    for (host, override_ip) in candidates {
-        match connect_telegram_ws(&host, override_ip, connector).await {
-            Ok(s) => return Ok(s),
-            Err(e) => {
-                last_err = e;
+
+    let spawn_next = |idx: usize,
+                      set: &mut tokio::task::JoinSet<Result<TgTlsStream, String>>,
+                      cands: &[(String, Option<IpAddr>)]| {
+        let (host, override_ip) = cands[idx].clone();
+        let conn = connector.clone();
+        set.spawn(async move { connect_telegram_ws(&host, override_ip, &conn).await });
+    };
+
+    spawn_next(next_idx, &mut set, &candidates);
+    next_idx += 1;
+
+    while next_idx < candidates.len() {
+        tokio::select! {
+            res = set.join_next() => {
+                match res {
+                    Some(Ok(Ok(stream))) => {
+                        set.abort_all();
+                        return Ok(stream);
+                    }
+                    Some(Ok(Err(e))) => {
+                        last_err = e;
+                        spawn_next(next_idx, &mut set, &candidates);
+                        next_idx += 1;
+                    }
+                    Some(Err(_)) | None => {
+                        spawn_next(next_idx, &mut set, &candidates);
+                        next_idx += 1;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(350)) => {
+                spawn_next(next_idx, &mut set, &candidates);
+                next_idx += 1;
             }
         }
     }
+
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(stream)) => {
+                set.abort_all();
+                return Ok(stream);
+            }
+            Ok(Err(e)) => {
+                last_err = e;
+            }
+            Err(_) => {}
+        }
+    }
+
     Err(if last_err.is_empty() {
         "WebSocket connect failed".to_string()
     } else {
@@ -622,15 +745,60 @@ fn spawn_refill_ws_pool(pool: Arc<WsStreamPool>, connector: TlsConnector, dc: u8
     });
 }
 
+async fn relay_direct_tcp(
+    mut client: TcpStream,
+    initial_bytes: &[u8],
+    target_addr: Option<SocketAddr>,
+) -> Result<(), String> {
+    let Some(addr) = target_addr else {
+        return Err("No direct TCP target available".to_string());
+    };
+    let mut remote = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
+        .await
+        .map_err(|_| "Direct TCP fallback timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    let _ = remote.set_nodelay(true);
+    if !initial_bytes.is_empty() {
+        remote
+            .write_all(initial_bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    Ok(())
+}
+
 async fn relay_telegram_websocket(
     client: TcpStream,
     init_buf: &[u8; 64],
     dc_id: u8,
     is_media: bool,
+    fallback_addr: Option<SocketAddr>,
     connector: TlsConnector,
     ws_pool: Arc<WsStreamPool>,
 ) -> Result<(), String> {
     let dc = if (1..=5).contains(&dc_id) { dc_id } else { 2 };
+
+    if ws_pool.is_blacklisted(dc, is_media) {
+        return relay_direct_tcp(client, init_buf, fallback_addr).await;
+    }
+
+    let open_fresh_ws = || async {
+        match connect_best_telegram_ws(dc, is_media, &connector).await {
+            Ok(mut fresh) => {
+                write_ws_frame(&mut fresh, 0x02, init_buf).await?;
+                fresh.flush().await.map_err(|e| e.to_string())?;
+                spawn_refill_ws_pool(Arc::clone(&ws_pool), connector.clone(), dc, is_media);
+                Ok(fresh)
+            }
+            Err(err) => {
+                if err.contains("WS upgrade rejected") {
+                    ws_pool.mark_blacklisted(dc, is_media);
+                }
+                Err(err)
+            }
+        }
+    };
 
     let ws = if let Some(mut pooled) = ws_pool.take(dc, is_media) {
         if write_ws_frame(&mut pooled, 0x02, init_buf).await.is_ok()
@@ -639,18 +807,22 @@ async fn relay_telegram_websocket(
             spawn_refill_ws_pool(Arc::clone(&ws_pool), connector.clone(), dc, is_media);
             pooled
         } else {
-            let mut fresh = connect_best_telegram_ws(dc, is_media, &connector).await?;
-            write_ws_frame(&mut fresh, 0x02, init_buf).await?;
-            fresh.flush().await.map_err(|e| e.to_string())?;
-            spawn_refill_ws_pool(Arc::clone(&ws_pool), connector.clone(), dc, is_media);
-            fresh
+            match open_fresh_ws().await {
+                Ok(s) => s,
+                Err(_) if fallback_addr.is_some() => {
+                    return relay_direct_tcp(client, init_buf, fallback_addr).await;
+                }
+                Err(e) => return Err(e),
+            }
         }
     } else {
-        let mut fresh = connect_best_telegram_ws(dc, is_media, &connector).await?;
-        write_ws_frame(&mut fresh, 0x02, init_buf).await?;
-        fresh.flush().await.map_err(|e| e.to_string())?;
-        spawn_refill_ws_pool(Arc::clone(&ws_pool), connector.clone(), dc, is_media);
-        fresh
+        match open_fresh_ws().await {
+            Ok(s) => s,
+            Err(_) if fallback_addr.is_some() => {
+                return relay_direct_tcp(client, init_buf, fallback_addr).await;
+            }
+            Err(e) => return Err(e),
+        }
     };
 
     let (mut client_rx, mut client_tx) = client.into_split();
@@ -658,12 +830,14 @@ async fn relay_telegram_websocket(
 
     let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
 
-    let c2w = tokio::spawn(async move {
+    // Full-duplex tasks avoid BiLock contention; abort the surviving side on exit.
+    let mut c2w = tokio::spawn(async move {
         let mut buf = vec![0u8; 64 * 1024];
+        let mut frame_buf = Vec::with_capacity(64 * 1024 + 16);
         loop {
             tokio::select! {
                 Some(pong_payload) = pong_rx.recv() => {
-                    if write_ws_frame(&mut ws_tx, 0x0A, &pong_payload).await.is_err() {
+                    if write_ws_frame_buf(&mut ws_tx, 0x0A, &pong_payload, &mut frame_buf).await.is_err() {
                         break;
                     }
                     let _ = ws_tx.flush().await;
@@ -671,12 +845,12 @@ async fn relay_telegram_websocket(
                 res = client_rx.read(&mut buf) => {
                     match res {
                         Ok(0) | Err(_) => {
-                            let _ = write_ws_frame(&mut ws_tx, 0x08, &[]).await;
+                            let _ = write_ws_frame_buf(&mut ws_tx, 0x08, &[], &mut frame_buf).await;
                             let _ = ws_tx.flush().await;
                             break;
                         }
                         Ok(n) => {
-                            if write_ws_frame(&mut ws_tx, 0x02, &buf[..n]).await.is_err() {
+                            if write_ws_frame_buf(&mut ws_tx, 0x02, &buf[..n], &mut frame_buf).await.is_err() {
                                 break;
                             }
                             if ws_tx.flush().await.is_err() {
@@ -689,7 +863,7 @@ async fn relay_telegram_websocket(
         }
     });
 
-    let w2c = tokio::spawn(async move {
+    let mut w2c = tokio::spawn(async move {
         let mut payload_buf = Vec::with_capacity(128 * 1024);
         loop {
             match read_ws_frame(&mut ws_rx, &mut payload_buf).await {
@@ -712,8 +886,12 @@ async fn relay_telegram_websocket(
     });
 
     tokio::select! {
-        _ = c2w => {},
-        _ = w2c => {},
+        _ = &mut c2w => {
+            w2c.abort();
+        }
+        _ = &mut w2c => {
+            c2w.abort();
+        }
     }
     Ok(())
 }
@@ -725,13 +903,13 @@ async fn connect_telegram_ws(
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let tcp = match override_ip {
         Some(ip) => tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(4),
             TcpStream::connect(SocketAddr::new(ip, 443)),
         )
         .await
         .map_err(|_| "WS TCP timeout".to_string())?
         .map_err(|e| e.to_string())?,
-        None => tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, 443)))
+        None => tokio::time::timeout(Duration::from_secs(4), TcpStream::connect((host, 443)))
             .await
             .map_err(|_| "WS TCP timeout".to_string())?
             .map_err(|e| e.to_string())?,
@@ -740,7 +918,7 @@ async fn connect_telegram_ws(
 
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|_| "Invalid SNI host".to_string())?;
-    let mut tls = tokio::time::timeout(Duration::from_secs(6), connector.connect(server_name, tcp))
+    let mut tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
         .await
         .map_err(|_| "WS TLS timeout".to_string())?
         .map_err(|e| e.to_string())?;
@@ -768,20 +946,22 @@ async fn connect_telegram_ws(
     tls.flush().await.map_err(|e| e.to_string())?;
 
     let mut resp = Vec::with_capacity(512);
-    let mut one = [0u8; 1];
-    loop {
-        tokio::time::timeout(Duration::from_secs(6), tls.read_exact(&mut one))
-            .await
-            .map_err(|_| "WS HTTP upgrade timeout".to_string())?
-            .map_err(|e| e.to_string())?;
-        resp.push(one[0]);
-        if resp.len() >= 4 && &resp[resp.len() - 4..] == b"\r\n\r\n" {
-            break;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut one = [0u8; 1];
+        loop {
+            tls.read_exact(&mut one).await.map_err(|e| e.to_string())?;
+            resp.push(one[0]);
+            if resp.len() >= 4 && &resp[resp.len() - 4..] == b"\r\n\r\n" {
+                break;
+            }
+            if resp.len() > 8192 {
+                return Err("WS HTTP header too large".to_string());
+            }
         }
-        if resp.len() > 8192 {
-            return Err("WS HTTP header too large".to_string());
-        }
-    }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| "WS HTTP upgrade timeout".to_string())??;
 
     let first_line = std::str::from_utf8(&resp)
         .ok()
@@ -807,40 +987,49 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     opcode: u8,
     payload: &[u8],
 ) -> Result<(), String> {
+    let mut frame_buf = Vec::with_capacity(payload.len() + 14);
+    write_ws_frame_buf(writer, opcode, payload, &mut frame_buf).await
+}
+
+/// Encodes and writes an RFC 6455 masked client frame into a single reusable buffer
+/// (one `write_all` / one TLS record, zero per-frame heap allocation).
+async fn write_ws_frame_buf<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+    frame_buf: &mut Vec<u8>,
+) -> Result<(), String> {
     let mut mask = [0u8; 4];
     let rng = SystemRandom::new();
     let _ = rng.fill(&mut mask);
 
     let len = payload.len();
-    let mut header = Vec::with_capacity(14);
-    header.push(0x80 | (opcode & 0x0F)); // FIN=1
+    frame_buf.clear();
+    frame_buf.reserve(len + 14);
+    frame_buf.push(0x80 | (opcode & 0x0F)); // FIN=1
     if len < 126 {
-        header.push(0x80 | (len as u8));
+        frame_buf.push(0x80 | (len as u8));
     } else if len <= 65535 {
-        header.push(0x80 | 126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
+        frame_buf.push(0x80 | 126);
+        frame_buf.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        header.push(0x80 | 127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
+        frame_buf.push(0x80 | 127);
+        frame_buf.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    header.extend_from_slice(&mask);
-
-    writer
-        .write_all(&header)
-        .await
-        .map_err(|e| e.to_string())?;
+    frame_buf.extend_from_slice(&mask);
 
     if !payload.is_empty() {
-        let mut masked = payload.to_vec();
-        for (i, b) in masked.iter_mut().enumerate() {
+        let start = frame_buf.len();
+        frame_buf.extend_from_slice(payload);
+        for (i, b) in frame_buf[start..].iter_mut().enumerate() {
             *b ^= mask[i & 3];
         }
-        writer
-            .write_all(&masked)
-            .await
-            .map_err(|e| e.to_string())?;
     }
-    Ok(())
+
+    writer
+        .write_all(frame_buf)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn read_ws_frame<R: AsyncRead + Unpin>(
@@ -909,7 +1098,13 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(
     })
 }
 
-pub fn extract_mtproto_dc(init: &[u8; 64]) -> Option<(u8, bool)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MtprotoInitDc {
+    Standard { dc: u8, is_media: bool },
+    NonStandard(u16),
+}
+
+fn extract_mtproto_raw_dc(init: &[u8; 64]) -> Option<MtprotoInitDc> {
     let mut key = [0u8; 32];
     key.copy_from_slice(&init[8..40]);
     let mut iv = [0u8; 16];
@@ -926,9 +1121,25 @@ pub fn extract_mtproto_dc(init: &[u8; 64]) -> Option<(u8, bool)> {
     let raw_dc = i16::from_le_bytes([dec[60], dec[61]]);
     let dc_abs = raw_dc.unsigned_abs();
     if (1..=5).contains(&dc_abs) {
-        Some((dc_abs as u8, raw_dc < 0))
+        Some(MtprotoInitDc::Standard {
+            dc: dc_abs as u8,
+            is_media: raw_dc < 0,
+        })
+    } else if dc_abs == 203 {
+        // Explicit Telegram CDN DC203 (not served by kws1..5.web.telegram.org).
+        // Do NOT treat arbitrary random u16 values as NonStandard: over SOCKS5,
+        // Telegram Desktop leaves bytes [60..62] random on many normal DC1..5 sockets.
+        Some(MtprotoInitDc::NonStandard(dc_abs))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+pub fn extract_mtproto_dc(init: &[u8; 64]) -> Option<(u8, bool)> {
+    match extract_mtproto_raw_dc(init) {
+        Some(MtprotoInitDc::Standard { dc, is_media }) => Some((dc, is_media)),
+        _ => None,
     }
 }
 
@@ -1163,5 +1374,76 @@ mod tests {
         assert!(snap.auto_reassigned);
         mgr.stop();
         drop(blocker);
+    }
+
+    #[tokio::test]
+    async fn rapid_port_restart_never_flips_running_flag_to_false() {
+        let mgr = TgProxyManager::new();
+        let s1 = mgr.start(0).await.expect("start 1");
+        assert!(s1.running);
+        let next_port = s1.port.saturating_add(1).max(1024);
+        let s2 = mgr.start(next_port).await.expect("start 2");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            mgr.snapshot().running,
+            "previous stopped listener must never clear running flag of new session"
+        );
+        assert_eq!(mgr.snapshot().port, s2.port);
+        mgr.stop();
+        assert!(!mgr.snapshot().running);
+    }
+
+    #[test]
+    fn domain_https_and_tls_payloads_bypass_mtproto_websocket() {
+        assert_eq!(
+            classify_telegram_target(&SocksTarget::Domain("t.me".to_string(), 443)),
+            None
+        );
+        assert_eq!(
+            classify_telegram_target(&SocksTarget::Domain("telegram.org".to_string(), 443)),
+            None
+        );
+        assert!(looks_like_tls_or_http(&[0x16, 0x03, 0x01, 0x00, 0x50]));
+        assert!(looks_like_tls_or_http(b"GET / HTTP/1.1\r\n"));
+        assert!(!looks_like_tls_or_http(&[0xAB, 0xCD, 0xEF, 0x01]));
+    }
+
+    #[test]
+    fn recognizes_dc203_cdn_and_ws_blacklist_cooldown() {
+        let mut plain = [0x33u8; 64];
+        for (i, b) in plain[8..56].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(11).wrapping_add(5);
+        }
+        plain[56..60].copy_from_slice(&0xEFEF_EFEFu32.to_le_bytes());
+        plain[60..62].copy_from_slice(&(-203i16).to_le_bytes());
+
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&plain[8..40]);
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&plain[40..56]);
+        let mut enc = plain;
+        aes256_ctr_xor(&key, &iv, &mut enc);
+        enc[..56].copy_from_slice(&plain[..56]);
+
+        assert_eq!(
+            extract_mtproto_raw_dc(&enc),
+            Some(MtprotoInitDc::NonStandard(203))
+        );
+
+        // Random bytes in [60..62] (e.g. 0x4A91) must return None so SOCKS5 connections
+        // still use ip_dc_hint over fast WebSocket instead of falling back to throttled TCP.
+        plain[60..62].copy_from_slice(&0x4A91u16.to_le_bytes());
+        let mut enc_rand = plain;
+        aes256_ctr_xor(&key, &iv, &mut enc_rand);
+        enc_rand[..56].copy_from_slice(&plain[..56]);
+        assert_eq!(extract_mtproto_raw_dc(&enc_rand), None);
+
+        let pool = WsStreamPool::default();
+        assert!(!pool.is_blacklisted(2, true));
+        pool.mark_blacklisted(2, true);
+        assert!(pool.is_blacklisted(2, true));
+        assert!(!pool.is_blacklisted(2, false));
+        pool.clear();
+        assert!(!pool.is_blacklisted(2, true));
     }
 }

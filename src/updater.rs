@@ -212,78 +212,16 @@ pub fn is_installed_via_inno() -> bool {
 
     #[cfg(windows)]
     {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::System::Registry::{
-            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-            HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
-        };
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
         let subkey_str = format!(r"Software\FoidyTechnologies\Apps\{FOIDY_APP_ID}");
-        let subkey: Vec<u16> = OsStr::new(&subkey_str)
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        let val_name: Vec<u16> = OsStr::new("InstallDir")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-
         for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-            let mut hkey = HKEY::default();
-            let opened = unsafe {
-                RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey)
-            };
-            if opened.is_err() {
-                continue;
-            }
-
-            let mut val_type = REG_VALUE_TYPE(0);
-            let mut byte_len: u32 = 0;
-            let ok_len = unsafe {
-                RegQueryValueExW(
-                    hkey,
-                    PCWSTR(val_name.as_ptr()),
-                    None,
-                    Some(&mut val_type),
-                    None,
-                    Some(&mut byte_len),
-                )
-            };
-            let mut matched = false;
-            if ok_len.is_ok()
-                && byte_len >= 2
-                && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
-            {
-                let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
-                let mut actual = (buf.len() * 2) as u32;
-                if unsafe {
-                    RegQueryValueExW(
-                        hkey,
-                        PCWSTR(val_name.as_ptr()),
-                        None,
-                        Some(&mut val_type),
-                        Some(buf.as_mut_ptr() as *mut u8),
-                        Some(&mut actual),
-                    )
-                }
-                .is_ok()
-                {
-                    while buf.last() == Some(&0) {
-                        buf.pop();
-                    }
-                    let reg_dir = String::from_utf16_lossy(&buf);
-                    if let Some(ref cur) = current_dir {
-                        if normalize_win_dir(Path::new(&reg_dir)) == normalize_win_dir(cur) {
-                            matched = true;
-                        }
+            if let Some(reg_dir) = crate::ecosystem::read_reg_sz_value(root, &subkey_str, "InstallDir") {
+                if let Some(ref cur) = current_dir {
+                    if normalize_win_dir(Path::new(&reg_dir)) == normalize_win_dir(cur) {
+                        return true;
                     }
                 }
-            }
-            let _ = unsafe { RegCloseKey(hkey) };
-            if matched {
-                return true;
             }
         }
     }
@@ -602,19 +540,18 @@ where
 
 #[cfg(windows)]
 fn spawn_installer_elevated(installer_path: &Path, args_str: &str) -> Result<(), String> {
-    use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    let verb: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
+    let verb = crate::ecosystem::to_wide("runas");
     let file: Vec<u16> = installer_path
         .as_os_str()
         .encode_wide()
         .chain(Some(0))
         .collect();
-    let params: Vec<u16> = OsStr::new(args_str).encode_wide().chain(Some(0)).collect();
+    let params = crate::ecosystem::to_wide(args_str);
 
     unsafe {
         let inst = ShellExecuteW(
@@ -647,7 +584,7 @@ fn spawn_installer_elevated(installer_path: &Path, args_str: &str) -> Result<(),
 #[cfg(windows)]
 pub fn apply_update_and_relaunch(downloaded_path: &Path, is_installer: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use crate::ecosystem::CREATE_NO_WINDOW;
 
     if is_installer {
         let args = [

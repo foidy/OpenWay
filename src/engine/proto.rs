@@ -1,3 +1,5 @@
+use ring::rand::{SecureRandom, SystemRandom};
+
 #[derive(Debug, Clone)]
 pub struct TlsClientHelloInfo {
     pub sni: String,
@@ -413,15 +415,17 @@ pub fn build_fake_tls_client_hello(sni: &str) -> Vec<u8> {
         exts.resize(exts.len() + pad_len as usize, 0u8);
     }
 
+    let mut random_bytes = [0u8; 32];
+    let mut session_id = [0u8; 32];
+    let rng = SystemRandom::new();
+    let _ = rng.fill(&mut random_bytes);
+    let _ = rng.fill(&mut session_id);
+
     let mut body = Vec::with_capacity(128 + exts.len());
     body.extend_from_slice(&[0x03, 0x03]);
-    body.extend_from_slice(&[
-        0x4f, 0x70, 0x65, 0x6e, 0x57, 0x61, 0x79, 0x31, 0x20, 0x26, 0x11, 0x89, 0xab, 0xcd, 0xef,
-        0x01, 0x55, 0xaa, 0x33, 0xcc, 0x77, 0x99, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
-        0x04, 0x19,
-    ]);
+    body.extend_from_slice(&random_bytes);
     body.push(32);
-    body.extend_from_slice(&[0x2a; 32]);
+    body.extend_from_slice(&session_id);
     let ciphers: &[u8] = &[
         0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b, 0xc0, 0x2f, 0xcc, 0xa9, 0xcc, 0xa8,
     ];

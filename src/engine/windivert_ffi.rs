@@ -270,6 +270,114 @@ impl WinDivertApi {
         }
     }
 
+    /// Overlapped `WinDivertRecvEx` with a bounded wait timeout (milliseconds).
+    /// Used strictly when `pending_pq` holds buffered ClientHello segments so they
+    /// are guaranteed to flush on TTL even when the network is completely quiet.
+    /// Memory-safe: always runs `CancelIoEx` + blocking `GetOverlappedResult` before
+    /// returning on timeout so the kernel never writes into a released buffer.
+    #[cfg(windows)]
+    pub fn recv_batch_timeout(
+        &self,
+        handle: isize,
+        buf: &mut [u8],
+        addrs: &mut [WinDivertAddress],
+        timeout_ms: u32,
+    ) -> Result<(usize, usize), std::io::Error> {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        if addrs.is_empty() {
+            return Ok((0, 0));
+        }
+        let Some(recv_ex) = self.recv_ex else {
+            return self.recv_batch(handle, buf, addrs);
+        };
+
+        let event = unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let mut recv_len = 0u32;
+        let addr_stride = std::mem::size_of::<WinDivertAddress>();
+        let mut addr_bytes = std::mem::size_of_val(addrs) as u32;
+
+        let ok = unsafe {
+            recv_ex(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut recv_len,
+                0,
+                addrs.as_mut_ptr(),
+                &mut addr_bytes,
+                (&mut overlapped as *mut OVERLAPPED).cast::<c_void>(),
+            )
+        };
+
+        let result = if ok != 0 {
+            let count = (addr_bytes as usize) / addr_stride;
+            Ok((recv_len as usize, count.min(addrs.len())))
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_IO_PENDING.0 as i32) {
+                let win_handle = HANDLE(handle as *mut c_void);
+                let wait = unsafe { WaitForSingleObject(event, timeout_ms) };
+                if wait == WAIT_OBJECT_0 {
+                    let mut transferred = 0u32;
+                    let gor = unsafe {
+                        GetOverlappedResult(win_handle, &overlapped, &mut transferred, false)
+                    };
+                    match gor {
+                        Ok(()) => {
+                            let count = (addr_bytes as usize) / addr_stride;
+                            Ok((transferred as usize, count.min(addrs.len())))
+                        }
+                        Err(e) => Err(std::io::Error::from_raw_os_error(e.code().0)),
+                    }
+                } else {
+                    // Timeout (or wait error): cancel pending I/O and wait synchronously
+                    // for driver completion so `buf` and `addrs` are guaranteed untouched.
+                    unsafe {
+                        let _ = CancelIoEx(win_handle, Some(&overlapped));
+                    }
+                    let mut transferred = 0u32;
+                    let gor = unsafe {
+                        GetOverlappedResult(win_handle, &overlapped, &mut transferred, true)
+                    };
+                    match gor {
+                        Ok(()) if transferred > 0 => {
+                            let count = (addr_bytes as usize) / addr_stride;
+                            Ok((transferred as usize, count.min(addrs.len())))
+                        }
+                        _ => Ok((0, 0)),
+                    }
+                }
+            } else {
+                Err(err)
+            }
+        };
+
+        unsafe {
+            let _ = CloseHandle(event);
+        }
+        result
+    }
+
+    #[cfg(not(windows))]
+    pub fn recv_batch_timeout(
+        &self,
+        handle: isize,
+        buf: &mut [u8],
+        addrs: &mut [WinDivertAddress],
+        _timeout_ms: u32,
+    ) -> Result<(usize, usize), std::io::Error> {
+        self.recv_batch(handle, buf, addrs)
+    }
+
     pub fn send(
         &self,
         handle: isize,

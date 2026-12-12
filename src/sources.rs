@@ -245,7 +245,6 @@ pub fn load_external_source_cache_arc(source_id: &str) -> Arc<ExternalSourceCach
         }
     }
 
-    // Backwards-compatible fallback to legacy `.json` cache with seamless migration to `.owcache`
     let legacy_path = external_source_legacy_path(source_id);
     let legacy_mtime = fs::metadata(&legacy_path).ok().and_then(|m| m.modified().ok());
     if legacy_mtime.is_some() {
@@ -947,7 +946,6 @@ pub fn load_adblock_source_cache_arc(source_id: &str) -> Arc<Vec<String>> {
         }
     }
 
-    // Backwards-compatible fallback to legacy `.txt` cache with seamless migration to `.owcache`
     let legacy_path = adblock_legacy_file_path(source_id);
     let legacy_mtime = fs::metadata(&legacy_path).ok().and_then(|m| m.modified().ok());
     if legacy_mtime.is_some() {
@@ -1387,15 +1385,12 @@ mod tests {
         assert_eq!(dec_d, domains);
         assert_eq!(dec_c, cidrs);
 
-        // Wrong kind rejected
         assert!(decode_owcache_lists(&encoded, OWCACHE_KIND_ADBLOCK).is_none());
 
-        // Corrupted payload rejected
         let mut bad = encoded.clone();
         bad[OWCACHE_HEADER_LEN] ^= 0xFF;
         assert!(decode_owcache_lists(&bad, OWCACHE_KIND_EXTERNAL).is_none());
 
-        // Empty lists roundtrip cleanly
         let empty = encode_owcache_lists(OWCACHE_KIND_ADBLOCK, &[], &[]);
         let (ed, ec) =
             decode_owcache_lists(&empty, OWCACHE_KIND_ADBLOCK).expect("valid empty owcache");

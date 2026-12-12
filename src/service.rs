@@ -7,11 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{AppConfig, StrategyProfile};
 use crate::diagnostics::{
-    emergency_reset_network_driver, is_windivert_service_running,
-    repair_stopped_windivert_service, reset_hosts_to_default, save_hosts_backup_to_desktop,
-    stop_conflicting_dpi_tools, write_default_hosts_only, HostsResetResult, HostsStatus,
+    emergency_reset_network_driver, repair_stopped_windivert_service, reset_hosts_to_default,
+    save_hosts_backup_to_desktop, stop_conflicting_dpi_tools, write_default_hosts_only,
+    HostsResetResult, HostsStatus,
 };
 use crate::driver::{check_driver_status, download_and_install_driver, DriverStatus};
+#[cfg(windows)]
+use crate::ecosystem::{to_wide, CREATE_NO_WINDOW};
 use crate::ecosystem::{
     get_app_data_dir, is_english, is_process_elevated, loc, set_app_data_dir_override,
     set_current_language,
@@ -25,8 +27,6 @@ pub const SERVICE_DESCRIPTION: &str = "Manages the WinDivert network driver and 
 pub const PIPE_NAME: &str = r"\\.\pipe\FoidyOpenWayService_v1";
 
 const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatusInfo {
@@ -76,7 +76,6 @@ enum ServiceRequest {
     EmergencyResetDriver,
     ResetHostsOnly,
     StopConflictingDpiTools,
-    IsWinDivertRunning,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,13 +120,6 @@ pub fn validate_client_app_data_dir(raw: &str) -> Option<PathBuf> {
     } else {
         None
     }
-}
-
-#[cfg(windows)]
-fn to_wide(s: &str) -> Vec<u16> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
 #[cfg(windows)]
@@ -365,7 +357,7 @@ pub fn install_and_start_service() -> Result<(), String> {
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, CreateServiceW,
         OpenSCManagerW, OpenServiceW, QueryServiceStatus, SetServiceObjectSecurity, StartServiceW,
         SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-        SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_RUNNING,
+        SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
         SERVICE_STATUS, SERVICE_WIN32_OWN_PROCESS,
     };
 
@@ -484,7 +476,6 @@ pub fn install_and_start_service() -> Result<(), String> {
         let is_running = QueryServiceStatus(svc, &mut status).is_ok()
             && status.dwCurrentState == SERVICE_RUNNING;
 
-        let _ = SERVICE_NO_CHANGE;
         let _ = CloseServiceHandle(svc);
         let _ = CloseServiceHandle(scm);
 
@@ -622,7 +613,7 @@ pub fn trigger_elevated_service_install() -> Result<bool, String> {
 #[cfg(windows)]
 mod win_svc_host {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
     use std::sync::OnceLock;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
@@ -637,8 +628,9 @@ mod win_svc_host {
         CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+        PIPE_WAIT,
     };
     use windows::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
@@ -647,10 +639,54 @@ mod win_svc_host {
         SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
         SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+    };
 
     static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static STATUS_HANDLE_RAW: AtomicUsize = AtomicUsize::new(0);
+    static OWNER_UI_PID: AtomicU32 = AtomicU32::new(0);
     static SERVICE_ENGINE: OnceLock<Arc<EngineManager>> = OnceLock::new();
+
+    /// Watches the owning UI process so that if the user terminates it via
+    /// Taskbar "End task" / Task Manager (`TerminateProcess`), the service
+    /// immediately stops WinDivert bypass instead of leaving it active invisibly.
+    fn watch_owner_ui_process(client_pid: u32, engine: Arc<EngineManager>) {
+        if client_pid == 0 {
+            return;
+        }
+        if OWNER_UI_PID.swap(client_pid, Ordering::SeqCst) == client_pid {
+            return;
+        }
+        let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, client_pid) })
+        else {
+            let _ =
+                OWNER_UI_PID.compare_exchange(client_pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+            return;
+        };
+        let raw_proc = proc_handle.0 as usize;
+        std::thread::spawn(move || {
+            let h = windows::Win32::Foundation::HANDLE(raw_proc as *mut std::ffi::c_void);
+            unsafe {
+                let _ = WaitForSingleObject(h, INFINITE);
+                let _ = CloseHandle(h);
+            }
+            if OWNER_UI_PID
+                .compare_exchange(client_pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+                && engine.is_running()
+            {
+                engine.push_log(
+                    "info",
+                    loc(
+                        "Приложение было принудительно закрыто – обход остановлен",
+                        "Application process terminated – bypass stopped",
+                    ),
+                );
+                let _ = engine.stop();
+            }
+        });
+    }
 
     fn report_status(state: SERVICE_STATUS_CURRENT_STATE, exit_code: u32, wait_hint: u32) {
         let raw = STATUS_HANDLE_RAW.load(Ordering::SeqCst);
@@ -712,7 +748,11 @@ mod win_svc_host {
         }
     }
 
-    fn dispatch_request(engine: &Arc<EngineManager>, env: ServiceEnvelope) -> ServiceResponse {
+    fn dispatch_request(
+        engine: &Arc<EngineManager>,
+        env: ServiceEnvelope,
+        client_pid: u32,
+    ) -> ServiceResponse {
         set_current_language(&env.language);
         if let Some(valid_dir) = validate_client_app_data_dir(&env.app_data_dir) {
             set_app_data_dir_override(valid_dir);
@@ -728,16 +768,21 @@ mod win_svc_host {
             ServiceRequest::StartEngine {
                 config,
                 override_strategy,
-            } => match engine.start(&config, override_strategy) {
-                Ok(snap) => ServiceResponse::Snapshot(snap),
-                Err(e) => ServiceResponse::Err(e),
-            },
+            } => {
+                watch_owner_ui_process(client_pid, Arc::clone(engine));
+                match engine.start(&config, override_strategy) {
+                    Ok(snap) => ServiceResponse::Snapshot(snap),
+                    Err(e) => ServiceResponse::Err(e),
+                }
+            }
             ServiceRequest::StopEngine => ServiceResponse::Snapshot(engine.stop()),
             ServiceRequest::HotReloadConfig { config } => {
+                watch_owner_ui_process(client_pid, Arc::clone(engine));
                 engine.hot_reload_config(&config);
                 ServiceResponse::Ok
             }
             ServiceRequest::HotSwapStrategy { config, strategy } => {
+                watch_owner_ui_process(client_pid, Arc::clone(engine));
                 match engine.hot_swap_strategy(&config, strategy) {
                     Ok(()) => ServiceResponse::Ok,
                     Err(e) => ServiceResponse::Err(e),
@@ -789,9 +834,6 @@ mod win_svc_host {
                 Ok(stopped) => ServiceResponse::StringList(stopped),
                 Err(e) => ServiceResponse::Err(e),
             },
-            ServiceRequest::IsWinDivertRunning => {
-                ServiceResponse::Bool(is_windivert_service_running())
-            }
         }
     }
 
@@ -867,8 +909,10 @@ mod win_svc_host {
             let raw_handle = handle.0 as usize;
             std::thread::spawn(move || {
                 let h = windows::Win32::Foundation::HANDLE(raw_handle as *mut std::ffi::c_void);
+                let mut client_pid: u32 = 0;
+                let _ = unsafe { GetNamedPipeClientProcessId(h, &mut client_pid) };
                 if let Ok(env) = read_framed_json::<ServiceEnvelope>(h) {
-                    let resp = dispatch_request(&eng, env);
+                    let resp = dispatch_request(&eng, env, client_pid);
                     let _ = write_framed_json(h, &resp);
                 }
                 unsafe {
@@ -958,9 +1002,6 @@ impl EngineBridge {
     fn should_use_service(&self) -> bool {
         if self.service_connected.load(Ordering::Relaxed) {
             return true;
-        }
-        if !is_process_elevated() {
-            return self.refresh_connection();
         }
         self.refresh_connection()
     }
