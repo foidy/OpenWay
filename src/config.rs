@@ -53,18 +53,19 @@ pub enum TcpDesyncMethod {
     FakeOnly,
     TlsRecSplit,
     FakeTlsRecSplit,
+    OobSplit,
 }
 
 impl TcpDesyncMethod {
     #[inline]
     pub fn uses_tlsrec(self) -> bool {
-        matches!(self, Self::TlsRecSplit | Self::FakeTlsRecSplit)
+        matches!(self, Self::TlsRecSplit | Self::FakeTlsRecSplit | Self::OobSplit)
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceRouteOverride {
-    pub service_key: String, // "youtube" | "discord"
+    pub service_key: String,
     pub strategy_id: String,
     #[serde(default)]
     pub strategy_name: String,
@@ -80,6 +81,7 @@ pub enum FoolingMode {
     LowTtl,
     AutoTtl,
     Md5Sig,
+    DataNoAck,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +112,8 @@ pub struct StrategyProfile {
     #[serde(default)]
     pub send_precursor_zero: bool,
     #[serde(default)]
+    pub send_precursor_stun: bool,
+    #[serde(default)]
     pub seqovl_len: u16,
     #[serde(default)]
     pub dupsid: bool,
@@ -121,6 +125,12 @@ pub struct StrategyProfile {
     pub udp_len_pad: u16,
     #[serde(default)]
     pub quic_upgrade: bool,
+    #[serde(default)]
+    pub clone_client_hello: bool,
+    #[serde(default)]
+    pub fake_stutter: bool,
+    #[serde(default)]
+    pub tcpseg_repeats: u8,
     #[serde(default)]
     pub quic_override: Option<QuicMode>,
     #[serde(default)]
@@ -182,6 +192,27 @@ pub struct IpRuleEntry {
     pub label: String,
     pub enabled: bool,
     pub list_kind: SiteListKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpSubgroup {
+    pub id: String,
+    pub name: String,
+    pub cidr: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpGroup {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon_key: String,
+    pub enabled: bool,
+    pub builtin: bool,
+    pub list_kind: SiteListKind,
+    #[serde(default)]
+    pub subgroups: Vec<IpSubgroup>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +344,10 @@ fn default_tg_proxy_port() -> u16 {
     1080
 }
 
+fn default_auto_sync_sources() -> String {
+    "manual".to_string()
+}
+
 pub fn default_doh_provider() -> String {
     "auto".to_string()
 }
@@ -333,8 +368,15 @@ pub struct AppConfig {
     pub auto_update: bool,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(rename = "isp_tuned")]
     pub first_run_tuned: bool,
     pub auto_start_bypass: bool,
+    #[serde(default)]
+    pub auto_pause_on_vpn: bool,
+    #[serde(default)]
+    pub show_tray_status_icon: bool,
+    #[serde(default = "default_auto_sync_sources")]
+    pub auto_sync_sources: String,
     pub start_minimized: bool,
     pub close_action: CloseAction,
     pub active_strategy_id: String,
@@ -361,6 +403,8 @@ pub struct AppConfig {
     pub site_groups: Vec<SiteGroup>,
     pub user_sites: Vec<UserSiteEntry>,
     pub ip_rules: Vec<IpRuleEntry>,
+    #[serde(default = "default_ip_groups")]
+    pub ip_groups: Vec<IpGroup>,
     pub sources: Vec<ExternalSource>,
     pub probe_targets: Vec<ProbeTarget>,
     #[serde(default)]
@@ -390,6 +434,9 @@ impl Default for AppConfig {
             onboarding_completed: false,
             first_run_tuned: false,
             auto_start_bypass: false,
+            auto_pause_on_vpn: false,
+            show_tray_status_icon: false,
+            auto_sync_sources: default_auto_sync_sources(),
             start_minimized: false,
             close_action: CloseAction::MinimizeToTray,
             active_strategy_id: "ow-fakedsplit-ts".to_string(),
@@ -408,7 +455,8 @@ impl Default for AppConfig {
             strategies: default_strategies(),
             site_groups: default_site_groups(),
             user_sites: Vec::new(),
-            ip_rules: default_ip_rules(),
+            ip_rules: Vec::new(),
+            ip_groups: default_ip_groups(),
             sources: Vec::new(),
             probe_targets: default_probe_targets(),
             probe_targets_customized: false,
@@ -418,6 +466,13 @@ impl Default for AppConfig {
             adblock_user_rules: Vec::new(),
             adblock_sources: Vec::new(),
         }
+    }
+}
+
+impl AppConfig {
+    #[inline]
+    pub fn needs_mandatory_retune(&self) -> bool {
+        !self.first_run_tuned
     }
 }
 
@@ -449,6 +504,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 620,
             dupsid: true,
             syndata_enabled: false,
@@ -457,6 +513,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -482,6 +541,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
@@ -490,6 +550,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -519,6 +582,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
@@ -527,6 +591,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -552,6 +619,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
@@ -560,6 +628,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -589,6 +660,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: true,
+            send_precursor_stun: false,
             seqovl_len: 681,
             dupsid: true,
             syndata_enabled: false,
@@ -597,6 +669,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -622,6 +697,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 681,
             dupsid: false,
             syndata_enabled: false,
@@ -630,6 +706,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -660,6 +739,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: -10_000,
             send_precursor_zero: true,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
@@ -668,6 +748,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -697,6 +780,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 2,
             send_precursor_zero: true,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
@@ -705,6 +789,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -730,6 +817,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
@@ -738,6 +826,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -762,6 +853,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: false,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: false,
             syndata_enabled: false,
@@ -770,6 +862,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -794,6 +889,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: false,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: false,
             syndata_enabled: false,
@@ -802,6 +898,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -827,6 +926,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 652,
             dupsid: false,
             syndata_enabled: false,
@@ -835,6 +935,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -859,6 +962,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: false,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: false,
             syndata_enabled: false,
@@ -867,6 +971,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -891,6 +998,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: false,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
@@ -899,6 +1007,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -924,6 +1035,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: false,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
@@ -932,6 +1044,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -957,6 +1072,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: false,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: false,
             syndata_enabled: false,
@@ -965,6 +1081,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -990,6 +1109,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: true,
@@ -998,6 +1118,9 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -1027,6 +1150,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             ip_id_zero: true,
             bad_seq_delta: 0,
             send_precursor_zero: false,
+            send_precursor_stun: false,
             seqovl_len: 620,
             dupsid: true,
             syndata_enabled: false,
@@ -1035,6 +1159,46 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             nofake4: true,
             udp_len_pad: 32,
             quic_upgrade: true,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
+            last_score: None,
+            last_latency_ms: None,
+        },
+        StrategyProfile {
+            id: "ow-oob".to_string(),
+            name: "OpenWay Альтернативный".to_string(),
+            description: "Запасной режим без фейковых пакетов – если обычные профили не помогли"
+                .to_string(),
+            builtin: true,
+            auto_generated: false,
+            tcp_method: TcpDesyncMethod::OobSplit,
+            split_positions: vec!["midsld".to_string()],
+            fooling: Vec::new(),
+            fake_ttl: 5,
+            auto_ttl_delta: 2,
+            tspu_hop_ttl: None,
+            fake_repeats: 0,
+            fake_sni: "www.google.com".to_string(),
+            udp_fake_enabled: true,
+            udp_fake_repeats: 6,
+            udp_cutoff: 4,
+            http_host_mix: true,
+            ip_id_zero: false,
+            bad_seq_delta: 0,
+            send_precursor_zero: false,
+            send_precursor_stun: false,
+            seqovl_len: 0,
+            dupsid: false,
+            syndata_enabled: false,
+            quic_override: Some(QuicMode::DropFallbackTcp),
+            route_overrides: Vec::new(),
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
         },
@@ -1640,7 +1804,7 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
             name: "Игры".to_string(),
             description: "Photon (Phasmophobia, R.E.P.O., PEAK), Steam, Riot, Roblox, Epic, EA, Blizzard и моды".to_string(),
             icon_key: "gamepad".to_string(),
-            enabled: false,
+            enabled: true,
             builtin: true,
             list_kind: SiteListKind::Include,
             domains: Vec::new(),
@@ -1670,7 +1834,7 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
                 SiteSubgroup {
                     id: "sub-steam".into(),
                     name: "Steam".into(),
-                    enabled: true,
+                    enabled: false,
                     domains: vec![
                         "steamcommunity.com".into(),
                         "steampowered.com".into(),
@@ -1683,7 +1847,7 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
                 SiteSubgroup {
                     id: "sub-riot".into(),
                     name: "Riot Games".into(),
-                    enabled: true,
+                    enabled: false,
                     domains: vec![
                         "riotgames.com".into(),
                         "leagueoflegends.com".into(),
@@ -1730,7 +1894,7 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
                 SiteSubgroup {
                     id: "sub-epic".into(),
                     name: "Epic Games / EAC".into(),
-                    enabled: true,
+                    enabled: false,
                     domains: vec![
                         "epicgames.com".into(),
                         "unrealengine.com".into(),
@@ -1742,7 +1906,7 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
                 SiteSubgroup {
                     id: "sub-ea".into(),
                     name: "EA / Apex Legends".into(),
-                    enabled: true,
+                    enabled: false,
                     domains: vec![
                         "ea.com".into(),
                         "origin.com".into(),
@@ -1753,14 +1917,14 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
                 SiteSubgroup {
                     id: "sub-blizzard".into(),
                     name: "Blizzard".into(),
-                    enabled: true,
+                    enabled: false,
                     domains: vec!["blizzard.com".into(), "battle.net".into(), "battlenet.com".into()],
                     cidrs: Vec::new(),
                 },
                 SiteSubgroup {
                     id: "sub-ubisoft-faceit".into(),
                     name: "Ubisoft, Faceit и DBD".into(),
-                    enabled: true,
+                    enabled: false,
                     domains: vec![
                         "ubisoft.com".into(),
                         "ubi.com".into(),
@@ -1772,7 +1936,7 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
                 SiteSubgroup {
                     id: "sub-mods".into(),
                     name: "Minecraft и моды".into(),
-                    enabled: true,
+                    enabled: false,
                     domains: vec![
                         "minecraft.net".into(),
                         "mojang.com".into(),
@@ -1890,37 +2054,43 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
     ]
 }
 
-pub fn default_ip_rules() -> Vec<IpRuleEntry> {
-    vec![
-        IpRuleEntry {
-            id: "ip-ex-local-1".to_string(),
-            cidr: "127.0.0.0/8".to_string(),
-            label: "Loopback".to_string(),
-            enabled: true,
-            list_kind: SiteListKind::Exclude,
-        },
-        IpRuleEntry {
-            id: "ip-ex-local-2".to_string(),
-            cidr: "10.0.0.0/8".to_string(),
-            label: "LAN (10.x)".to_string(),
-            enabled: true,
-            list_kind: SiteListKind::Exclude,
-        },
-        IpRuleEntry {
-            id: "ip-ex-local-3".to_string(),
-            cidr: "192.168.0.0/16".to_string(),
-            label: "LAN (192.168.x)".to_string(),
-            enabled: true,
-            list_kind: SiteListKind::Exclude,
-        },
-        IpRuleEntry {
-            id: "ip-ex-local-4".to_string(),
-            cidr: "172.16.0.0/12".to_string(),
-            label: "LAN (172.16.x)".to_string(),
-            enabled: true,
-            list_kind: SiteListKind::Exclude,
-        },
-    ]
+pub fn default_ip_groups() -> Vec<IpGroup> {
+    vec![IpGroup {
+        id: "ip-grp-local".to_string(),
+        name: "Локальные сети и Loopback".to_string(),
+        description: "Локальный компьютер и домашняя/корпоративная сеть всегда идут напрямую"
+            .to_string(),
+        icon_key: "shield".to_string(),
+        enabled: true,
+        builtin: true,
+        list_kind: SiteListKind::Exclude,
+        subgroups: vec![
+            IpSubgroup {
+                id: "ip-sub-loopback".to_string(),
+                name: "Локальный компьютер (Loopback)".to_string(),
+                cidr: "127.0.0.0/8".to_string(),
+                enabled: true,
+            },
+            IpSubgroup {
+                id: "ip-sub-lan-10".to_string(),
+                name: "Локальная сеть (10.x)".to_string(),
+                cidr: "10.0.0.0/8".to_string(),
+                enabled: true,
+            },
+            IpSubgroup {
+                id: "ip-sub-lan-192".to_string(),
+                name: "Домашняя сеть (192.168.x)".to_string(),
+                cidr: "192.168.0.0/16".to_string(),
+                enabled: true,
+            },
+            IpSubgroup {
+                id: "ip-sub-lan-172".to_string(),
+                name: "Корпоративная сеть (172.16.x)".to_string(),
+                cidr: "172.16.0.0/12".to_string(),
+                enabled: true,
+            },
+        ],
+    }]
 }
 
 impl AppConfig {
@@ -2000,7 +2170,9 @@ pub fn default_probe_targets() -> Vec<ProbeTarget> {
             id: "probe-cloudflare".to_string(),
             name: "Cloudflare".to_string(),
             url: "https://1.1.1.1/cdn-cgi/trace".to_string(),
-            extra_urls: Vec::new(),
+            extra_urls: vec![
+                "https://speed.cloudflare.com/__down?bytes=45000".to_string(),
+            ],
             enabled: false,
             builtin: true,
             required: false,
@@ -2839,19 +3011,26 @@ pub fn apply_hub_sync(cfg: &mut AppConfig) {
     set_current_language(&cfg.language);
 }
 
-fn ensure_builtin_defaults(cfg: &mut AppConfig) {
-    let preserved: Vec<StrategyProfile> = cfg
-        .strategies
-        .iter()
-        .filter(|s| !s.builtin && s.auto_generated)
-        .cloned()
-        .collect();
+pub(crate) fn ensure_builtin_defaults(cfg: &mut AppConfig) {
+    let tuning_outdated = !cfg.first_run_tuned;
+
+    let preserved: Vec<StrategyProfile> = if tuning_outdated {
+        Vec::new()
+    } else {
+        cfg.strategies
+            .iter()
+            .filter(|s| !s.builtin && s.auto_generated)
+            .cloned()
+            .collect()
+    };
 
     let mut fresh = default_strategies();
-    for old in &cfg.strategies {
-        if let Some(target) = fresh.iter_mut().find(|s| s.id == old.id) {
-            target.last_score = old.last_score;
-            target.last_latency_ms = old.last_latency_ms;
+    if !tuning_outdated {
+        for old in &cfg.strategies {
+            if let Some(target) = fresh.iter_mut().find(|s| s.id == old.id) {
+                target.last_score = old.last_score;
+                target.last_latency_ms = old.last_latency_ms;
+            }
         }
     }
     for mut extra in preserved {
@@ -2894,6 +3073,59 @@ fn ensure_builtin_defaults(cfg: &mut AppConfig) {
     }
     cfg.site_groups = merged_groups;
 
+    let defaults_ip_groups = default_ip_groups();
+    let mut merged_ip_groups = Vec::with_capacity(defaults_ip_groups.len());
+    for mut def_g in defaults_ip_groups {
+        if let Some(old_g) = cfg.ip_groups.iter().find(|g| g.id == def_g.id) {
+            def_g.enabled = old_g.enabled;
+            for def_sub in &mut def_g.subgroups {
+                if let Some(old_sub) = old_g.subgroups.iter().find(|s| s.id == def_sub.id) {
+                    def_sub.enabled = old_sub.enabled;
+                }
+            }
+        }
+        merged_ip_groups.push(def_g);
+    }
+    for custom_g in &cfg.ip_groups {
+        if !custom_g.builtin && !merged_ip_groups.iter().any(|g| g.id == custom_g.id) {
+            merged_ip_groups.push(custom_g.clone());
+        }
+    }
+    cfg.ip_groups = merged_ip_groups;
+
+    const LEGACY_LOCAL_IP_MAP: [(&str, &str); 4] = [
+        ("ip-ex-local-1", "ip-sub-loopback"),
+        ("ip-ex-local-2", "ip-sub-lan-10"),
+        ("ip-ex-local-3", "ip-sub-lan-192"),
+        ("ip-ex-local-4", "ip-sub-lan-172"),
+    ];
+    let has_legacy_local_ips = cfg
+        .ip_rules
+        .iter()
+        .any(|r| LEGACY_LOCAL_IP_MAP.iter().any(|(legacy_id, _)| r.id == *legacy_id));
+    if has_legacy_local_ips {
+        if let Some(local_grp) = cfg.ip_groups.iter_mut().find(|g| g.id == "ip-grp-local") {
+            let mut matched_any = false;
+            let mut any_enabled = false;
+            for (legacy_id, sub_id) in LEGACY_LOCAL_IP_MAP {
+                if let Some(legacy_rule) = cfg.ip_rules.iter().find(|r| r.id == legacy_id) {
+                    matched_any = true;
+                    if legacy_rule.enabled {
+                        any_enabled = true;
+                    }
+                    if let Some(sub) = local_grp.subgroups.iter_mut().find(|s| s.id == sub_id) {
+                        sub.enabled = legacy_rule.enabled;
+                    }
+                }
+            }
+            if matched_any && !any_enabled {
+                local_grp.enabled = false;
+            }
+        }
+        cfg.ip_rules
+            .retain(|r| !LEGACY_LOCAL_IP_MAP.iter().any(|(legacy_id, _)| r.id == *legacy_id));
+    }
+
     let default_probes = default_probe_targets();
     let mut merged_probes = Vec::with_capacity(default_probes.len() + cfg.probe_targets.len());
     for mut def_p in default_probes {
@@ -2933,6 +3165,9 @@ fn ensure_builtin_defaults(cfg: &mut AppConfig) {
         "google" | "auto" | "cloudflare" | "quad9" | "adguard"
     ) {
         cfg.doh_provider = default_doh_provider();
+    }
+    if !matches!(cfg.auto_sync_sources.as_str(), "manual" | "on_startup") {
+        cfg.auto_sync_sources = default_auto_sync_sources();
     }
 }
 
@@ -2980,6 +3215,164 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+pub const PROFILE_BACKUP_APP_ID: &str = "Foidy OpenWay";
+pub const PROFILE_BACKUP_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileBackup {
+    pub app: String,
+    #[serde(default = "default_profile_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub exported_at: String,
+    pub config: AppConfig,
+}
+
+fn default_profile_schema_version() -> u32 {
+    PROFILE_BACKUP_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub user_sites: usize,
+    pub ip_rules: usize,
+    pub sources: usize,
+    pub adblock_rules: usize,
+    pub adblock_sources: usize,
+}
+
+pub fn summarize_profile(cfg: &AppConfig) -> ProfileSummary {
+    ProfileSummary {
+        user_sites: cfg.user_sites.len(),
+        ip_rules: cfg.ip_rules.len(),
+        sources: cfg.sources.len(),
+        adblock_rules: cfg.adblock_user_rules.len(),
+        adblock_sources: cfg.adblock_sources.len(),
+    }
+}
+
+pub fn build_profile_backup(cfg: &AppConfig) -> ProfileBackup {
+    ProfileBackup {
+        app: PROFILE_BACKUP_APP_ID.to_string(),
+        schema_version: PROFILE_BACKUP_SCHEMA_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        exported_at: chrono::Local::now().to_rfc3339(),
+        config: cfg.clone(),
+    }
+}
+
+pub struct ParsedProfileBackup {
+    pub app_version: Option<String>,
+    pub exported_at: Option<String>,
+    pub config: AppConfig,
+    pub summary: ProfileSummary,
+}
+
+pub fn parse_profile_backup_json(raw: &str) -> Result<ParsedProfileBackup, String> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(loc(
+            "Файл профиля пуст",
+            "Profile file is empty",
+        )
+        .to_string());
+    }
+
+    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| {
+        loc(
+            "Файл повреждён или не является корректным JSON",
+            "File is corrupted or not valid JSON",
+        )
+        .to_string()
+    })?;
+
+    let obj = val.as_object().ok_or_else(|| {
+        loc(
+            "Неверный формат файла профиля Foidy OpenWay",
+            "Invalid Foidy OpenWay profile file format",
+        )
+        .to_string()
+    })?;
+
+    let (mut cfg, app_version, exported_at) = if let Some(cfg_val) = obj.get("config") {
+        if let Some(app_name) = obj.get("app").and_then(|v| v.as_str()) {
+            let low = app_name.to_ascii_lowercase();
+            if !low.contains("openway") {
+                return Err(loc(
+                    "Этот файл создан другой программой и не подходит для Foidy OpenWay",
+                    "This file belongs to a different application and cannot be imported into Foidy OpenWay",
+                )
+                .to_string());
+            }
+        }
+        if !cfg_val.is_object() {
+            return Err(loc(
+                "Раздел настроек в файле профиля повреждён",
+                "Settings section in the profile file is corrupted",
+            )
+            .to_string());
+        }
+        let parsed: AppConfig = serde_json::from_value(cfg_val.clone()).map_err(|_| {
+            loc(
+                "Не удалось прочитать настройки из файла профиля",
+                "Failed to read settings from the profile file",
+            )
+            .to_string()
+        })?;
+        let ver = obj
+            .get("app_version")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string());
+        let exp = obj
+            .get("exported_at")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string());
+        (parsed, ver, exp)
+    } else {
+        // Fallback: allow importing a raw OpenWay config.json directly if recognizable keys exist
+        let has_known_key = obj.contains_key("active_strategy_id")
+            || obj.contains_key("site_groups")
+            || obj.contains_key("user_sites")
+            || obj.contains_key("filter_mode")
+            || obj.contains_key("quic_mode")
+            || obj.contains_key("adblock_groups");
+        if !has_known_key {
+            return Err(loc(
+                "Выбранный файл не является профилем Foidy OpenWay",
+                "Selected file is not a Foidy OpenWay profile",
+            )
+            .to_string());
+        }
+        let parsed: AppConfig = serde_json::from_value(val).map_err(|_| {
+            loc(
+                "Не удалось прочитать настройки из файла профиля",
+                "Failed to read settings from the profile file",
+            )
+            .to_string()
+        })?;
+        (parsed, None, None)
+    };
+
+    ensure_builtin_defaults(&mut cfg);
+    cfg.onboarding_completed = true;
+    cfg.tg_proxy_port = cfg.tg_proxy_port.clamp(1024, 65535);
+    if cfg.game_filter_ports.trim().is_empty() {
+        cfg.game_filter_ports = "1024-65535".to_string();
+    }
+    let summary = summarize_profile(&cfg);
+
+    Ok(ParsedProfileBackup {
+        app_version,
+        exported_at,
+        config: cfg,
+        summary,
+    })
 }
 
 #[cfg(test)]
@@ -3065,12 +3458,31 @@ mod tests {
             .iter_mut()
             .find(|g| g.id == "grp-games")
             .unwrap()
+            .subgroups
+            .iter_mut()
+            .find(|s| s.id == "sub-steam")
+            .unwrap()
             .enabled = true;
         assert!(cfg
             .effective_benchmark_target_ids()
             .iter()
             .any(|id| id == "probe-steam"));
 
+        cfg.site_groups
+            .iter_mut()
+            .find(|g| g.id == "grp-games")
+            .unwrap()
+            .enabled = false;
+        assert!(!cfg
+            .effective_benchmark_target_ids()
+            .iter()
+            .any(|id| id == "probe-steam"));
+
+        cfg.site_groups
+            .iter_mut()
+            .find(|g| g.id == "grp-games")
+            .unwrap()
+            .enabled = true;
         cfg.site_groups
             .iter_mut()
             .find(|g| g.id == "grp-games")
@@ -3090,5 +3502,138 @@ mod tests {
             .effective_benchmark_target_ids()
             .iter()
             .any(|id| id == "probe-steam"));
+    }
+
+    #[test]
+    fn profile_backup_roundtrip_and_validation() {
+        let mut cfg = AppConfig::default();
+        cfg.theme = "purple".to_string();
+        cfg.youtube_ws_enabled = true;
+        cfg.tg_proxy_port = 1090;
+        cfg.user_sites.push(UserSiteEntry {
+            id: "u1".to_string(),
+            label: "Example".to_string(),
+            domain: "example.com".to_string(),
+            original_url: None,
+            related_domains: vec![],
+            enabled: true,
+            list_kind: SiteListKind::Include,
+            tags: vec!["work".to_string()],
+            note: "test".to_string(),
+        });
+
+        let backup = build_profile_backup(&cfg);
+        let json = serde_json::to_string_pretty(&backup).expect("serialize");
+        let parsed = parse_profile_backup_json(&json).expect("parse backup");
+        assert_eq!(parsed.config.theme, "purple");
+        assert!(parsed.config.youtube_ws_enabled);
+        assert_eq!(parsed.config.tg_proxy_port, 1090);
+        assert_eq!(parsed.summary.user_sites, 1);
+        assert!(parsed.config.onboarding_completed);
+
+        // Raw config.json fallback also works
+        let raw_json = serde_json::to_string(&cfg).expect("serialize raw");
+        let parsed_raw = parse_profile_backup_json(&raw_json).expect("parse raw");
+        assert_eq!(parsed_raw.summary.user_sites, 1);
+
+        // Unrelated JSON is rejected
+        assert!(parse_profile_backup_json("{}").is_err());
+        assert!(parse_profile_backup_json(r#"{"app":"OtherApp","config":{}}"#).is_err());
+        assert!(parse_profile_backup_json("not json").is_err());
+    }
+
+    #[test]
+    fn legacy_tuned_config_requires_retune_and_clears_stale_auto_profile() {
+        let mut stale = default_strategies().into_iter().next().unwrap();
+        stale.id = "ow-auto-isp".to_string();
+        stale.builtin = false;
+        stale.auto_generated = true;
+        stale.last_score = Some(100);
+        let legacy_json = serde_json::json!({
+            "onboarding_completed": true,
+            "first_run_tuned": true,
+            "active_strategy_id": "ow-auto-isp",
+            "strategies": [stale],
+        })
+        .to_string();
+
+        let mut cfg: AppConfig = serde_json::from_str(&legacy_json).expect("deserialize legacy");
+        ensure_builtin_defaults(&mut cfg);
+
+        assert!(cfg.needs_mandatory_retune());
+        assert!(!cfg.first_run_tuned);
+        assert!(!cfg.strategies.iter().any(|s| s.id == "ow-auto-isp"));
+        assert_ne!(cfg.active_strategy_id, "ow-auto-isp");
+        assert!(cfg.onboarding_completed);
+
+        cfg.first_run_tuned = true;
+        let saved = serde_json::to_string(&cfg).expect("serialize");
+        assert!(saved.contains("\"isp_tuned\":true"));
+        let mut reloaded: AppConfig = serde_json::from_str(&saved).expect("reload");
+        ensure_builtin_defaults(&mut reloaded);
+        assert!(!reloaded.needs_mandatory_retune());
+    }
+
+    #[test]
+    fn default_ip_groups_and_legacy_local_ip_migration() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.ip_rules.is_empty());
+        assert_eq!(cfg.ip_groups.len(), 1);
+        let grp = &cfg.ip_groups[0];
+        assert_eq!(grp.id, "ip-grp-local");
+        assert!(grp.enabled);
+        assert_eq!(grp.subgroups.len(), 4);
+
+        let matcher_on = crate::engine::matcher::TrafficMatcher::from_config(&cfg);
+        assert!(matcher_on.is_ip_excluded("192.168.1.1".parse().unwrap()));
+        assert!(matcher_on.is_ip_excluded("10.0.0.5".parse().unwrap()));
+
+        cfg.ip_groups[0]
+            .subgroups
+            .iter_mut()
+            .find(|s| s.id == "ip-sub-lan-192")
+            .unwrap()
+            .enabled = false;
+        let matcher_sub_off = crate::engine::matcher::TrafficMatcher::from_config(&cfg);
+        assert!(!matcher_sub_off.is_ip_excluded("192.168.1.1".parse().unwrap()));
+        assert!(matcher_sub_off.is_ip_excluded("10.0.0.5".parse().unwrap()));
+
+        cfg.ip_groups[0].enabled = false;
+        let matcher_grp_off = crate::engine::matcher::TrafficMatcher::from_config(&cfg);
+        assert!(!matcher_grp_off.is_ip_excluded("10.0.0.5".parse().unwrap()));
+
+        // Legacy config migration strips ip-ex-local-1..4 and preserves disabled flags
+        let legacy_json = serde_json::json!({
+            "ip_rules": [
+                { "id": "ip-ex-local-1", "cidr": "127.0.0.0/8", "label": "Loopback", "enabled": true, "list_kind": "exclude" },
+                { "id": "ip-ex-local-2", "cidr": "10.0.0.0/8", "label": "LAN (10.x)", "enabled": false, "list_kind": "exclude" },
+                { "id": "ip-ex-local-3", "cidr": "192.168.0.0/16", "label": "LAN (192.168.x)", "enabled": true, "list_kind": "exclude" },
+                { "id": "ip-ex-local-4", "cidr": "172.16.0.0/12", "label": "LAN (172.16.x)", "enabled": true, "list_kind": "exclude" },
+                { "id": "ip-custom-1", "cidr": "1.2.3.4/32", "label": "Custom", "enabled": true, "list_kind": "include" }
+            ]
+        })
+        .to_string();
+        let mut migrated: AppConfig = serde_json::from_str(&legacy_json).expect("legacy json");
+        ensure_builtin_defaults(&mut migrated);
+        assert_eq!(migrated.ip_rules.len(), 1);
+        assert_eq!(migrated.ip_rules[0].id, "ip-custom-1");
+        let local_grp = migrated
+            .ip_groups
+            .iter()
+            .find(|g| g.id == "ip-grp-local")
+            .unwrap();
+        assert!(local_grp.enabled);
+        assert!(!local_grp
+            .subgroups
+            .iter()
+            .find(|s| s.id == "ip-sub-lan-10")
+            .unwrap()
+            .enabled);
+        assert!(local_grp
+            .subgroups
+            .iter()
+            .find(|s| s.id == "ip-sub-lan-192")
+            .unwrap()
+            .enabled);
     }
 }

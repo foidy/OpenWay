@@ -105,6 +105,47 @@ const DISCORD_SUFFIXES: &[&str] = &[
     "encryptedsni.com",
 ];
 
+const CLOUDFLARE_SUFFIXES: &[&str] = &[
+    "cloudflare.com",
+    "cloudflare-dns.com",
+    "cloudflareclient.com",
+    "cloudflareaccess.com",
+    "cloudflareapps.com",
+    "cloudflarebolt.com",
+    "cloudflareinsights.com",
+    "cloudflareok.com",
+    "cloudflarepartners.com",
+    "cloudflareportal.com",
+    "cloudflarepreview.com",
+    "cloudflareresolve.com",
+    "cloudflaressl.com",
+    "cloudflarestatus.com",
+    "cloudflarestorage.com",
+    "cloudflarestream.com",
+    "cloudflaretest.com",
+    "workers.dev",
+    "pages.dev",
+    "1.1.1.1",
+    "1.0.0.1",
+];
+
+#[inline]
+fn is_cloudflare_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            (a == 104 && (16..=31).contains(&b))
+                || (a == 172 && (64..=71).contains(&b))
+                || (a == 162 && (b == 158 || b == 159))
+                || (a == 188 && b == 114 && (96..=111).contains(&c))
+                || (a == 198 && b == 41 && c >= 128)
+                || (a == 1 && b == 1 && c == 1)
+                || (a == 1 && b == 0 && c == 0)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
 #[inline]
 fn matches_any_suffix(domain: &str, suffixes: &[&str]) -> bool {
     for &suf in suffixes {
@@ -182,6 +223,7 @@ struct ActiveRuntime {
     default_strat: Arc<CompiledStrategy>,
     youtube_strat: Option<Arc<CompiledStrategy>>,
     discord_strat: Option<Arc<CompiledStrategy>>,
+    cloudflare_strat: Option<Arc<CompiledStrategy>>,
     matcher: TrafficMatcher,
     adblock: Arc<AdBlockMatcher>,
     effective_quic_mode: QuicMode,
@@ -202,6 +244,7 @@ impl ActiveRuntime {
 
         let mut youtube_strat = None;
         let mut discord_strat = None;
+        let mut cloudflare_strat = None;
         for ov in &strategy.route_overrides {
             if let Some(target) = cfg.strategies.iter().find(|s| s.id == ov.strategy_id) {
                 match ov.service_key.as_str() {
@@ -210,6 +253,10 @@ impl ActiveRuntime {
                     }
                     "discord" => {
                         discord_strat = Some(Arc::new(CompiledStrategy::compile(target.clone())));
+                    }
+                    "cloudflare" => {
+                        cloudflare_strat =
+                            Some(Arc::new(CompiledStrategy::compile(target.clone())));
                     }
                     _ => {}
                 }
@@ -222,12 +269,16 @@ impl ActiveRuntime {
                 .is_some_and(|s| s.strategy.syndata_enabled)
             || discord_strat
                 .as_ref()
+                .is_some_and(|s| s.strategy.syndata_enabled)
+            || cloudflare_strat
+                .as_ref()
                 .is_some_and(|s| s.strategy.syndata_enabled);
 
         Self {
             default_strat: Arc::new(CompiledStrategy::compile(strategy)),
             youtube_strat,
             discord_strat,
+            cloudflare_strat,
             matcher,
             adblock,
             effective_quic_mode,
@@ -252,10 +303,14 @@ impl ActiveRuntime {
                 .discord_strat
                 .as_ref()
                 .is_some_and(|s| s.strategy.tcp_method.uses_tlsrec())
+            || self
+                .cloudflare_strat
+                .as_ref()
+                .is_some_and(|s| s.strategy.tcp_method.uses_tlsrec())
     }
 
     #[inline]
-    fn select_for_domain(&self, domain: &str) -> &CompiledStrategy {
+    fn select_for_domain(&self, domain: &str, dst_ip: IpAddr) -> &CompiledStrategy {
         if let Some(ref yt) = self.youtube_strat {
             if matches_any_suffix(domain, YOUTUBE_SUFFIXES) {
                 return yt;
@@ -264,6 +319,11 @@ impl ActiveRuntime {
         if let Some(ref dc) = self.discord_strat {
             if matches_any_suffix(domain, DISCORD_SUFFIXES) {
                 return dc;
+            }
+        }
+        if let Some(ref cf) = self.cloudflare_strat {
+            if matches_any_suffix(domain, CLOUDFLARE_SUFFIXES) || is_cloudflare_ip(dst_ip) {
+                return cf;
             }
         }
         &self.default_strat
@@ -859,8 +919,15 @@ impl EngineManager {
         let out_handle = match open_tcp_outbound() {
             Ok(h) => h,
             Err(first_err) => {
-                if first_err.contains("os error 2") || first_err.contains("не удается найти") {
+                let recoverable_svc_err = first_err.contains("os error 2")
+                    || first_err.contains("не удается найти")
+                    || first_err.contains("os error 1072")
+                    || first_err.contains("os error 1058")
+                    || first_err.contains("marked for deletion")
+                    || first_err.contains("помечена для удаления");
+                if recoverable_svc_err {
                     repair_stopped_windivert_service(true);
+                    std::thread::sleep(Duration::from_millis(250));
                     open_tcp_outbound()?
                 } else {
                     return Err(first_err);
@@ -1595,6 +1662,9 @@ fn format_route_summary(rt: &ActiveRuntime) -> String {
     if let Some(ref dc) = rt.discord_strat {
         parts.push(format!("Discord: {}", dc.strategy.name));
     }
+    if let Some(ref cf) = rt.cloudflare_strat {
+        parts.push(format!("Cloudflare: {}", cf.strategy.name));
+    }
     if parts.is_empty() {
         String::new()
     } else {
@@ -1814,6 +1884,11 @@ fn config_has_photon_include_cidrs(cfg: &AppConfig) -> bool {
     cfg.ip_rules
         .iter()
         .any(|r| r.enabled && r.list_kind == SiteListKind::Include)
+        || cfg.ip_groups.iter().any(|g| {
+            g.enabled
+                && g.list_kind == SiteListKind::Include
+                && g.subgroups.iter().any(|s| s.enabled)
+        })
         || cfg.site_groups.iter().any(|g| {
             g.enabled
                 && g.list_kind == SiteListKind::Include
@@ -1832,6 +1907,11 @@ pub fn config_has_include_cidrs(cfg: &AppConfig) -> bool {
     cfg.ip_rules
         .iter()
         .any(|r| r.enabled && r.list_kind == SiteListKind::Include)
+        || cfg.ip_groups.iter().any(|g| {
+            g.enabled
+                && g.list_kind == SiteListKind::Include
+                && g.subgroups.iter().any(|s| s.enabled)
+        })
         || cfg.site_groups.iter().any(|g| {
             g.enabled
                 && g.list_kind == SiteListKind::Include
@@ -2239,11 +2319,8 @@ fn build_udp_outbound_filter(plan: &DynamicFilterPlan, optimized_voice_guard: bo
         return None;
     }
 
-    // Omit `!impostor` on the UDP handle: third-party WFP antivirus/firewall suites (ESET,
-    // Kaspersky, AdGuard) inspect & re-inject >=1200B QUIC Initials on UDP/443, causing WFP to
-    // tag them `FWPS_PACKET_INJECTED_BY_OTHER` (`impostor = 1`). WinDivert already skips our own
-    // handle's injections (`FWPS_PACKET_INJECTED_BY_SELF`), and `is_own_quic_decoy` + per-flow
-    // cutoffs prevent any cross-driver re-injection loop.
+    // Omit `!impostor` on UDP so QUIC Initials re-injected by WFP filters are still handled;
+    // `is_own_quic_decoy` and per-flow cutoffs prevent cross-driver loops.
     Some(format!(
         "outbound and !loopback and udp and udp.DstPort != 53 and udp.PayloadLength > 0 and ({})",
         udp_clauses.join(" or ")
@@ -2838,7 +2915,7 @@ fn outbound_tcp_loop(
                                             );
                                             desync_pq = should;
                                             if should {
-                                                chosen_strat = rt.select_for_domain(domain);
+                                                chosen_strat = rt.select_for_domain(domain, active_parsed.dst_ip);
                                             }
                                         }
 
@@ -3158,7 +3235,7 @@ fn outbound_tcp_loop(
                                                     handled = true;
                                                 } else if should {
                                                     let chosen_strat =
-                                                        rt.select_for_domain(domain);
+                                                        rt.select_for_domain(domain, active_parsed.dst_ip);
                                                     let (hops, mss) = lookup_hop_mss(
                                                         chosen_strat.uses_autottl,
                                                         active_parsed.dst_ip,
@@ -3720,7 +3797,7 @@ fn outbound_udp_loop(
                                         let count = udp_flow_counts.entry(flow_key).or_insert(0);
                                         let strat = matched_quic_sni
                                             .as_deref()
-                                            .map(|d| rt.select_for_domain(d))
+                                            .map(|d| rt.select_for_domain(d, parsed.dst_ip))
                                             .unwrap_or(&rt.default_strat);
                                         let cutoff = strat.strategy.udp_cutoff.max(1);
                                         if *count < cutoff && strat.strategy.udp_fake_enabled {

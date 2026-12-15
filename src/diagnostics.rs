@@ -268,7 +268,7 @@ fn classify_vpn_adapter(
 }
 
 #[cfg(windows)]
-fn inspect_windows_up_vpn_adapters() -> Vec<(String, &'static str)> {
+pub fn inspect_windows_up_vpn_adapters() -> Vec<(String, &'static str)> {
     use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
@@ -345,7 +345,7 @@ fn inspect_windows_up_vpn_adapters() -> Vec<(String, &'static str)> {
 }
 
 #[cfg(not(windows))]
-fn inspect_windows_up_vpn_adapters() -> Vec<(String, &'static str)> {
+pub fn inspect_windows_up_vpn_adapters() -> Vec<(String, &'static str)> {
     Vec::new()
 }
 
@@ -913,10 +913,16 @@ pub fn run_diagnostics(
         },
     });
 
+    let windivert_health = if engine_running {
+        WinDivertHealth::Healthy
+    } else {
+        inspect_windivert_health(driver.installed)
+    };
     let stray_service = windivert_service_active && !engine_running && !conflicts.is_empty();
+    let windivert_issue = stray_service || windivert_health != WinDivertHealth::Healthy;
     checks.push(DiagnosticCheck {
         id: "windivert_svc".into(),
-        status: if stray_service { "warn" } else { "ok" }.into(),
+        status: if windivert_issue { "warn" } else { "ok" }.into(),
         title: if en {
             "Driver Service"
         } else {
@@ -928,6 +934,20 @@ pub fn run_diagnostics(
                 "Active and in use by OpenWay."
             } else {
                 "Активна и используется OpenWay."
+            }
+            .into()
+        } else if windivert_health == WinDivertHealth::PendingDeleteBlocked {
+            if en {
+                "Driver service is stuck pending deletion (error 1072). Click \"Reset Driver\" or restart Windows."
+            } else {
+                "Служба драйвера зависла в состоянии удаления (ошибка 1072). Нажмите «Сброс драйвера» или перезагрузите ПК."
+            }
+            .into()
+        } else if windivert_health == WinDivertHealth::Disabled {
+            if en {
+                "Driver service is disabled in Windows (error 1058). Click \"Reset Driver\" to restore it."
+            } else {
+                "Служба драйвера отключена в Windows (ошибка 1058). Нажмите «Сброс драйвера» для восстановления."
             }
             .into()
         } else if stray_service {
@@ -1321,6 +1341,263 @@ pub fn is_windivert_service_running() -> bool {
     is_named_windows_service_running("WinDivert")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinDivertHealth {
+    Healthy,
+    PendingDeleteBlocked,
+    Disabled,
+}
+
+pub fn classify_windivert_health(
+    service_running: bool,
+    pending_delete_flag: bool,
+    start_disabled: bool,
+    live_open_err: Option<u32>,
+) -> WinDivertHealth {
+    if live_open_err == Some(0) {
+        return WinDivertHealth::Healthy;
+    }
+    if pending_delete_flag {
+        if matches!(live_open_err, Some(1072) | Some(2)) || (!service_running && live_open_err.is_some()) {
+            return WinDivertHealth::PendingDeleteBlocked;
+        }
+        if !service_running && live_open_err.is_none() {
+            return WinDivertHealth::PendingDeleteBlocked;
+        }
+    }
+    if start_disabled {
+        if live_open_err == Some(1058) || (!service_running && live_open_err != Some(0)) {
+            return WinDivertHealth::Disabled;
+        }
+    }
+    WinDivertHealth::Healthy
+}
+
+#[cfg(windows)]
+fn read_windivert_registry_flags() -> (bool, bool) {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_DWORD, REG_VALUE_TYPE,
+    };
+
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SYSTEM\CurrentControlSet\Services\WinDivert"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    }
+    .is_err()
+    {
+        return (false, false);
+    }
+
+    let read_dword = |name: windows::core::PCWSTR| -> Option<u32> {
+        let mut val: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let mut vtype = REG_VALUE_TYPE::default();
+        let ok = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name,
+                None,
+                Some(&mut vtype),
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut size),
+            )
+            .is_ok()
+        };
+        if ok && vtype == REG_DWORD {
+            Some(val)
+        } else {
+            None
+        }
+    };
+
+    let pending_delete = read_dword(w!("DeleteFlag")).is_some_and(|v| v != 0);
+    let start_disabled = read_dword(w!("Start")).is_some_and(|v| v == 4);
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+
+    (pending_delete, start_disabled)
+}
+
+#[cfg(windows)]
+fn parse_os_error_code(err: &str) -> Option<u32> {
+    let idx = err.find("os error ")?;
+    let rest = &err[idx + 9..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+#[cfg(windows)]
+fn probe_windivert_minimal_open_error() -> Option<u32> {
+    use crate::driver::get_driver_dll_path;
+    use crate::engine::windivert_ffi::{
+        WinDivertApi, WINDIVERT_FLAG_SNIFF, WINDIVERT_LAYER_NETWORK,
+    };
+
+    let dll_path = get_driver_dll_path();
+    let api = WinDivertApi::load(&dll_path).ok()?;
+    match api.open_handle("false", WINDIVERT_LAYER_NETWORK, 0, WINDIVERT_FLAG_SNIFF) {
+        Ok(h) => {
+            api.close_handle(h);
+            Some(0)
+        }
+        Err(err) => Some(parse_os_error_code(&err).unwrap_or(1)),
+    }
+}
+
+#[cfg(windows)]
+pub fn inspect_windivert_health(driver_installed: bool) -> WinDivertHealth {
+    let (pending_delete, start_disabled) = read_windivert_registry_flags();
+    if !pending_delete && !start_disabled {
+        return WinDivertHealth::Healthy;
+    }
+    let running = is_windivert_service_running();
+    let live_err = if driver_installed && is_process_elevated() {
+        probe_windivert_minimal_open_error()
+    } else {
+        None
+    };
+    classify_windivert_health(running, pending_delete, start_disabled, live_err)
+}
+
+#[cfg(not(windows))]
+pub fn inspect_windivert_health(_driver_installed: bool) -> WinDivertHealth {
+    WinDivertHealth::Healthy
+}
+
+pub fn redact_sensitive_text(input: &str) -> String {
+    let redacted_paths = redact_windows_user_paths(input);
+    redact_explicit_client_ips(&redacted_paths)
+}
+
+fn redact_windows_user_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let is_drive_users = i + 8 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
+            && (i + 8 < bytes.len() && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/'))
+            && (i == 0
+                || !bytes[i - 1].is_ascii_alphanumeric());
+
+        if is_drive_users {
+            let sep = bytes[i + 2] as char;
+            let name_start = i + 9;
+            let mut name_end = name_start;
+            while name_end < bytes.len() {
+                let b = bytes[name_end];
+                if matches!(b, b'\\' | b'/' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b'>' | b'|') {
+                    break;
+                }
+                name_end += 1;
+            }
+            if name_end > name_start {
+                let user_seg = &input[name_start..name_end];
+                let is_public_or_default = user_seg.eq_ignore_ascii_case("Public")
+                    || user_seg.eq_ignore_ascii_case("Default")
+                    || user_seg.eq_ignore_ascii_case("All Users");
+                if !is_public_or_default {
+                    out.push_str("%USERPROFILE%");
+                    if name_end < bytes.len() && (bytes[name_end] == b'\\' || bytes[name_end] == b'/') {
+                        out.push(sep);
+                        i = name_end + 1;
+                    } else {
+                        i = name_end;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn is_private_or_special_v4(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64)
+}
+
+fn redact_explicit_client_ips(input: &str) -> String {
+    const PREFIXES: &[&str] = &["client_ip=", "public_ip=", "my_ip=", "ip="];
+    let mut out = String::with_capacity(input.len());
+
+    for (line_idx, line) in input.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let lower = line.to_ascii_lowercase();
+        let mut cursor = 0usize;
+        while cursor < line.len() {
+            let mut matched_prefix: Option<(usize, usize)> = None;
+            for &pref in PREFIXES {
+                if let Some(pos) = lower[cursor..].find(pref) {
+                    let abs = cursor + pos;
+                    let boundary_ok = abs == 0
+                        || !line.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                            && line.as_bytes()[abs - 1] != b'_';
+                    if boundary_ok {
+                        match matched_prefix {
+                            None => matched_prefix = Some((abs, pref.len())),
+                            Some((best_pos, _)) if abs < best_pos => {
+                                matched_prefix = Some((abs, pref.len()))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let Some((pref_pos, pref_len)) = matched_prefix else {
+                out.push_str(&line[cursor..]);
+                break;
+            };
+            let val_start = pref_pos + pref_len;
+            out.push_str(&line[cursor..val_start]);
+            let val_end = line[val_start..]
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .map(|rel| val_start + rel)
+                .unwrap_or(line.len());
+            let token = &line[val_start..val_end];
+            if let Ok(ip) = token.parse::<Ipv4Addr>() {
+                if !is_private_or_special_v4(ip) {
+                    out.push_str("<redacted-ip>");
+                } else {
+                    out.push_str(token);
+                }
+            } else {
+                out.push_str(token);
+            }
+            cursor = val_end;
+        }
+    }
+
+    out
+}
+
 #[cfg(windows)]
 fn is_windows_doh_configured_registry() -> bool {
     use windows::core::{w, PCWSTR};
@@ -1542,10 +1819,14 @@ pub fn repair_stopped_windivert_service(force_stop: bool) {
 
     if !is_windivert_service_running() {
         let _ = Command::new("sc")
+            .args(["config", "WinDivert", "start=", "demand"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = Command::new("sc")
             .args(["delete", "WinDivert"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(160));
     }
 }
 
@@ -1721,5 +2002,51 @@ mod tests {
 
         blob[8..12].copy_from_slice(&0x01u32.to_le_bytes());
         assert_eq!(parse_winhttp_proxy_blob(&blob), None);
+    }
+
+    #[test]
+    fn windivert_health_treats_live_marked_for_delete_as_healthy() {
+        assert_eq!(
+            classify_windivert_health(true, true, false, Some(0)),
+            WinDivertHealth::Healthy
+        );
+        assert_eq!(
+            classify_windivert_health(true, true, true, Some(0)),
+            WinDivertHealth::Healthy
+        );
+        assert_eq!(
+            classify_windivert_health(false, true, false, Some(1072)),
+            WinDivertHealth::PendingDeleteBlocked
+        );
+        assert_eq!(
+            classify_windivert_health(false, true, false, Some(2)),
+            WinDivertHealth::PendingDeleteBlocked
+        );
+        assert_eq!(
+            classify_windivert_health(false, false, true, Some(1058)),
+            WinDivertHealth::Disabled
+        );
+        assert_eq!(
+            classify_windivert_health(false, false, false, None),
+            WinDivertHealth::Healthy
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_text_masks_windows_user_paths_and_client_ip() {
+        let raw = "Path: C:\\Users\\Пользователь\\AppData\\Roaming\\FoidyOpenWay\\config.json\n\
+                   Alt: D:/Users/Ivan/Desktop/report.txt\n\
+                   Public: C:\\Users\\Public\\Documents\\test.txt\n\
+                   Trace: ip=91.108.4.55 local ip=192.168.1.10\n\
+                   Activity: youtube.com -> 142.250.74.46:443";
+        let scrubbed = redact_sensitive_text(raw);
+        assert!(scrubbed.contains("%USERPROFILE%\\AppData\\Roaming\\FoidyOpenWay\\config.json"));
+        assert!(scrubbed.contains("%USERPROFILE%/Desktop/report.txt"));
+        assert!(scrubbed.contains("C:\\Users\\Public\\Documents\\test.txt"));
+        assert!(scrubbed.contains("ip=<redacted-ip>"));
+        assert!(scrubbed.contains("local ip=192.168.1.10"));
+        assert!(scrubbed.contains("142.250.74.46:443"));
+        assert!(!scrubbed.contains("Пользователь"));
+        assert!(!scrubbed.contains("Ivan"));
     }
 }

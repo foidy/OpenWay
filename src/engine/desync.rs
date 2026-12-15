@@ -2,12 +2,13 @@ use crate::config::{FoolingMode, StrategyProfile, TcpDesyncMethod};
 #[cfg(test)]
 use crate::engine::hop_cache::observed_ttl_to_hops;
 use crate::engine::packet::{
-    build_tcp_segment_into, build_udp_packet_into, packet_has_tcp_timestamp, ParsedPacket,
-    TcpSegmentOpts, TransportKind,
+    build_tcp_segment_into, build_tcp_segment_with_urg_into, build_udp_packet_into,
+    packet_has_tcp_timestamp, ParsedPacket, TcpSegmentOpts, TransportKind,
 };
 use crate::engine::proto::{
     build_fake_discord_voice_udp, build_fake_http_request, build_fake_quic_initial,
-    build_fake_tls_client_hello, fill_fake_tls_with_dupsid, HttpRequestInfo, TlsClientHelloInfo,
+    build_fake_stun_request, build_fake_tls_client_hello, fill_cloned_tls_client_hello,
+    fill_fake_tls_with_dupsid, HttpRequestInfo, TlsClientHelloInfo,
 };
 
 const DECOY_CACHE_LINE: usize = 64;
@@ -32,6 +33,7 @@ pub struct PrebuiltFakes {
     http_request: SlabSlice,
     quic_initial: SlabSlice,
     discord_voice: SlabSlice,
+    stun_request: SlabSlice,
 }
 
 impl PrebuiltFakes {
@@ -40,6 +42,7 @@ impl PrebuiltFakes {
         let http = build_fake_http_request(&strategy.fake_sni);
         let quic = build_fake_quic_initial();
         let discord = build_fake_discord_voice_udp();
+        let stun = build_fake_stun_request();
 
         let mut slab = Box::new(AlignedDecoySlab {
             bytes: [0u8; DECOY_SLAB_BYTES],
@@ -63,6 +66,7 @@ impl PrebuiltFakes {
         let http_request = pack(&http);
         let quic_initial = pack(&quic);
         let discord_voice = pack(&discord);
+        let stun_request = pack(&stun);
 
         Self {
             slab: std::sync::Arc::from(slab),
@@ -70,6 +74,7 @@ impl PrebuiltFakes {
             http_request,
             quic_initial,
             discord_voice,
+            stun_request,
         }
     }
 
@@ -91,6 +96,11 @@ impl PrebuiltFakes {
     #[inline]
     pub fn discord_voice(&self) -> &[u8] {
         &self.slab.bytes[self.discord_voice.offset..self.discord_voice.offset + self.discord_voice.len]
+    }
+
+    #[inline]
+    pub fn stun_request(&self) -> &[u8] {
+        &self.slab.bytes[self.stun_request.offset..self.stun_request.offset + self.stun_request.len]
     }
 }
 
@@ -332,6 +342,7 @@ struct ResolvedFakeFooling {
     seq_delta: i32,
     ack_delta: i32,
     ttl_override: Option<u8>,
+    clear_ack: bool,
     add_md5sig: bool,
     bad_ts: bool,
     bad_checksum: bool,
@@ -349,13 +360,12 @@ fn resolve_fake_fooling(
     let use_badack = strategy.fooling.contains(&FoolingMode::BadAck);
     let use_badts_req = strategy.fooling.contains(&FoolingMode::BadTs);
     let use_md5sig = strategy.fooling.contains(&FoolingMode::Md5Sig);
+    let use_datanoack = strategy.fooling.contains(&FoolingMode::DataNoAck);
     let use_autottl = strategy.fooling.contains(&FoolingMode::AutoTtl);
     let use_lowttl = strategy.fooling.contains(&FoolingMode::LowTtl);
 
     let pkt_has_ts = packet_has_tcp_timestamp(orig_packet, parsed);
     let mut has_ts = use_badts_req && pkt_has_ts;
-    // If BadTs was requested but this specific socket didn't negotiate TCP Timestamps,
-    // safely fall back to BadSeq + BadAck so the decoy never corrupts a non-TS stream.
     let badts_fallback = use_badts_req && !has_ts;
     let mut effective_badseq = use_badseq || badts_fallback;
     let mut effective_badack = use_badack || badts_fallback;
@@ -373,8 +383,6 @@ fn resolve_fake_fooling(
                     )
                 }
                 Some(_) => {
-                    // Destination server is at or closer than calibrated TSPU floor:
-                    // never send a TTL decoy that would reach the server.
                     autottl_unsafe_for_close_host = true;
                     None
                 }
@@ -397,20 +405,24 @@ fn resolve_fake_fooling(
         }
     } else if use_lowttl {
         Some(strategy.fake_ttl.clamp(1, 16))
-    } else if !use_badsum && !effective_badseq && !effective_badack && !use_md5sig && !has_ts {
+    } else if !use_badsum
+        && !effective_badseq
+        && !effective_badack
+        && !use_md5sig
+        && !use_datanoack
+        && !has_ts
+    {
         Some(strategy.fake_ttl.clamp(3, 12))
     } else {
         None
     };
 
-    // If AutoTTL refused to send a TTL >= hops decoy on a nearby server (e.g. ISP GGC node),
-    // safely substitute PAWS BadTs (if negotiated) or BadSeq+BadAck so DPI is still fooled
-    // without risking decoy acceptance at the destination server.
     if autottl_unsafe_for_close_host
         && !use_badsum
         && !effective_badseq
         && !effective_badack
         && !use_md5sig
+        && !use_datanoack
         && !has_ts
     {
         if pkt_has_ts {
@@ -435,6 +447,7 @@ fn resolve_fake_fooling(
         seq_delta,
         ack_delta: if effective_badack { -660_000 } else { 0 },
         ttl_override: fake_ttl,
+        clear_ack: use_datanoack,
         add_md5sig: use_md5sig,
         bad_ts: has_ts,
         bad_checksum: use_badsum,
@@ -451,10 +464,44 @@ fn emit_tcp_fakes(
     fakes: &PrebuiltFakes,
     is_tls: bool,
     observed_hops: Option<u8>,
+    max_seg: usize,
     id_counter: &mut u16,
     arena: &mut DesyncArena,
 ) {
     let fool = resolve_fake_fooling(orig_packet, parsed, strategy, observed_hops);
+
+    if strategy.send_precursor_stun && is_tls {
+        let stun_payload = fakes.stun_request();
+        let stun_reps = strategy.fake_repeats.clamp(1, 2);
+        for _ in 0..stun_reps {
+            let off = arena.wire_buf.len();
+            if let Some(len) = build_tcp_segment_into(
+                orig_packet,
+                parsed,
+                stun_payload,
+                TcpSegmentOpts {
+                    seq_delta: fool.seq_delta,
+                    ack_delta: fool.ack_delta,
+                    ip_id_delta: *id_counter,
+                    ip_id_zero: fool.ip_id_zero,
+                    ttl_override: fool.ttl_override,
+                    clear_psh: false,
+                    clear_ack: fool.clear_ack,
+                    add_md5sig: fool.add_md5sig,
+                    bad_ts: fool.bad_ts,
+                    bad_checksum: fool.bad_checksum,
+                },
+                &mut arena.wire_buf,
+            ) {
+                *id_counter = id_counter.wrapping_add(1);
+                arena.entries.push(ArenaEntry {
+                    offset: off,
+                    len,
+                    keep_bad_checksum: fool.bad_checksum,
+                });
+            }
+        }
+    }
 
     if strategy.send_precursor_zero && is_tls {
         const ZERO4: [u8; 4] = [0, 0, 0, 0];
@@ -472,6 +519,7 @@ fn emit_tcp_fakes(
                     ip_id_zero: fool.ip_id_zero,
                     ttl_override: fool.ttl_override,
                     clear_psh: false,
+                    clear_ack: fool.clear_ack,
                     add_md5sig: fool.add_md5sig,
                     bad_ts: fool.bad_ts,
                     bad_checksum: fool.bad_checksum,
@@ -488,12 +536,22 @@ fn emit_tcp_fakes(
         }
     }
 
-    let use_dupsid = is_tls && strategy.dupsid;
+    let salt = match parsed.transport {
+        TransportKind::Tcp { seq, ack, .. } => seq ^ ack.rotate_left(3),
+        _ => 0x51A7_C0DE,
+    };
+    let use_cloned_ch = is_tls
+        && strategy.clone_client_hello
+        && fill_cloned_tls_client_hello(
+            orig_payload,
+            &strategy.fake_sni,
+            salt,
+            strategy.dupsid,
+            &mut arena.scratch_fake,
+        )
+        && arena.scratch_fake.len() <= max_seg;
+    let use_dupsid = !use_cloned_ch && is_tls && strategy.dupsid;
     if use_dupsid {
-        let salt = match parsed.transport {
-            TransportKind::Tcp { seq, ack, .. } => seq ^ ack.rotate_left(3),
-            _ => 0x51A7_C0DE,
-        };
         fill_fake_tls_with_dupsid(
             fakes.tls_client_hello(),
             orig_payload,
@@ -504,7 +562,7 @@ fn emit_tcp_fakes(
 
     let repeats = strategy.fake_repeats.min(10);
     for _ in 0..repeats {
-        let fake_payload: &[u8] = if use_dupsid {
+        let fake_payload: &[u8] = if use_cloned_ch || use_dupsid {
             &arena.scratch_fake
         } else if is_tls {
             fakes.tls_client_hello()
@@ -523,6 +581,7 @@ fn emit_tcp_fakes(
                 ip_id_zero: fool.ip_id_zero,
                 ttl_override: fool.ttl_override,
                 clear_psh: false,
+                clear_ack: fool.clear_ack,
                 add_md5sig: fool.add_md5sig,
                 bad_ts: fool.bad_ts,
                 bad_checksum: fool.bad_checksum,
@@ -660,7 +719,10 @@ fn apply_tcp_desync_inner(
     let mut id_counter: u16 = 1;
 
     if allow_tlsrec
-        && strategy.tcp_method.uses_tlsrec()
+        && matches!(
+            strategy.tcp_method,
+            TcpDesyncMethod::TlsRecSplit | TcpDesyncMethod::FakeTlsRecSplit
+        )
         && is_tls
         && orig_payload.len() >= 43
         && orig_payload[0] == 0x16
@@ -695,6 +757,7 @@ fn apply_tcp_desync_inner(
                     fakes,
                     true,
                     observed_hops,
+                    max_seg,
                     &mut id_counter,
                     arena,
                 );
@@ -756,6 +819,7 @@ fn apply_tcp_desync_inner(
                         ip_id_zero: strategy.ip_id_zero,
                         ttl_override: None,
                         clear_psh: !is_last,
+                        clear_ack: false,
                         add_md5sig: false,
                         bad_ts: false,
                         bad_checksum: false,
@@ -780,6 +844,92 @@ fn apply_tcp_desync_inner(
                 }),
             });
         }
+    }
+
+    if allow_tlsrec && strategy.tcp_method == TcpDesyncMethod::OobSplit && orig_payload.len() >= 12 {
+        let TransportKind::Tcp { seq: orig_seq, .. } = parsed.transport else {
+            return None;
+        };
+        let oob_cut = strategy
+            .split_positions
+            .iter()
+            .filter_map(|tok| resolve_position(tok, orig_payload.len(), tls_info, http_info))
+            .find(|&p| p >= 1 && p < orig_payload.len())
+            .or_else(|| {
+                tls_info
+                    .map(|t| t.midsld_offset)
+                    .filter(|&p| p >= 1 && p < orig_payload.len())
+            })
+            .unwrap_or((orig_payload.len() / 2).max(1));
+
+        arena.scratch_payload.clear();
+        arena.scratch_payload.reserve(orig_payload.len() + 1);
+        arena.scratch_payload.extend_from_slice(&orig_payload[..oob_cut]);
+        arena.scratch_payload.push(0x00);
+        arena.scratch_payload.extend_from_slice(&orig_payload[oob_cut..]);
+
+        let part1_end = oob_cut + 1;
+        let total_wire_len = arena.scratch_payload.len();
+        arena.scratch_slices.clear();
+        let mut cursor = 0usize;
+        while cursor < part1_end {
+            let end = (cursor + max_seg).min(part1_end);
+            arena.scratch_slices.push((cursor, end));
+            cursor = end;
+        }
+        cursor = part1_end;
+        while cursor < total_wire_len {
+            let end = (cursor + max_seg).min(total_wire_len);
+            arena.scratch_slices.push((cursor, end));
+            cursor = end;
+        }
+
+        let total_slices = arena.scratch_slices.len();
+        for idx in 0..total_slices {
+            let (s, e) = arena.scratch_slices[idx];
+            let is_last = idx + 1 == total_slices;
+            let urg_ptr = if s <= oob_cut && oob_cut < e {
+                Some((oob_cut - s + 1) as u16)
+            } else {
+                None
+            };
+            let off = arena.wire_buf.len();
+            let seg_len = build_tcp_segment_with_urg_into(
+                orig_packet,
+                parsed,
+                &arena.scratch_payload[s..e],
+                TcpSegmentOpts {
+                    seq_delta: s as i32,
+                    ack_delta: 0,
+                    ip_id_delta: id_counter,
+                    ip_id_zero: strategy.ip_id_zero,
+                    ttl_override: None,
+                    clear_psh: !is_last,
+                    clear_ack: false,
+                    add_md5sig: false,
+                    bad_ts: false,
+                    bad_checksum: false,
+                },
+                urg_ptr,
+                &mut arena.wire_buf,
+            )?;
+            id_counter = id_counter.wrapping_add(1);
+            arena.entries.push(ArenaEntry {
+                offset: off,
+                len: seg_len,
+                keep_bad_checksum: false,
+            });
+        }
+
+        return Some(DesyncOutcome {
+            #[cfg(test)]
+            packet_count: arena.entries.len(),
+            tlsrec_shift: Some(TlsRecShift {
+                insert_seq: orig_seq.wrapping_add(oob_cut as u32),
+                ch_end_orig: orig_seq.wrapping_add(orig_payload.len() as u32),
+                delta: 1,
+            }),
+        });
     }
 
     let use_mixed_http = if let Some(http) = http_info {
@@ -808,6 +958,7 @@ fn apply_tcp_desync_inner(
                 fakes,
                 is_tls,
                 observed_hops,
+                max_seg,
                 &mut id_counter,
                 arena,
             );
@@ -833,6 +984,7 @@ fn apply_tcp_desync_inner(
                     ip_id_zero: strategy.ip_id_zero,
                     ttl_override: None,
                     clear_psh: !is_last,
+                    clear_ack: false,
                     add_md5sig: false,
                     bad_ts: false,
                     bad_checksum: false,
@@ -885,6 +1037,7 @@ fn apply_tcp_desync_inner(
                             ip_id_zero: fool.ip_id_zero,
                             ttl_override: fool.ttl_override,
                             clear_psh: false,
+                            clear_ack: fool.clear_ack,
                             add_md5sig: fool.add_md5sig,
                             bad_ts: fool.bad_ts,
                             bad_checksum: fool.bad_checksum,
@@ -930,6 +1083,7 @@ fn apply_tcp_desync_inner(
                             ip_id_zero: strategy.ip_id_zero,
                             ttl_override: None,
                             clear_psh: true,
+                            clear_ack: false,
                             add_md5sig: false,
                             bad_ts: false,
                             bad_checksum: false,
@@ -959,6 +1113,7 @@ fn apply_tcp_desync_inner(
                                 ip_id_zero: fool.ip_id_zero,
                                 ttl_override: fool.ttl_override,
                                 clear_psh: true,
+                                clear_ack: fool.clear_ack,
                                 add_md5sig: fool.add_md5sig,
                                 bad_ts: fool.bad_ts,
                                 bad_checksum: fool.bad_checksum,
@@ -1002,6 +1157,7 @@ fn apply_tcp_desync_inner(
                             ip_id_zero: strategy.ip_id_zero,
                             ttl_override: None,
                             clear_psh: !is_last,
+                            clear_ack: false,
                             add_md5sig: false,
                             bad_ts: false,
                             bad_checksum: false,
@@ -1030,6 +1186,7 @@ fn apply_tcp_desync_inner(
                                 ip_id_zero: fool.ip_id_zero,
                                 ttl_override: fool.ttl_override,
                                 clear_psh: true,
+                                clear_ack: fool.clear_ack,
                                 add_md5sig: fool.add_md5sig,
                                 bad_ts: fool.bad_ts,
                                 bad_checksum: fool.bad_checksum,
@@ -1067,6 +1224,7 @@ fn apply_tcp_desync_inner(
                             ip_id_zero: strategy.ip_id_zero,
                             ttl_override: None,
                             clear_psh: !is_last,
+                            clear_ack: false,
                             add_md5sig: false,
                             bad_ts: false,
                             bad_checksum: false,
@@ -1201,12 +1359,58 @@ fn apply_tcp_desync_inner(
             fakes,
             is_tls,
             observed_hops,
+            max_seg,
             &mut id_counter,
             arena,
         );
     }
 
     let total_slices = arena.scratch_slices.len();
+
+    if strategy.tcpseg_repeats > 0 && total_slices > 0 {
+        let (s0, e0) = arena.scratch_slices[0];
+        if s0 == 0 && e0 > 0 {
+            let working_ref: &[u8] = if use_mixed_http {
+                &arena.scratch_payload
+            } else {
+                orig_payload
+            };
+            let prefix_end = e0.min(64);
+            let prefix = &working_ref[0..prefix_end];
+            let seg_reps = strategy.tcpseg_repeats.min(16);
+            for k in 0..seg_reps {
+                let off = arena.wire_buf.len();
+                let rnd_id = id_counter
+                    .wrapping_add((k as u16).wrapping_mul(73))
+                    .wrapping_add(17);
+                if let Some(len) = build_tcp_segment_into(
+                    orig_packet,
+                    parsed,
+                    prefix,
+                    TcpSegmentOpts {
+                        seq_delta: 0,
+                        ack_delta: 0,
+                        ip_id_delta: rnd_id,
+                        ip_id_zero: false,
+                        ttl_override: None,
+                        clear_psh: true,
+                        clear_ack: false,
+                        add_md5sig: false,
+                        bad_ts: false,
+                        bad_checksum: false,
+                    },
+                    &mut arena.wire_buf,
+                ) {
+                    id_counter = id_counter.wrapping_add(1);
+                    arena.entries.push(ArenaEntry {
+                        offset: off,
+                        len,
+                        keep_bad_checksum: false,
+                    });
+                }
+            }
+        }
+    }
 
     if is_seqovl && total_slices >= 2 && allow_fakes && arena.scratch_slices[0].0 == 0 {
         // True RFC 793 / RFC 9293 Section 3.10.7.4 negative-SEQ overlap (`seqovl`):
@@ -1261,6 +1465,7 @@ fn apply_tcp_desync_inner(
                     ip_id_zero: strategy.ip_id_zero,
                     ttl_override: None,
                     clear_psh: true,
+                    clear_ack: false,
                     add_md5sig: false,
                     bad_ts: false,
                     bad_checksum: false,
@@ -1286,6 +1491,7 @@ fn apply_tcp_desync_inner(
                     ip_id_zero: strategy.ip_id_zero,
                     ttl_override: None,
                     clear_psh: true,
+                    clear_ack: false,
                     add_md5sig: false,
                     bad_ts: false,
                     bad_checksum: false,
@@ -1316,6 +1522,7 @@ fn apply_tcp_desync_inner(
                     ip_id_zero: strategy.ip_id_zero,
                     ttl_override: None,
                     clear_psh: !is_last,
+                    clear_ack: false,
                     add_md5sig: false,
                     bad_ts: false,
                     bad_checksum: false,
@@ -1377,6 +1584,7 @@ fn apply_tcp_desync_inner(
                             ip_id_zero: strategy.ip_id_zero,
                             ttl_override: None,
                             clear_psh: !keep_psh,
+                            clear_ack: false,
                             add_md5sig: false,
                             bad_ts: false,
                             bad_checksum: false,
@@ -1395,6 +1603,7 @@ fn apply_tcp_desync_inner(
                             ip_id_zero: strategy.ip_id_zero,
                             ttl_override: None,
                             clear_psh: !keep_psh,
+                            clear_ack: false,
                             add_md5sig: false,
                             bad_ts: false,
                             bad_checksum: false,
@@ -1414,6 +1623,7 @@ fn apply_tcp_desync_inner(
                         ip_id_zero: strategy.ip_id_zero,
                         ttl_override: None,
                         clear_psh: !keep_psh,
+                        clear_ack: false,
                         add_md5sig: false,
                         bad_ts: false,
                         bad_checksum: false,
@@ -1465,6 +1675,7 @@ fn apply_tcp_desync_inner(
                         ip_id_zero: fool.ip_id_zero,
                         ttl_override: fool.ttl_override,
                         clear_psh: !keep_psh,
+                        clear_ack: fool.clear_ack,
                         add_md5sig: fool.add_md5sig,
                         bad_ts: fool.bad_ts,
                         bad_checksum: fool.bad_checksum,
@@ -1537,6 +1748,7 @@ fn apply_tcp_desync_inner(
                             ip_id_zero: strategy.ip_id_zero,
                             ttl_override: None,
                             clear_psh: !keep_psh,
+                            clear_ack: false,
                             add_md5sig: false,
                             bad_ts: false,
                             bad_checksum: false,
@@ -1555,6 +1767,7 @@ fn apply_tcp_desync_inner(
                             ip_id_zero: strategy.ip_id_zero,
                             ttl_override: None,
                             clear_psh: !keep_psh,
+                            clear_ack: false,
                             add_md5sig: false,
                             bad_ts: false,
                             bad_checksum: false,
@@ -1574,6 +1787,7 @@ fn apply_tcp_desync_inner(
                         ip_id_zero: strategy.ip_id_zero,
                         ttl_override: None,
                         clear_psh: !keep_psh,
+                        clear_ack: false,
                         add_md5sig: false,
                         bad_ts: false,
                         bad_checksum: false,
@@ -1606,6 +1820,7 @@ fn apply_tcp_desync_inner(
                         ip_id_zero: fool.ip_id_zero,
                         ttl_override: fool.ttl_override,
                         clear_psh: !keep_psh,
+                        clear_ack: fool.clear_ack,
                         add_md5sig: fool.add_md5sig,
                         bad_ts: fool.bad_ts,
                         bad_checksum: fool.bad_checksum,
@@ -1622,9 +1837,60 @@ fn apply_tcp_desync_inner(
             }
         }
     } else {
+        let stutter_fool = if strategy.fake_stutter && allow_fakes {
+            Some(resolve_fake_fooling(
+                orig_packet,
+                parsed,
+                strategy,
+                observed_hops,
+            ))
+        } else {
+            None
+        };
+        let stutter_seed = match parsed.transport {
+            TransportKind::Tcp { seq, ack, .. } => seq ^ ack,
+            _ => 0x1357_9BDF,
+        };
         for idx in 0..total_slices {
             let (s, e) = arena.scratch_slices[idx];
             let is_last_logical = idx + 1 == total_slices;
+            let real_first = ((stutter_seed.wrapping_add(idx as u32)) & 1) == 0;
+
+            if !real_first {
+                if let Some(fool) = stutter_fool {
+                    let p = if use_mixed_http {
+                        &arena.scratch_payload[s..e]
+                    } else {
+                        &orig_payload[s..e]
+                    };
+                    let off = arena.wire_buf.len();
+                    if let Some(len) = build_tcp_segment_into(
+                        orig_packet,
+                        parsed,
+                        p,
+                        TcpSegmentOpts {
+                            seq_delta: (s as i32).wrapping_add(fool.seq_delta),
+                            ack_delta: fool.ack_delta,
+                            ip_id_delta: id_counter,
+                            ip_id_zero: fool.ip_id_zero,
+                            ttl_override: fool.ttl_override,
+                            clear_psh: !is_last_logical,
+                            clear_ack: fool.clear_ack,
+                            add_md5sig: fool.add_md5sig,
+                            bad_ts: fool.bad_ts,
+                            bad_checksum: fool.bad_checksum,
+                        },
+                        &mut arena.wire_buf,
+                    ) {
+                        id_counter = id_counter.wrapping_add(1);
+                        arena.entries.push(ArenaEntry {
+                            offset: off,
+                            len,
+                            keep_bad_checksum: fool.bad_checksum,
+                        });
+                    }
+                }
+            }
             let p = if use_mixed_http {
                 &arena.scratch_payload[s..e]
             } else {
@@ -1642,6 +1908,7 @@ fn apply_tcp_desync_inner(
                     ip_id_zero: strategy.ip_id_zero,
                     ttl_override: None,
                     clear_psh: !is_last_logical,
+                    clear_ack: false,
                     add_md5sig: false,
                     bad_ts: false,
                     bad_checksum: false,
@@ -1654,6 +1921,41 @@ fn apply_tcp_desync_inner(
                 len,
                 keep_bad_checksum: false,
             });
+            if real_first {
+                if let Some(fool) = stutter_fool {
+                    let p = if use_mixed_http {
+                        &arena.scratch_payload[s..e]
+                    } else {
+                        &orig_payload[s..e]
+                    };
+                    let off = arena.wire_buf.len();
+                    if let Some(len) = build_tcp_segment_into(
+                        orig_packet,
+                        parsed,
+                        p,
+                        TcpSegmentOpts {
+                            seq_delta: (s as i32).wrapping_add(fool.seq_delta),
+                            ack_delta: fool.ack_delta,
+                            ip_id_delta: id_counter,
+                            ip_id_zero: fool.ip_id_zero,
+                            ttl_override: fool.ttl_override,
+                            clear_psh: !is_last_logical,
+                            clear_ack: fool.clear_ack,
+                            add_md5sig: fool.add_md5sig,
+                            bad_ts: fool.bad_ts,
+                            bad_checksum: fool.bad_checksum,
+                        },
+                        &mut arena.wire_buf,
+                    ) {
+                        id_counter = id_counter.wrapping_add(1);
+                        arena.entries.push(ArenaEntry {
+                            offset: off,
+                            len,
+                            keep_bad_checksum: fool.bad_checksum,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1872,6 +2174,7 @@ pub fn apply_tcp_syndata_into(
             ip_id_zero: strategy.ip_id_zero,
             ttl_override: None,
             clear_psh: true,
+            clear_ack: false,
             add_md5sig: false,
             bad_ts: false,
             bad_checksum: false,
@@ -3198,5 +3501,213 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn datanoack_and_stun_precursor_emit_expected_decoys_without_corrupting_real_segments() {
+        let ch = build_fake_tls_client_hello("discord.com");
+        let pkt = make_ipv4_tcp_ts_pkt(20_000, 30_000, &ch);
+        let parsed = parse_packet(&pkt).unwrap();
+        let tls = parse_tls_client_hello(&ch).unwrap();
+
+        let mut strat = default_strategies()
+            .into_iter()
+            .find(|s| s.id == "ow-fakedsplit-tcp")
+            .unwrap();
+        strat.tcp_method = TcpDesyncMethod::FakeMultiSplit;
+        strat.split_positions = vec!["1".to_string(), "host+1".to_string()];
+        strat.fooling = vec![FoolingMode::DataNoAck];
+        strat.fake_repeats = 3;
+        strat.send_precursor_stun = true;
+
+        let fakes = PrebuiltFakes::from_strategy(&strat);
+        let mut arena = DesyncArena::new();
+        let out = apply_tcp_desync_into(
+            &pkt,
+            &parsed,
+            &strat,
+            &fakes,
+            Some(&tls),
+            None,
+            Some(8),
+            None,
+            true,
+            false,
+            &mut arena,
+        )
+        .expect("desync outcome");
+
+        assert_eq!(out.packet_count, 2 + 3 + 3);
+        let mut stun_seen = 0usize;
+        let mut real_bytes = Vec::new();
+        for &entry in &arena.entries {
+            let slice = arena.packet_slice(entry);
+            let sp = parse_packet(slice).unwrap();
+            let TransportKind::Tcp { flags, .. } = sp.transport else {
+                panic!("tcp expected");
+            };
+            let pl = &slice[sp.payload_offset..sp.payload_offset + sp.payload_len];
+            if (flags & TCP_FLAG_ACK) == 0 {
+                if pl.len() == 100 && pl[4..8] == [0x21, 0x12, 0xA4, 0x42] {
+                    stun_seen += 1;
+                }
+            } else {
+                real_bytes.extend_from_slice(pl);
+            }
+        }
+        assert_eq!(stun_seen, 2);
+        assert_eq!(real_bytes, ch);
+    }
+
+    #[test]
+    fn cloned_client_hello_fake_swaps_sni_and_preserves_valid_tls() {
+        let orig = build_fake_tls_client_hello("www.youtube.com");
+        let mut cloned_short = Vec::new();
+        assert!(fill_cloned_tls_client_hello(
+            &orig,
+            "ya.ru",
+            0x1234_5678,
+            true,
+            &mut cloned_short,
+        ));
+        let info_short = crate::engine::proto::parse_tls_client_hello(&cloned_short).expect("valid short cloned CH");
+        assert_eq!(info_short.sni, "ya.ru");
+        assert_ne!(&cloned_short[11..43], &orig[11..43]);
+
+        let mut cloned_long = Vec::new();
+        assert!(fill_cloned_tls_client_hello(
+            &orig,
+            "static.yastatic.net",
+            0x8765_4321,
+            false,
+            &mut cloned_long,
+        ));
+        let info_long = crate::engine::proto::parse_tls_client_hello(&cloned_long).expect("valid long cloned CH");
+        assert_eq!(info_long.sni, "static.yastatic.net");
+    }
+
+    #[test]
+    fn fake_stutter_and_tcpseg_reassemble_cleanly() {
+        let ch = build_fake_tls_client_hello("www.youtube.com");
+        let tls = crate::engine::proto::parse_tls_client_hello(&ch).unwrap();
+        let pkt = make_ipv4_tcp_ts_pkt(100_000, 200_000, &ch);
+        let parsed = parse_packet(&pkt).unwrap();
+
+        let mut strat = default_strategies()
+            .into_iter()
+            .find(|s| s.id == "ow-multisplit")
+            .unwrap();
+        strat.split_positions = vec!["1".into(), "host".into(), "midsld".into(), "endhost-1".into()];
+        strat.fooling = vec![FoolingMode::DataNoAck];
+        strat.fake_stutter = true;
+        strat.tcpseg_repeats = 4;
+
+        let fakes = PrebuiltFakes::from_strategy(&strat);
+        let mut arena = DesyncArena::new();
+        let out = apply_tcp_desync_into(
+            &pkt,
+            &parsed,
+            &strat,
+            &fakes,
+            Some(&tls),
+            None,
+            Some(8),
+            Some(1340),
+            true,
+            false,
+            &mut arena,
+        )
+        .expect("desync outcome");
+        assert!(out.packet_count >= 4 + 5 * 2);
+
+        let mut reassembled = vec![0u8; ch.len()];
+        let mut covered = vec![false; ch.len()];
+        let mut stutter_fakes = 0usize;
+        for &entry in &arena.entries {
+            let slice = arena.packet_slice(entry);
+            let sp = parse_packet(slice).unwrap();
+            let TransportKind::Tcp { seq, flags, .. } = sp.transport else {
+                panic!("tcp");
+            };
+            if (flags & TCP_FLAG_ACK) == 0 {
+                stutter_fakes += 1;
+                continue;
+            }
+            let pl = &slice[sp.payload_offset..sp.payload_offset + sp.payload_len];
+            let rel = seq.wrapping_sub(100_000) as usize;
+            for (i, &b) in pl.iter().enumerate() {
+                reassembled[rel + i] = b;
+                covered[rel + i] = true;
+            }
+        }
+        assert!(stutter_fakes >= 5);
+        assert!(covered.iter().all(|&c| c));
+        assert_eq!(reassembled, ch);
+    }
+
+    #[test]
+    fn oob_split_inserts_single_urgent_byte_and_shifts_seq_by_one() {
+        let ch = build_fake_tls_client_hello("www.youtube.com");
+        let tls = crate::engine::proto::parse_tls_client_hello(&ch).unwrap();
+        let pkt = make_ipv4_tcp_ts_pkt(100_000, 200_000, &ch);
+        let parsed = parse_packet(&pkt).unwrap();
+
+        let strat = default_strategies()
+            .into_iter()
+            .find(|s| s.id == "ow-oob")
+            .expect("ow-oob strategy");
+        let fakes = PrebuiltFakes::from_strategy(&strat);
+        let mut arena = DesyncArena::new();
+        let out = apply_tcp_desync_into(
+            &pkt,
+            &parsed,
+            &strat,
+            &fakes,
+            Some(&tls),
+            None,
+            Some(8),
+            Some(1340),
+            true,
+            true,
+            &mut arena,
+        )
+        .expect("oob outcome");
+
+        let shift = out.tlsrec_shift.expect("oob must return +1 seq shift");
+        assert_eq!(shift.delta, 1);
+        assert_eq!(shift.insert_seq, 100_000 + tls.midsld_offset as u32);
+        assert_eq!(shift.ch_end_orig, 100_000 + ch.len() as u32);
+        assert_eq!(
+            shift.translate_outbound_seq(100_000 + ch.len() as u32),
+            Some(100_000 + ch.len() as u32 + 1)
+        );
+        assert_eq!(
+            shift.translate_inbound_ack(100_000 + ch.len() as u32 + 1),
+            100_000 + ch.len() as u32
+        );
+
+        let mut urg_segments = 0usize;
+        let mut wire_bytes = Vec::new();
+        for &entry in &arena.entries {
+            let slice = arena.packet_slice(entry);
+            let sp = parse_packet(slice).unwrap();
+            let TransportKind::Tcp { flags, .. } = sp.transport else {
+                panic!("tcp");
+            };
+            if (flags & crate::engine::packet::TCP_FLAG_URG) != 0 {
+                urg_segments += 1;
+                let urp = u16::from_be_bytes([
+                    slice[sp.ip_header_len + 18],
+                    slice[sp.ip_header_len + 19],
+                ]);
+                assert_eq!(urp as usize, tls.midsld_offset + 1);
+            }
+            wire_bytes.extend_from_slice(&slice[sp.payload_offset..sp.payload_offset + sp.payload_len]);
+        }
+        assert_eq!(urg_segments, 1);
+        assert_eq!(wire_bytes.len(), ch.len() + 1);
+        assert_eq!(&wire_bytes[..tls.midsld_offset], &ch[..tls.midsld_offset]);
+        assert_eq!(wire_bytes[tls.midsld_offset], 0x00);
+        assert_eq!(&wire_bytes[tls.midsld_offset + 1..], &ch[tls.midsld_offset..]);
     }
 }

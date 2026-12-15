@@ -845,6 +845,23 @@ impl TrafficMatcher {
             }
         }
 
+        for group in &cfg.ip_groups {
+            if !group.enabled {
+                continue;
+            }
+            for sub in &group.subgroups {
+                if !sub.enabled {
+                    continue;
+                }
+                if let Some(cidr) = CidrEntry::parse(&sub.cidr) {
+                    match group.list_kind {
+                        SiteListKind::Include => include_cidrs.push(cidr),
+                        SiteListKind::Exclude => exclude_cidrs.push(cidr),
+                    }
+                }
+            }
+        }
+
         for src in &cfg.sources {
             if !src.enabled {
                 continue;

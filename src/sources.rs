@@ -825,6 +825,19 @@ pub fn reconcile_source_against_config(source: &mut ExternalSource, cfg: &AppCon
         }
     }
 
+    for group in &cfg.ip_groups {
+        for sub in &group.subgroups {
+            match group.list_kind {
+                SiteListKind::Include => {
+                    existing_include_cidrs.insert(sub.cidr.trim().to_ascii_lowercase());
+                }
+                SiteListKind::Exclude => {
+                    existing_exclude_cidrs.insert(sub.cidr.trim().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
     for other in &cfg.sources {
         if other.id == source.id {
             continue;

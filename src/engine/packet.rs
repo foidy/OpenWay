@@ -9,6 +9,7 @@ pub const TCP_FLAG_SYN: u8 = 0x02;
 pub const TCP_FLAG_RST: u8 = 0x04;
 pub const TCP_FLAG_PSH: u8 = 0x08;
 pub const TCP_FLAG_ACK: u8 = 0x10;
+pub const TCP_FLAG_URG: u8 = 0x20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
@@ -46,6 +47,7 @@ pub struct TcpSegmentOpts {
     pub ip_id_zero: bool,
     pub ttl_override: Option<u8>,
     pub clear_psh: bool,
+    pub clear_ack: bool,
     pub add_md5sig: bool,
     pub bad_ts: bool,
     pub bad_checksum: bool,
@@ -602,6 +604,17 @@ pub fn build_tcp_segment_into(
     opts: TcpSegmentOpts,
     out: &mut Vec<u8>,
 ) -> Option<usize> {
+    build_tcp_segment_with_urg_into(orig, parsed, new_payload, opts, None, out)
+}
+
+pub fn build_tcp_segment_with_urg_into(
+    orig: &[u8],
+    parsed: &ParsedPacket,
+    new_payload: &[u8],
+    opts: TcpSegmentOpts,
+    urgent_ptr: Option<u16>,
+    out: &mut Vec<u8>,
+) -> Option<usize> {
     let TransportKind::Tcp {
         seq,
         ack,
@@ -725,6 +738,13 @@ pub fn build_tcp_segment_into(
     seg[ip_hdr_len + 12] = (((new_tcp_hdr_len / 4) as u8) << 4) | old_reserved;
     if opts.clear_psh {
         seg[ip_hdr_len + 13] &= !TCP_FLAG_PSH;
+    }
+    if opts.clear_ack {
+        seg[ip_hdr_len + 13] &= !TCP_FLAG_ACK;
+    }
+    if let Some(urp) = urgent_ptr {
+        seg[ip_hdr_len + 13] |= TCP_FLAG_URG;
+        seg[ip_hdr_len + 18..ip_hdr_len + 20].copy_from_slice(&urp.to_be_bytes());
     }
 
     // RFC 7323 PAWS TCP Timestamp fooling:

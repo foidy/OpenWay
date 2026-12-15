@@ -7,7 +7,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const FALLBACK_YOUTUBE_GGC_URL: &str = "https://rr2---sn-4g5ednsz.googlevideo.com/generate_204";
-const ROTATION_FAKE_SNIS: &[&str] = &["max.ru", "ya.ru", "ozon.ru", "gosuslugi.ru"];
+const ROTATION_FAKE_SNIS: &[&str] = &[
+    "yastatic.net",
+    "st.max.ru",
+    "st.ozone.ru",
+    "static.rutube.ru",
+    "avatars.mds.yandex.net",
+];
 static YOUTUBE_GGC_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
 
 pub fn clear_youtube_ggc_cache() {
@@ -202,6 +208,18 @@ fn build_probe_client(timeout_ms: u64, connect_timeout_ms: u64) -> Result<reqwes
         .build()
 }
 
+const PROBE_STALL_READ_TARGET: usize = 40_960;
+const FREEZE_WINDOW_MIN_BYTES: usize = 12_288;
+const FREEZE_WINDOW_MAX_BYTES: usize = 40_960;
+
+fn classify_stream_stall(read_bytes: usize) -> &'static str {
+    if (FREEZE_WINDOW_MIN_BYTES..=FREEZE_WINDOW_MAX_BYTES).contains(&read_bytes) {
+        "stream_stalled_16kb"
+    } else {
+        "stream_interrupted"
+    }
+}
+
 async fn probe_single_url(
     client: &reqwest::Client,
     url: &str,
@@ -210,7 +228,7 @@ async fn probe_single_url(
     let started = Instant::now();
     let first = client
         .get(url)
-        .header("Range", "bytes=0-24575")
+        .header("Range", format!("bytes=0-{}", PROBE_STALL_READ_TARGET - 1))
         .send()
         .await;
     let resp_res = match first {
@@ -228,7 +246,7 @@ async fn probe_single_url(
             let ttfb_ms = (started.elapsed().as_millis() as u64).max(1);
             let mut stream_ok = true;
             let mut read_bytes = 0usize;
-            while read_bytes < 24_576 {
+            while read_bytes < PROBE_STALL_READ_TARGET {
                 match tokio::time::timeout(Duration::from_millis(chunk_timeout_ms), resp.chunk()).await {
                     Ok(Ok(Some(chunk))) => {
                         read_bytes += chunk.len();
@@ -243,7 +261,7 @@ async fn probe_single_url(
             if stream_ok {
                 Ok((code, ttfb_ms))
             } else {
-                Err("stream_interrupted".to_string())
+                Err(classify_stream_stall(read_bytes).to_string())
             }
         }
         Err(err) => {
@@ -454,6 +472,7 @@ struct SynthSpec<'a> {
     sni: &'a str,
     bad_seq_delta: i32,
     zero4: bool,
+    stun_precursor: bool,
     seqovl_len: u16,
     dupsid: bool,
     ip_id_zero: bool,
@@ -476,6 +495,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: false,
             ip_id_zero: true,
@@ -495,6 +515,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "ozon.ru",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: false,
             ip_id_zero: true,
@@ -514,6 +535,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 2,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -533,6 +555,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 10_000_000,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 681,
             dupsid: true,
             ip_id_zero: true,
@@ -552,6 +575,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 1000,
             zero4: true,
+            stun_precursor: false,
             seqovl_len: 600,
             dupsid: true,
             ip_id_zero: true,
@@ -571,6 +595,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: -10_000,
             zero4: true,
+            stun_precursor: false,
             seqovl_len: 600,
             dupsid: true,
             ip_id_zero: true,
@@ -590,6 +615,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 2,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -609,6 +635,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 600,
             dupsid: false,
             ip_id_zero: true,
@@ -628,6 +655,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -647,6 +675,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -666,6 +695,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.gosuslugi.ru",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: false,
             ip_id_zero: false,
@@ -685,6 +715,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: false,
@@ -704,6 +735,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 24,
             dupsid: true,
             ip_id_zero: true,
@@ -723,6 +755,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 2,
             zero4: true,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -742,6 +775,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -761,6 +795,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 681,
             dupsid: false,
             ip_id_zero: true,
@@ -780,6 +815,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 620,
             dupsid: true,
             ip_id_zero: true,
@@ -799,6 +835,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "max.ru",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -818,6 +855,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: -10_000,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -837,6 +875,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "ya.ru",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -856,6 +895,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: -10_000,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 620,
             dupsid: true,
             ip_id_zero: true,
@@ -875,6 +915,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             sni: "www.google.com",
             bad_seq_delta: 0,
             zero4: false,
+            stun_precursor: false,
             seqovl_len: 0,
             dupsid: true,
             ip_id_zero: true,
@@ -882,6 +923,126 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             udp_len_pad: 32,
             quic_upgrade: true,
             quic: QuicMode::DropFallbackTcp,
+        },
+        SynthSpec {
+            name: "23",
+            method: TcpDesyncMethod::FakeSeqOvl,
+            splits: &["midsld-1"],
+            fooling: &[FoolingMode::BadTs, FoolingMode::Md5Sig],
+            ttl: 8,
+            auto_ttl_delta: 2,
+            repeats: 6,
+            sni: "www.google.com",
+            bad_seq_delta: 0,
+            zero4: false,
+            stun_precursor: false,
+            seqovl_len: 654,
+            dupsid: true,
+            ip_id_zero: true,
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
+            quic: QuicMode::DropFallbackTcp,
+        },
+        SynthSpec {
+            name: "24",
+            method: TcpDesyncMethod::FakeSeqOvl,
+            splits: &["sniext+1"],
+            fooling: &[FoolingMode::BadSeq, FoolingMode::BadTs],
+            ttl: 6,
+            auto_ttl_delta: 2,
+            repeats: 4,
+            sni: "www.google.com",
+            bad_seq_delta: 1000,
+            zero4: false,
+            stun_precursor: false,
+            seqovl_len: 681,
+            dupsid: true,
+            ip_id_zero: true,
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
+            quic: QuicMode::DropFallbackTcp,
+        },
+        SynthSpec {
+            name: "25",
+            method: TcpDesyncMethod::FakeMultiSplit,
+            splits: &["1", "host+1"],
+            fooling: &[FoolingMode::BadSeq],
+            ttl: 5,
+            auto_ttl_delta: 2,
+            repeats: 6,
+            sni: "www.google.com",
+            bad_seq_delta: 1000,
+            zero4: false,
+            stun_precursor: true,
+            seqovl_len: 0,
+            dupsid: true,
+            ip_id_zero: true,
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
+            quic: QuicMode::DropFallbackTcp,
+        },
+        SynthSpec {
+            name: "26",
+            method: TcpDesyncMethod::FakeOnly,
+            splits: &[],
+            fooling: &[FoolingMode::BadSeq],
+            ttl: 5,
+            auto_ttl_delta: 2,
+            repeats: 6,
+            sni: "www.google.com",
+            bad_seq_delta: 2,
+            zero4: false,
+            stun_precursor: true,
+            seqovl_len: 0,
+            dupsid: false,
+            ip_id_zero: true,
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
+            quic: QuicMode::DropFallbackTcp,
+        },
+        SynthSpec {
+            name: "27",
+            method: TcpDesyncMethod::FakeMultiDisorder,
+            splits: &["2", "host+1"],
+            fooling: &[FoolingMode::DataNoAck],
+            ttl: 5,
+            auto_ttl_delta: 2,
+            repeats: 6,
+            sni: "www.google.com",
+            bad_seq_delta: 0,
+            zero4: false,
+            stun_precursor: false,
+            seqovl_len: 0,
+            dupsid: true,
+            ip_id_zero: true,
+            nofake4: false,
+            udp_len_pad: 0,
+            quic_upgrade: false,
+            quic: QuicMode::DropFallbackTcp,
+        },
+        SynthSpec {
+            name: "28",
+            method: TcpDesyncMethod::FakedSplit,
+            splits: &["1", "host", "midsld-1"],
+            fooling: &[FoolingMode::BadTs, FoolingMode::Md5Sig],
+            ttl: 6,
+            auto_ttl_delta: 2,
+            repeats: 6,
+            sni: "yastatic.net",
+            bad_seq_delta: 0,
+            zero4: false,
+            stun_precursor: true,
+            seqovl_len: 654,
+            dupsid: true,
+            ip_id_zero: true,
+            nofake4: true,
+            udp_len_pad: 32,
+            quic_upgrade: true,
+            quic: QuicMode::Desync,
         },
     ];
 
@@ -918,17 +1079,212 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             ip_id_zero: s.ip_id_zero,
             bad_seq_delta: s.bad_seq_delta,
             send_precursor_zero: s.zero4,
+            send_precursor_stun: s.stun_precursor,
             seqovl_len: s.seqovl_len,
             dupsid: s.dupsid,
             syndata_enabled: false,
             nofake4: s.nofake4,
             udp_len_pad: s.udp_len_pad,
             quic_upgrade: s.quic_upgrade,
+            clone_client_hello: false,
+            fake_stutter: false,
+            tcpseg_repeats: 0,
             quic_override: Some(s.quic),
             route_overrides: Vec::new(),
             last_score: None,
             last_latency_ms: None,
         })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .chain([
+            StrategyProfile {
+                id: "ow-synth-clone-ch".to_string(),
+                name: if en {
+                    "Tuning Profile #29".to_string()
+                } else {
+                    "Профиль настройки #29".to_string()
+                },
+                description: loc(
+                    "Автоматически подобран для вашего провайдера",
+                    "Automatically tuned for your ISP",
+                )
+                .to_string(),
+                builtin: false,
+                auto_generated: true,
+                tcp_method: TcpDesyncMethod::FakedSplit,
+                split_positions: vec!["1".into(), "midsld".into()],
+                fooling: vec![FoolingMode::BadTs],
+                fake_ttl: 5,
+                auto_ttl_delta: 2,
+                tspu_hop_ttl: None,
+                fake_repeats: 6,
+                fake_sni: "yastatic.net".to_string(),
+                udp_fake_enabled: true,
+                udp_fake_repeats: 6,
+                udp_cutoff: 4,
+                http_host_mix: true,
+                ip_id_zero: true,
+                bad_seq_delta: 0,
+                send_precursor_zero: false,
+                send_precursor_stun: false,
+                seqovl_len: 0,
+                dupsid: true,
+                syndata_enabled: false,
+                nofake4: false,
+                udp_len_pad: 0,
+                quic_upgrade: false,
+                clone_client_hello: true,
+                fake_stutter: false,
+                tcpseg_repeats: 0,
+                quic_override: Some(QuicMode::DropFallbackTcp),
+                route_overrides: Vec::new(),
+                last_score: None,
+                last_latency_ms: None,
+            },
+            StrategyProfile {
+                id: "ow-synth-deep-sni".to_string(),
+                name: if en {
+                    "Tuning Profile #30".to_string()
+                } else {
+                    "Профиль настройки #30".to_string()
+                },
+                description: loc(
+                    "Автоматически подобран для вашего провайдера",
+                    "Automatically tuned for your ISP",
+                )
+                .to_string(),
+                builtin: false,
+                auto_generated: true,
+                tcp_method: TcpDesyncMethod::MultiSplit,
+                split_positions: vec![
+                    "1".into(),
+                    "host".into(),
+                    "host+2".into(),
+                    "midsld".into(),
+                    "endhost-1".into(),
+                ],
+                fooling: Vec::new(),
+                fake_ttl: 5,
+                auto_ttl_delta: 2,
+                tspu_hop_ttl: None,
+                fake_repeats: 0,
+                fake_sni: "www.google.com".to_string(),
+                udp_fake_enabled: true,
+                udp_fake_repeats: 4,
+                udp_cutoff: 4,
+                http_host_mix: true,
+                ip_id_zero: false,
+                bad_seq_delta: 0,
+                send_precursor_zero: false,
+                send_precursor_stun: false,
+                seqovl_len: 0,
+                dupsid: false,
+                syndata_enabled: false,
+                nofake4: false,
+                udp_len_pad: 0,
+                quic_upgrade: false,
+                clone_client_hello: false,
+                fake_stutter: false,
+                tcpseg_repeats: 4,
+                quic_override: Some(QuicMode::DropFallbackTcp),
+                route_overrides: Vec::new(),
+                last_score: None,
+                last_latency_ms: None,
+            },
+            StrategyProfile {
+                id: "ow-synth-deep-disorder".to_string(),
+                name: if en {
+                    "Tuning Profile #31".to_string()
+                } else {
+                    "Профиль настройки #31".to_string()
+                },
+                description: loc(
+                    "Автоматически подобран для вашего провайдера",
+                    "Automatically tuned for your ISP",
+                )
+                .to_string(),
+                builtin: false,
+                auto_generated: true,
+                tcp_method: TcpDesyncMethod::MultiDisorder,
+                split_positions: vec![
+                    "1".into(),
+                    "host+1".into(),
+                    "midsld".into(),
+                    "endhost-1".into(),
+                ],
+                fooling: Vec::new(),
+                fake_ttl: 5,
+                auto_ttl_delta: 2,
+                tspu_hop_ttl: None,
+                fake_repeats: 0,
+                fake_sni: "www.google.com".to_string(),
+                udp_fake_enabled: true,
+                udp_fake_repeats: 4,
+                udp_cutoff: 4,
+                http_host_mix: true,
+                ip_id_zero: false,
+                bad_seq_delta: 0,
+                send_precursor_zero: false,
+                send_precursor_stun: false,
+                seqovl_len: 0,
+                dupsid: false,
+                syndata_enabled: false,
+                nofake4: false,
+                udp_len_pad: 0,
+                quic_upgrade: false,
+                clone_client_hello: false,
+                fake_stutter: false,
+                tcpseg_repeats: 0,
+                quic_override: Some(QuicMode::DropFallbackTcp),
+                route_overrides: Vec::new(),
+                last_score: None,
+                last_latency_ms: None,
+            },
+            StrategyProfile {
+                id: "ow-synth-stutter".to_string(),
+                name: if en {
+                    "Tuning Profile #32".to_string()
+                } else {
+                    "Профиль настройки #32".to_string()
+                },
+                description: loc(
+                    "Автоматически подобран для вашего провайдера",
+                    "Automatically tuned for your ISP",
+                )
+                .to_string(),
+                builtin: false,
+                auto_generated: true,
+                tcp_method: TcpDesyncMethod::MultiSplit,
+                split_positions: vec!["1".into(), "host+1".into(), "midsld".into()],
+                fooling: vec![FoolingMode::BadTs],
+                fake_ttl: 5,
+                auto_ttl_delta: 2,
+                tspu_hop_ttl: None,
+                fake_repeats: 0,
+                fake_sni: "yastatic.net".to_string(),
+                udp_fake_enabled: true,
+                udp_fake_repeats: 6,
+                udp_cutoff: 4,
+                http_host_mix: true,
+                ip_id_zero: false,
+                bad_seq_delta: 0,
+                send_precursor_zero: false,
+                send_precursor_stun: false,
+                seqovl_len: 0,
+                dupsid: false,
+                syndata_enabled: false,
+                nofake4: false,
+                udp_len_pad: 0,
+                quic_upgrade: false,
+                clone_client_hello: false,
+                fake_stutter: true,
+                tcpseg_repeats: 6,
+                quic_override: Some(QuicMode::DropFallbackTcp),
+                route_overrides: Vec::new(),
+                last_score: None,
+                last_latency_ms: None,
+            },
+        ])
         .collect()
 }
 
@@ -1034,12 +1390,16 @@ fn build_ttl_probe_profile(ttl: u8) -> StrategyProfile {
         ip_id_zero: true,
         bad_seq_delta: 0,
         send_precursor_zero: false,
+        send_precursor_stun: false,
         seqovl_len: 0,
         dupsid: true,
         syndata_enabled: false,
         nofake4: false,
         udp_len_pad: 0,
         quic_upgrade: false,
+        clone_client_hello: false,
+        fake_stutter: false,
+        tcpseg_repeats: 0,
         quic_override: Some(QuicMode::DropFallbackTcp),
         route_overrides: Vec::new(),
         last_score: None,
@@ -1218,6 +1578,184 @@ fn build_sni_rotation_candidates(base: &StrategyProfile) -> Vec<StrategyProfile>
         cand.auto_generated = true;
         out.push(cand);
     }
+    out
+}
+
+fn strategy_structural_key(s: &StrategyProfile) -> String {
+    format!(
+        "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        s.tcp_method,
+        s.split_positions.join(","),
+        s.fooling,
+        s.fake_ttl,
+        s.seqovl_len,
+        s.fake_repeats,
+        s.send_precursor_stun,
+        s.fake_sni.to_ascii_lowercase(),
+        s.dupsid,
+        s.syndata_enabled,
+        s.clone_client_hello,
+        s.fake_stutter,
+        s.tcpseg_repeats,
+    )
+}
+
+fn strategy_supports_splits(method: TcpDesyncMethod) -> bool {
+    !matches!(method, TcpDesyncMethod::FakeOnly)
+}
+
+fn strategy_emits_decoys(method: TcpDesyncMethod) -> bool {
+    matches!(
+        method,
+        TcpDesyncMethod::FakeSplit
+            | TcpDesyncMethod::FakeMultiSplit
+            | TcpDesyncMethod::FakeDisorder
+            | TcpDesyncMethod::FakeMultiDisorder
+            | TcpDesyncMethod::FakeSeqOvl
+            | TcpDesyncMethod::FakedSplit
+            | TcpDesyncMethod::FakedDisorder
+            | TcpDesyncMethod::HostFakeSplit
+            | TcpDesyncMethod::FakeOnly
+            | TcpDesyncMethod::FakeTlsRecSplit
+    )
+}
+
+fn build_targeted_mutations(
+    parents: &[StrategyProfile],
+    already_tested: &std::collections::HashSet<String>,
+    max_candidates: usize,
+) -> Vec<StrategyProfile> {
+    const SPLIT_VARIANTS: &[&[&str]] = &[
+        &["sniext+1"],
+        &["1", "sniext+1"],
+        &["host+1"],
+        &["1", "midsld"],
+        &["2", "midsld-1"],
+        &["1", "host", "host+2", "midsld", "endhost-1"],
+    ];
+    const FOOLING_VARIANTS: &[&[FoolingMode]] = &[
+        &[FoolingMode::DataNoAck],
+        &[FoolingMode::BadTs, FoolingMode::BadSeq],
+        &[FoolingMode::BadSeq],
+        &[FoolingMode::Md5Sig],
+        &[FoolingMode::AutoTtl],
+    ];
+
+    let en = is_english();
+    let mut seen = already_tested.clone();
+    let mut out = Vec::new();
+    let mut seq = 1usize;
+
+    let mut try_push = |mut cand: StrategyProfile| -> bool {
+        if out.len() >= max_candidates {
+            return false;
+        }
+        let key = strategy_structural_key(&cand);
+        if !seen.insert(key) {
+            return true;
+        }
+        cand.id = format!("ow-mut-{seq}");
+        cand.name = if en {
+            format!("Tuning Variant #{seq}")
+        } else {
+            format!("Вариант настройки #{seq}")
+        };
+        cand.builtin = false;
+        cand.auto_generated = true;
+        seq += 1;
+        out.push(cand);
+        out.len() < max_candidates
+    };
+
+    for parent in parents.iter().take(2) {
+        if strategy_supports_splits(parent.tcp_method) {
+            for &splits in SPLIT_VARIANTS {
+                let mut cand = parent.clone();
+                cand.split_positions = splits.iter().map(|s| (*s).to_string()).collect();
+                if cand.tcp_method == TcpDesyncMethod::FakedDisorder
+                    && cand.seqovl_len > 0
+                    && cand.split_positions.iter().any(|p| p == "1")
+                {
+                    cand.seqovl_len = 0;
+                }
+                if !try_push(cand) {
+                    return out;
+                }
+            }
+        }
+
+        if strategy_emits_decoys(parent.tcp_method) {
+            for &fooling in FOOLING_VARIANTS {
+                let mut cand = parent.clone();
+                cand.fooling = fooling.to_vec();
+                if cand.fake_repeats == 0 {
+                    cand.fake_repeats = 6;
+                }
+                if !try_push(cand) {
+                    return out;
+                }
+            }
+
+            if !parent.clone_client_hello {
+                let mut cand = parent.clone();
+                cand.clone_client_hello = true;
+                if !try_push(cand) {
+                    return out;
+                }
+            }
+
+            if !parent.send_precursor_stun {
+                let mut cand = parent.clone();
+                cand.send_precursor_stun = true;
+                if !try_push(cand) {
+                    return out;
+                }
+            }
+
+            let next_repeats = if parent.fake_repeats < 6 { 6 } else { 8 };
+            if next_repeats != parent.fake_repeats {
+                let mut cand = parent.clone();
+                cand.fake_repeats = next_repeats;
+                if !try_push(cand) {
+                    return out;
+                }
+            }
+        }
+
+        match parent.tcp_method {
+            TcpDesyncMethod::FakedSplit
+            | TcpDesyncMethod::FakeSeqOvl
+            | TcpDesyncMethod::SeqOvlSplit
+            | TcpDesyncMethod::MultiSplit
+            | TcpDesyncMethod::FakeMultiSplit => {
+                for ovl in [681u16, 654, 0] {
+                    let mut cand = parent.clone();
+                    cand.seqovl_len = ovl;
+                    if !try_push(cand) {
+                        return out;
+                    }
+                }
+            }
+            TcpDesyncMethod::FakedDisorder => {
+                let target_ovl = if parent.seqovl_len == 0
+                    && !parent.split_positions.iter().any(|p| p == "1")
+                {
+                    40
+                } else {
+                    0
+                };
+                if target_ovl != parent.seqovl_len {
+                    let mut cand = parent.clone();
+                    cand.seqovl_len = target_ovl;
+                    if !try_push(cand) {
+                        return out;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     out
 }
 
@@ -1401,9 +1939,11 @@ pub async fn run_strategy_benchmark(
     let mut best_fake_profile: Option<BestCandidate> = None;
     let mut winner_yt_lat: Option<u64> = None;
     let mut winner_dc_lat: Option<u64> = None;
+    let mut winner_cf_lat: Option<u64> = None;
     let mut best_youtube: Option<ServiceOverrideCandidate> = None;
     let mut best_discord: Option<ServiceOverrideCandidate> = None;
-    let mut yt_verified_pool: Vec<(BestCandidate, bool)> = Vec::new();
+    let mut best_cloudflare: Option<ServiceOverrideCandidate> = None;
+    let mut yt_verified_pool: Vec<(BestCandidate, bool, bool)> = Vec::new();
     let mut finalist_pool: Vec<BestCandidate> = Vec::new();
     let mut saw_yt_cdn_only_fail = false;
 
@@ -1468,8 +2008,10 @@ pub async fn run_strategy_benchmark(
 
         let yt_eval = evaluate_service_subset(&probes, &["probe-youtube", "probe-google"]);
         let dc_eval = evaluate_service_subset(&probes, &["probe-discord"]);
+        let cf_eval = evaluate_service_subset(&probes, &["probe-cloudflare"]);
         let priority_key = compute_priority_metrics_from_probes(&probes);
         let dc_ok = dc_eval.is_some_and(|(ok, _)| ok);
+        let cf_ok = cf_eval.is_some_and(|(ok, _)| ok);
 
         if score > 0 {
             upsert_finalist(
@@ -1503,6 +2045,7 @@ pub async fn run_strategy_benchmark(
                     display_ping_ms: display_ping,
                 },
                 dc_ok,
+                cf_ok,
             ));
         }
         if strat.tcp_method != TcpDesyncMethod::SeqOvlSplit
@@ -1518,6 +2061,17 @@ pub async fn run_strategy_benchmark(
                         latency_ms: lat,
                     });
                 }
+            }
+        }
+        if let Some((true, lat)) = cf_eval {
+            let tier = strategy_stability_tier(strat);
+            if is_better_service_override(tier, lat, &best_cloudflare) {
+                best_cloudflare = Some(ServiceOverrideCandidate {
+                    id: strat.id.clone(),
+                    name: strat.name.clone(),
+                    tier,
+                    latency_ms: lat,
+                });
             }
         }
 
@@ -1545,6 +2099,7 @@ pub async fn run_strategy_benchmark(
             });
             winner_yt_lat = yt_eval.and_then(|(ok, lat)| ok.then_some(lat));
             winner_dc_lat = dc_eval.and_then(|(ok, lat)| ok.then_some(lat));
+            winner_cf_lat = cf_eval.and_then(|(ok, lat)| ok.then_some(lat));
         }
         if strategy_uses_fake_sni(strat)
             && is_better(strat, score, priority_key, avg_latency, &best_fake_profile)
@@ -1606,8 +2161,10 @@ pub async fn run_strategy_benchmark(
 
             let yt_eval = evaluate_service_subset(&probes, &["probe-youtube", "probe-google"]);
             let dc_eval = evaluate_service_subset(&probes, &["probe-discord"]);
+            let cf_eval = evaluate_service_subset(&probes, &["probe-cloudflare"]);
             let yt_ok = yt_eval.is_some_and(|(ok, _)| ok);
             let dc_ok = dc_eval.is_some_and(|(ok, _)| ok);
+            let cf_ok = cf_eval.is_some_and(|(ok, _)| ok);
 
             let item = StrategyBenchmarkItem {
                 strategy_id: cand.id.clone(),
@@ -1646,6 +2203,7 @@ pub async fn run_strategy_benchmark(
                         display_ping_ms: display_ping,
                     },
                     dc_ok,
+                    cf_ok,
                 ));
             }
             if is_better(cand, score, priority_key, avg_latency, &best_profile) {
@@ -1658,6 +2216,7 @@ pub async fn run_strategy_benchmark(
                 });
                 winner_yt_lat = yt_eval.and_then(|(ok, lat)| ok.then_some(lat));
                 winner_dc_lat = dc_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                winner_cf_lat = cf_eval.and_then(|(ok, lat)| ok.then_some(lat));
             }
             if strategy_uses_fake_sni(cand)
                 && is_better(cand, score, priority_key, avg_latency, &best_fake_profile)
@@ -1727,8 +2286,10 @@ pub async fn run_strategy_benchmark(
                     let yt_eval =
                         evaluate_service_subset(&probes, &["probe-youtube", "probe-google"]);
                     let dc_eval = evaluate_service_subset(&probes, &["probe-discord"]);
+                    let cf_eval = evaluate_service_subset(&probes, &["probe-cloudflare"]);
                     let yt_ok = yt_eval.is_some_and(|(ok, _)| ok);
                     let dc_ok = dc_eval.is_some_and(|(ok, _)| ok);
+                    let cf_ok = cf_eval.is_some_and(|(ok, _)| ok);
 
                     let item = StrategyBenchmarkItem {
                         strategy_id: cand.id.clone(),
@@ -1767,6 +2328,7 @@ pub async fn run_strategy_benchmark(
                                 display_ping_ms: display_ping,
                             },
                             dc_ok,
+                            cf_ok,
                         ));
                     }
                     if is_better(cand, score, priority_key, avg_latency, &best_profile) {
@@ -1797,10 +2359,157 @@ pub async fn run_strategy_benchmark(
                         });
                         winner_yt_lat = yt_eval.and_then(|(ok, lat)| ok.then_some(lat));
                         winner_dc_lat = dc_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                        winner_cf_lat = cf_eval.and_then(|(ok, lat)| ok.then_some(lat));
                     }
                     if score == 100 {
                         break;
                     }
+                }
+            }
+        }
+    }
+
+    let mut tested_keys: std::collections::HashSet<String> = base_strategies
+        .iter()
+        .map(strategy_structural_key)
+        .collect();
+    for c in &synth_candidates {
+        tested_keys.insert(strategy_structural_key(c));
+    }
+    for f in &finalist_pool {
+        tested_keys.insert(strategy_structural_key(&f.strategy));
+    }
+
+    let best_after_phase3 = best_profile.as_ref().map(|b| b.score).unwrap_or(0);
+    if best_after_phase3 < 100 {
+        let mut sorted_parents = finalist_pool.clone();
+        sorted_parents.sort_by(|a, b| {
+            if is_better(
+                &a.strategy,
+                a.score,
+                a.priority,
+                a.avg_latency,
+                &Some(b.clone()),
+            ) {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        });
+        let parent_strategies: Vec<StrategyProfile> = if sorted_parents.is_empty() {
+            best_profile
+                .as_ref()
+                .map(|b| vec![b.strategy.clone()])
+                .unwrap_or_default()
+        } else {
+            select_diverse_finalists(&sorted_parents, best_after_phase3, 2)
+                .into_iter()
+                .map(|c| c.strategy)
+                .collect()
+        };
+        let mutations = build_targeted_mutations(&parent_strategies, &tested_keys, 10);
+        if !mutations.is_empty() {
+            engine.push_log(
+                "info",
+                if is_english() {
+                    format!(
+                        "Phase 3b: targeted parameter refinement ({} variants)...",
+                        mutations.len()
+                    )
+                } else {
+                    format!(
+                        "Этап 3б: точечный подбор параметров ({} вариантов)...",
+                        mutations.len()
+                    )
+                },
+            );
+            let mut_total = mutations.len();
+            for (idx, cand) in mutations.iter().enumerate() {
+                let (score, reachable_count, total_count, avg_latency, display_ping, probes) =
+                    evaluate_strategy(
+                        &engine,
+                        &bench_cfg,
+                        cand,
+                        &targets,
+                        bench_client.as_ref(),
+                    )
+                    .await
+                    .inspect_err(|_| {
+                        let _ = engine.stop();
+                    })?;
+
+                if probe_saw_youtube_cdn_only_failure(&probes) {
+                    saw_yt_cdn_only_fail = true;
+                }
+                let _ = maybe_discover_ggc_on_hit(
+                    has_youtube_target,
+                    &probes,
+                    bench_client.as_ref(),
+                )
+                .await;
+
+                let yt_eval =
+                    evaluate_service_subset(&probes, &["probe-youtube", "probe-google"]);
+                let dc_eval = evaluate_service_subset(&probes, &["probe-discord"]);
+                let cf_eval = evaluate_service_subset(&probes, &["probe-cloudflare"]);
+                let yt_ok = yt_eval.is_some_and(|(ok, _)| ok);
+                let dc_ok = dc_eval.is_some_and(|(ok, _)| ok);
+                let cf_ok = cf_eval.is_some_and(|(ok, _)| ok);
+
+                let item = StrategyBenchmarkItem {
+                    strategy_id: cand.id.clone(),
+                    strategy_name: cand.name.clone(),
+                    score,
+                    reachable_count,
+                    total_count,
+                    avg_latency_ms: display_ping,
+                    index: idx + 1,
+                    total_strategies: mut_total,
+                    phase: "synth".to_string(),
+                };
+                let _ = app.emit("benchmark-progress", &item);
+                results.push(item);
+
+                let priority_key = compute_priority_metrics_from_probes(&probes);
+                if score > 0 {
+                    upsert_finalist(
+                        &mut finalist_pool,
+                        BestCandidate {
+                            strategy: cand.clone(),
+                            score,
+                            priority: priority_key,
+                            avg_latency,
+                            display_ping_ms: display_ping,
+                        },
+                    );
+                }
+                if yt_ok {
+                    yt_verified_pool.push((
+                        BestCandidate {
+                            strategy: cand.clone(),
+                            score,
+                            priority: priority_key,
+                            avg_latency,
+                            display_ping_ms: display_ping,
+                        },
+                        dc_ok,
+                        cf_ok,
+                    ));
+                }
+                if is_better(cand, score, priority_key, avg_latency, &best_profile) {
+                    best_profile = Some(BestCandidate {
+                        strategy: cand.clone(),
+                        score,
+                        priority: priority_key,
+                        avg_latency,
+                        display_ping_ms: display_ping,
+                    });
+                    winner_yt_lat = yt_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                    winner_dc_lat = dc_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                    winner_cf_lat = cf_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                }
+                if score == 100 {
+                    break;
                 }
             }
         }
@@ -1826,12 +2535,7 @@ pub async fn run_strategy_benchmark(
                 std::cmp::Ordering::Greater
             }
         });
-        let top_finalists: Vec<BestCandidate> = finalist_pool
-            .iter()
-            .filter(|f| f.score >= best_raw_score.saturating_sub(25))
-            .take(3)
-            .cloned()
-            .collect();
+        let top_finalists = select_diverse_finalists(&finalist_pool, best_raw_score, 3);
 
         if top_finalists.len() >= 2 || (top_finalists.len() == 1 && ggc_discovered_late) {
             let verify_client = build_probe_client(3000, 2200).ok();
@@ -1839,6 +2543,7 @@ pub async fn run_strategy_benchmark(
             let mut confirmed_best: Option<BestCandidate> = None;
             let mut confirmed_yt_lat: Option<u64> = None;
             let mut confirmed_dc_lat: Option<u64> = None;
+            let mut confirmed_cf_lat: Option<u64> = None;
 
             for (v_idx, fin) in top_finalists.iter().enumerate() {
                 let strat = &fin.strategy;
@@ -1862,6 +2567,7 @@ pub async fn run_strategy_benchmark(
                 let p2_yt =
                     evaluate_service_subset(&p2_probes, &["probe-youtube", "probe-google"]);
                 let p2_dc = evaluate_service_subset(&p2_probes, &["probe-discord"]);
+                let p2_cf = evaluate_service_subset(&p2_probes, &["probe-cloudflare"]);
                 let (comb_score, comb_prio, comb_avg, comb_ping) = combine_confirmation_metrics(
                     fin,
                     p2_score,
@@ -1898,6 +2604,7 @@ pub async fn run_strategy_benchmark(
                     });
                     confirmed_yt_lat = p2_yt.and_then(|(ok, lat)| ok.then_some(lat));
                     confirmed_dc_lat = p2_dc.and_then(|(ok, lat)| ok.then_some(lat));
+                    confirmed_cf_lat = p2_cf.and_then(|(ok, lat)| ok.then_some(lat));
                     verified_winner_yt_ok = p2_yt.is_some_and(|(ok, _)| ok);
                 }
             }
@@ -1906,6 +2613,7 @@ pub async fn run_strategy_benchmark(
                 best_profile = Some(cb);
                 winner_yt_lat = confirmed_yt_lat;
                 winner_dc_lat = confirmed_dc_lat;
+                winner_cf_lat = confirmed_cf_lat;
             }
         }
     }
@@ -1924,8 +2632,10 @@ pub async fn run_strategy_benchmark(
             &winner_orig_id,
             winner_yt_lat.is_some(),
             winner_dc_lat.is_some(),
+            winner_cf_lat.is_some(),
             best_youtube.as_ref(),
             best_discord.as_ref(),
+            best_cloudflare.as_ref(),
             &cfg.strategies,
         );
         winner.route_overrides = route_overrides;
@@ -1952,7 +2662,7 @@ pub async fn run_strategy_benchmark(
                     }
                     final_yt_ok = yt_check.first().is_some_and(|p| p.reachable);
                     if !final_yt_ok {
-                        yt_verified_pool.sort_by_key(|(c, _)| {
+                        yt_verified_pool.sort_by_key(|(c, _, _)| {
                             (
                                 std::cmp::Reverse(c.priority.weighted_score),
                                 std::cmp::Reverse(c.score),
@@ -1961,11 +2671,32 @@ pub async fn run_strategy_benchmark(
                                 c.priority.core_latency_ms,
                             )
                         });
-                        for (alt, alt_dc_ok) in yt_verified_pool
-                            .iter()
-                            .filter(|(c, _)| c.strategy.id != winner_orig_id)
-                            .take(4)
-                        {
+                        let mut seen_niches = std::collections::HashSet::new();
+                        let mut fallback_order: Vec<usize> = Vec::with_capacity(4);
+                        for (i, (c, _, _)) in yt_verified_pool.iter().enumerate() {
+                            if c.strategy.id == winner_orig_id {
+                                continue;
+                            }
+                            if seen_niches.insert(classify_strategy_niche(&c.strategy)) {
+                                fallback_order.push(i);
+                                if fallback_order.len() == 4 {
+                                    break;
+                                }
+                            }
+                        }
+                        if fallback_order.len() < 4 {
+                            for (i, (c, _, _)) in yt_verified_pool.iter().enumerate() {
+                                if c.strategy.id == winner_orig_id || fallback_order.contains(&i) {
+                                    continue;
+                                }
+                                fallback_order.push(i);
+                                if fallback_order.len() == 4 {
+                                    break;
+                                }
+                            }
+                        }
+                        for idx in fallback_order {
+                            let (alt, alt_dc_ok, alt_cf_ok) = &yt_verified_pool[idx];
                             if engine
                                 .hot_swap_strategy(&bench_cfg, alt.strategy.clone())
                                 .is_err()
@@ -1985,8 +2716,10 @@ pub async fn run_strategy_benchmark(
                                     &winner.id,
                                     true,
                                     *alt_dc_ok,
+                                    *alt_cf_ok,
                                     None,
                                     best_discord.as_ref(),
+                                    best_cloudflare.as_ref(),
                                     &cfg.strategies,
                                 );
                                 score = alt.score;
@@ -2052,7 +2785,6 @@ pub async fn run_strategy_benchmark(
         (Some(winner.id), Some(winner.name), score)
     } else {
         engine.stop();
-        cfg.first_run_tuned = true;
         cfg.benchmark_targets_snapshot = cfg.effective_benchmark_target_ids();
         engine.push_log(
             "warn",
@@ -2061,7 +2793,7 @@ pub async fn run_strategy_benchmark(
                 "Auto-tuning finished: target services remain unreachable – check DNS settings in the Diagnostics tab",
             ),
         );
-        if was_running {
+        if was_running && !cfg.needs_mandatory_retune() {
             let _ = engine.start(cfg, None);
         }
         (None, None, 0)
@@ -2112,12 +2844,153 @@ fn is_better_service_override(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NicheTechnique {
+    Inject,
+    Segment,
+    DecoySegment,
+    Overlap,
+    Relocate,
+    TlsRecord,
+    Oob,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NicheReach {
+    Adaptive,
+    ShortTtl,
+    MediumTtl,
+    LongTtl,
+    Unbounded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NicheDeniability {
+    Malformed,
+    OutOfOrder,
+    Mixed,
+    TtlOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StrategyNiche {
+    technique: NicheTechnique,
+    reach: NicheReach,
+    deniability: NicheDeniability,
+}
+
+fn classify_strategy_niche(s: &StrategyProfile) -> StrategyNiche {
+    let technique = if s.syndata_enabled || s.tcp_method == TcpDesyncMethod::HostFakeSplit {
+        NicheTechnique::Relocate
+    } else if s.tcp_method == TcpDesyncMethod::OobSplit {
+        NicheTechnique::Oob
+    } else if s.tcp_method.uses_tlsrec() {
+        NicheTechnique::TlsRecord
+    } else {
+        match s.tcp_method {
+            TcpDesyncMethod::FakeOnly => NicheTechnique::Inject,
+            TcpDesyncMethod::SeqOvlSplit | TcpDesyncMethod::FakeSeqOvl => NicheTechnique::Overlap,
+            TcpDesyncMethod::FakedSplit | TcpDesyncMethod::FakedDisorder => {
+                NicheTechnique::DecoySegment
+            }
+            TcpDesyncMethod::Split
+            | TcpDesyncMethod::MultiSplit
+            | TcpDesyncMethod::Disorder
+            | TcpDesyncMethod::Disorder2
+            | TcpDesyncMethod::MultiDisorder
+            | TcpDesyncMethod::FakeSplit
+            | TcpDesyncMethod::FakeMultiSplit
+            | TcpDesyncMethod::FakeDisorder
+            | TcpDesyncMethod::FakeMultiDisorder => NicheTechnique::Segment,
+            TcpDesyncMethod::HostFakeSplit => NicheTechnique::Relocate,
+            TcpDesyncMethod::TlsRecSplit | TcpDesyncMethod::FakeTlsRecSplit => {
+                NicheTechnique::TlsRecord
+            }
+            TcpDesyncMethod::OobSplit => NicheTechnique::Oob,
+        }
+    };
+
+    let reach = if s.fooling.contains(&FoolingMode::AutoTtl) {
+        NicheReach::Adaptive
+    } else if s.fooling.contains(&FoolingMode::LowTtl) {
+        if s.fake_ttl <= 4 {
+            NicheReach::ShortTtl
+        } else if s.fake_ttl <= 8 {
+            NicheReach::MediumTtl
+        } else {
+            NicheReach::LongTtl
+        }
+    } else {
+        NicheReach::Unbounded
+    };
+
+    let malformed =
+        s.fooling.contains(&FoolingMode::BadSum) || s.fooling.contains(&FoolingMode::Md5Sig);
+    let out_of_order = s.fooling.contains(&FoolingMode::BadSeq)
+        || s.fooling.contains(&FoolingMode::BadAck)
+        || s.fooling.contains(&FoolingMode::BadTs)
+        || s.fooling.contains(&FoolingMode::DataNoAck);
+    let deniability = match (malformed, out_of_order) {
+        (true, true) => NicheDeniability::Mixed,
+        (true, false) => NicheDeniability::Malformed,
+        (false, true) => NicheDeniability::OutOfOrder,
+        (false, false) => NicheDeniability::TtlOnly,
+    };
+
+    StrategyNiche {
+        technique,
+        reach,
+        deniability,
+    }
+}
+
+fn select_diverse_finalists(
+    sorted_pool: &[BestCandidate],
+    best_raw_score: u8,
+    limit: usize,
+) -> Vec<BestCandidate> {
+    let min_score = best_raw_score.saturating_sub(25);
+    let eligible: Vec<&BestCandidate> = sorted_pool
+        .iter()
+        .filter(|f| f.score >= min_score)
+        .collect();
+
+    let mut chosen = Vec::with_capacity(limit);
+    let mut seen_niches = std::collections::HashSet::with_capacity(limit);
+    let mut chosen_ids = std::collections::HashSet::with_capacity(limit);
+
+    for cand in &eligible {
+        if chosen.len() >= limit {
+            break;
+        }
+        if seen_niches.insert(classify_strategy_niche(&cand.strategy)) {
+            chosen_ids.insert(cand.strategy.id.as_str());
+            chosen.push((*cand).clone());
+        }
+    }
+
+    if chosen.len() < limit {
+        for cand in &eligible {
+            if chosen.len() >= limit {
+                break;
+            }
+            if chosen_ids.insert(cand.strategy.id.as_str()) {
+                chosen.push((*cand).clone());
+            }
+        }
+    }
+
+    chosen
+}
+
 fn build_rescue_route_overrides(
     winner_orig_id: &str,
     winner_yt_ok: bool,
     winner_dc_ok: bool,
+    winner_cf_ok: bool,
     best_youtube: Option<&ServiceOverrideCandidate>,
     best_discord: Option<&ServiceOverrideCandidate>,
+    best_cloudflare: Option<&ServiceOverrideCandidate>,
     strategies: &[StrategyProfile],
 ) -> Vec<ServiceRouteOverride> {
     let mut route_overrides = Vec::new();
@@ -2139,6 +3012,17 @@ fn build_rescue_route_overrides(
                     service_key: "discord".to_string(),
                     strategy_id: dc.id.clone(),
                     strategy_name: dc.name.clone(),
+                });
+            }
+        }
+    }
+    if !winner_cf_ok {
+        if let Some(cf) = best_cloudflare {
+            if cf.id != winner_orig_id && strategies.iter().any(|s| s.id == cf.id) {
+                route_overrides.push(ServiceRouteOverride {
+                    service_key: "cloudflare".to_string(),
+                    strategy_id: cf.id.clone(),
+                    strategy_name: cf.name.clone(),
                 });
             }
         }
@@ -2209,7 +3093,9 @@ fn strategy_stability_tier(strategy: &StrategyProfile) -> u8 {
     }
     match strategy.tcp_method {
         TcpDesyncMethod::FakedSplit
-            if strategy.seqovl_len == 0 && !strategy.send_precursor_zero =>
+            if strategy.seqovl_len == 0
+                && !strategy.send_precursor_zero
+                && !strategy.send_precursor_stun =>
         {
             5
         }
@@ -2230,6 +3116,7 @@ fn strategy_stability_tier(strategy: &StrategyProfile) -> u8 {
         | TcpDesyncMethod::FakeOnly
         | TcpDesyncMethod::TlsRecSplit
         | TcpDesyncMethod::FakeTlsRecSplit => 3,
+        TcpDesyncMethod::OobSplit => 2,
         TcpDesyncMethod::HostFakeSplit => 1,
     }
 }
@@ -2307,12 +3194,29 @@ mod tests {
         base.fake_sni = "www.google.com".to_string();
         let cands = build_sni_rotation_candidates(&base);
         let snis: Vec<&str> = cands.iter().map(|c| c.fake_sni.as_str()).collect();
-        assert_eq!(snis, vec!["max.ru", "ya.ru", "ozon.ru", "gosuslugi.ru"]);
+        assert_eq!(
+            snis,
+            vec![
+                "yastatic.net",
+                "st.max.ru",
+                "st.ozone.ru",
+                "static.rutube.ru",
+                "avatars.mds.yandex.net"
+            ]
+        );
 
-        base.fake_sni = "ozon.ru".to_string();
+        base.fake_sni = "st.ozone.ru".to_string();
         let cands2 = build_sni_rotation_candidates(&base);
         let snis2: Vec<&str> = cands2.iter().map(|c| c.fake_sni.as_str()).collect();
-        assert_eq!(snis2, vec!["max.ru", "ya.ru", "gosuslugi.ru"]);
+        assert_eq!(
+            snis2,
+            vec![
+                "yastatic.net",
+                "st.max.ru",
+                "static.rutube.ru",
+                "avatars.mds.yandex.net"
+            ]
+        );
     }
 
     fn make_probe(id: &str, ok: bool, ms: u64) -> ServiceProbeResult {
@@ -2440,7 +3344,9 @@ mod tests {
             "ow-fakedsplit-ts",
             true,
             true,
+            true,
             Some(&stable_yt),
+            None,
             None,
             &all,
         );
@@ -2450,13 +3356,69 @@ mod tests {
             "ow-fakedsplit-ts",
             false,
             true,
+            true,
             Some(&stable_yt),
+            None,
             None,
             &all,
         );
         assert_eq!(rescue_yt.len(), 1);
         assert_eq!(rescue_yt[0].service_key, "youtube");
         assert_eq!(rescue_yt[0].strategy_id, "ow-fakedsplit-tcp");
+
+        let stable_cf = ServiceOverrideCandidate {
+            id: "ow-md5sig".to_string(),
+            name: "OpenWay Защищённый".to_string(),
+            tier: 4,
+            latency_ms: 60,
+        };
+        let rescue_cf = build_rescue_route_overrides(
+            "ow-fakedsplit-ts",
+            true,
+            true,
+            false,
+            None,
+            None,
+            Some(&stable_cf),
+            &all,
+        );
+        assert_eq!(rescue_cf.len(), 1);
+        assert_eq!(rescue_cf[0].service_key, "cloudflare");
+        assert_eq!(rescue_cf[0].strategy_id, "ow-md5sig");
+    }
+
+    #[test]
+    fn diverse_finalists_prefer_distinct_niches_before_same_niche_clones() {
+        let all = default_strategies();
+        let fs1 = all.iter().find(|s| s.id == "ow-fakedsplit-ts").unwrap().clone();
+        let fs2 = all.iter().find(|s| s.id == "ow-fakedsplit-tcp").unwrap().clone();
+        let fs3 = all.iter().find(|s| s.id == "ow-fakeddisorder-ts").unwrap().clone();
+        let seqovl = all.iter().find(|s| s.id == "ow-fake-seqovl-ts").unwrap().clone();
+        let md5 = all.iter().find(|s| s.id == "ow-md5sig").unwrap().clone();
+
+        let prio = PriorityMetrics {
+            weighted_score: 1000,
+            core_ok_count: 4,
+            core_latency_ms: 40,
+        };
+        let mk = |s: StrategyProfile, lat: u64| BestCandidate {
+            strategy: s,
+            score: 100,
+            priority: prio,
+            avg_latency: Some(lat),
+            display_ping_ms: Some(lat),
+        };
+        let pool = vec![
+            mk(fs1, 30),
+            mk(fs2, 32),
+            mk(fs3, 34),
+            mk(seqovl, 40),
+            mk(md5, 45),
+        ];
+
+        let finalists = select_diverse_finalists(&pool, 100, 3);
+        let ids: Vec<&str> = finalists.iter().map(|f| f.strategy.id.as_str()).collect();
+        assert_eq!(ids, vec!["ow-fakedsplit-ts", "ow-fake-seqovl-ts", "ow-md5sig"]);
     }
 
     #[test]
@@ -2518,5 +3480,46 @@ mod tests {
         assert!(fd13.seqovl_len <= 64);
         assert!(!fd13.split_positions.iter().any(|p| p == "1"));
         assert!(cands.iter().any(|s| s.nofake4 && s.udp_len_pad == 32 && s.quic_upgrade));
+    }
+
+    #[test]
+    fn classify_stream_stall_detects_16_to_40kb_freeze_window() {
+        assert_eq!(classify_stream_stall(0), "stream_interrupted");
+        assert_eq!(classify_stream_stall(8_192), "stream_interrupted");
+        assert_eq!(classify_stream_stall(15_701), "stream_stalled_16kb");
+        assert_eq!(classify_stream_stall(16_384), "stream_stalled_16kb");
+        assert_eq!(classify_stream_stall(25_468), "stream_stalled_16kb");
+        assert_eq!(classify_stream_stall(40_960), "stream_stalled_16kb");
+    }
+
+    #[test]
+    fn targeted_mutations_emit_valid_novel_single_knob_variants() {
+        let all = default_strategies();
+        let parent = all
+            .iter()
+            .find(|s| s.id == "ow-fakedsplit-ts")
+            .unwrap()
+            .clone();
+        let mut tested = std::collections::HashSet::new();
+        tested.insert(strategy_structural_key(&parent));
+
+        let muts = build_targeted_mutations(&[parent.clone()], &tested, 10);
+        assert!(!muts.is_empty());
+        assert!(muts.len() <= 10);
+
+        let mut unique_keys = std::collections::HashSet::new();
+        for m in &muts {
+            let k = strategy_structural_key(m);
+            assert!(!tested.contains(&k));
+            assert!(unique_keys.insert(k));
+            assert!(m.auto_generated);
+            assert!(!m.builtin);
+        }
+
+        let fake_only = all.iter().find(|s| s.id == "ow-fake-only-ts").unwrap().clone();
+        let mut fo_tested = std::collections::HashSet::new();
+        fo_tested.insert(strategy_structural_key(&fake_only));
+        let fo_muts = build_targeted_mutations(&[fake_only.clone()], &fo_tested, 8);
+        assert!(fo_muts.iter().all(|m| m.split_positions == fake_only.split_positions));
     }
 }

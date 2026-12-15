@@ -24,15 +24,16 @@ use uuid::Uuid;
 
 use benchmark::{probe_services, run_strategy_benchmark, BenchmarkSummary, ServiceProbeResult};
 use config::{
-    apply_hub_sync, create_user_site_entry, find_adblock_domain_coverage, find_domain_coverage,
-    load_config, parse_bulk_exact_domains, parse_bulk_site_inputs, parse_exact_domain,
-    parse_site_input, save_config, AdBlockCoverageInfo,
-    AdBlockSource, AdBlockUserRule, AppConfig, CloseAction, ExternalSource, IpRuleEntry,
-    ProbeTarget, SiteListKind, SitePreviewResponse, SourceKind, UserSiteEntry,
+    apply_hub_sync, build_profile_backup, create_user_site_entry, find_adblock_domain_coverage,
+    find_domain_coverage, load_config, parse_bulk_exact_domains, parse_bulk_site_inputs,
+    parse_exact_domain, parse_profile_backup_json, parse_site_input, save_config,
+    AdBlockCoverageInfo, AdBlockSource, AdBlockUserRule, AppConfig, CloseAction, ExternalSource,
+    IpRuleEntry, ProbeTarget, ProfileSummary, SiteListKind, SitePreviewResponse, SourceKind,
+    UserSiteEntry,
 };
 use diagnostics::{
-    detect_active_vpn, inspect_hosts_file, run_diagnostics, DiagnosticsReport, HostsResetResult,
-    HostsStatus, VpnStatus,
+    detect_active_vpn, inspect_hosts_file, inspect_windows_up_vpn_adapters, run_diagnostics,
+    DiagnosticsReport, HostsResetResult, HostsStatus, VpnStatus,
 };
 use driver::{check_driver_status, DriverStatus};
 use ecosystem::{
@@ -60,6 +61,12 @@ struct DriverInstallEvent {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VpnAutoPauseEvent {
+    paused: bool,
+    vpns: Vec<String>,
+}
+
 struct TrayHandles {
     status_item: MenuItem<Wry>,
     open_item: MenuItem<Wry>,
@@ -68,6 +75,164 @@ struct TrayHandles {
     tg_proxy_item: CheckMenuItem<Wry>,
     quit_item: MenuItem<Wry>,
     tray_icon: TrayIcon<Wry>,
+    icon_base: Option<tauri::image::Image<'static>>,
+    icon_active: Option<tauri::image::Image<'static>>,
+    icon_paused: Option<tauri::image::Image<'static>>,
+    last_icon_state: u8,
+}
+
+const TRAY_ICON_SIZE: u32 = 32;
+
+fn downsample_rgba_to(rgba: &[u8], width: u32, height: u32, target: u32) -> (Vec<u8>, u32, u32) {
+    if width <= target
+        || height <= target
+        || target == 0
+        || rgba.len() < (width as usize) * (height as usize) * 4
+    {
+        return (rgba.to_vec(), width, height);
+    }
+    let out_w = target;
+    let out_h = target;
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for y in 0..out_h {
+        let sy0 = ((y as u64) * (height as u64) / (out_h as u64)) as u32;
+        let sy1 = ((((y + 1) as u64) * (height as u64) / (out_h as u64)) as u32)
+            .max(sy0 + 1)
+            .min(height);
+        for x in 0..out_w {
+            let sx0 = ((x as u64) * (width as u64) / (out_w as u64)) as u32;
+            let sx1 = ((((x + 1) as u64) * (width as u64) / (out_w as u64)) as u32)
+                .max(sx0 + 1)
+                .min(width);
+            let mut r_sum: u64 = 0;
+            let mut g_sum: u64 = 0;
+            let mut b_sum: u64 = 0;
+            let mut a_sum: u64 = 0;
+            let mut count: u64 = 0;
+            for sy in sy0..sy1 {
+                let row_off = (sy as usize) * (width as usize);
+                for sx in sx0..sx1 {
+                    let i = (row_off + (sx as usize)) * 4;
+                    let a = rgba[i + 3] as u64;
+                    r_sum += (rgba[i] as u64) * a;
+                    g_sum += (rgba[i + 1] as u64) * a;
+                    b_sum += (rgba[i + 2] as u64) * a;
+                    a_sum += a;
+                    count += 1;
+                }
+            }
+            let dst = ((y as usize) * (out_w as usize) + (x as usize)) * 4;
+            if a_sum > 0 && count > 0 {
+                out[dst] = ((r_sum + a_sum / 2) / a_sum).min(255) as u8;
+                out[dst + 1] = ((g_sum + a_sum / 2) / a_sum).min(255) as u8;
+                out[dst + 2] = ((b_sum + a_sum / 2) / a_sum).min(255) as u8;
+                out[dst + 3] = ((a_sum + count / 2) / count).min(255) as u8;
+            }
+        }
+    }
+    (out, out_w, out_h)
+}
+
+fn render_tray_icon_with_dot(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    dot_rgb: [u8; 3],
+) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    if width < 8 || height < 8 || out.len() < (width as usize) * (height as usize) * 4 {
+        return out;
+    }
+    let w = width as f32;
+    let h = height as f32;
+    let size = w.min(h);
+    let cx = w - size * 0.24;
+    let cy = h - size * 0.24;
+    let inner_r = (size * 0.185).max(2.5);
+    let ring_r = (size * 0.245).max(inner_r + 1.2);
+    let ring_rgb: [f32; 3] = [17.0, 19.0, 24.0];
+
+    let min_x = (cx - ring_r - 1.5).floor().max(0.0) as u32;
+    let max_x = (cx + ring_r + 1.5).ceil().min(w - 1.0) as u32;
+    let min_y = (cy - ring_r - 1.5).floor().max(0.0) as u32;
+    let max_y = (cy + ring_r + 1.5).ceil().min(h - 1.0) as u32;
+
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let ring_cov = (ring_r + 0.5 - dist).clamp(0.0, 1.0);
+            if ring_cov <= 0.0 {
+                continue;
+            }
+            let dot_cov = (inner_r + 0.5 - dist).clamp(0.0, 1.0);
+            let src_r = ring_rgb[0] * (1.0 - dot_cov) + dot_rgb[0] as f32 * dot_cov;
+            let src_g = ring_rgb[1] * (1.0 - dot_cov) + dot_rgb[1] as f32 * dot_cov;
+            let src_b = ring_rgb[2] * (1.0 - dot_cov) + dot_rgb[2] as f32 * dot_cov;
+
+            let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            let dst_a = out[idx + 3] as f32 / 255.0;
+            let out_a = ring_cov + dst_a * (1.0 - ring_cov);
+            if out_a > 0.0 {
+                let blend = |src: f32, dst: u8| -> u8 {
+                    let v = (src * ring_cov + dst as f32 * dst_a * (1.0 - ring_cov)) / out_a;
+                    v.round().clamp(0.0, 255.0) as u8
+                };
+                out[idx] = blend(src_r, out[idx]);
+                out[idx + 1] = blend(src_g, out[idx + 1]);
+                out[idx + 2] = blend(src_b, out[idx + 2]);
+                out[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn register_windows_network_change_notify(notify: Arc<tokio::sync::Notify>) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+    };
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    unsafe extern "system" fn on_ip_interface_change(
+        ctx: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        _nt: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !ctx.is_null() {
+            let n = &*(ctx as *const tokio::sync::Notify);
+            n.notify_one();
+        }
+    }
+
+    let raw_ctx = Arc::into_raw(notify) as *const c_void;
+    let mut handle = HANDLE::default();
+    let res = unsafe {
+        NotifyIpInterfaceChange(
+            AF_UNSPEC,
+            Some(on_ip_interface_change),
+            Some(raw_ctx),
+            false,
+            &mut handle,
+        )
+    };
+    if res.is_err() {
+        unsafe {
+            let _ = Arc::from_raw(raw_ctx as *const tokio::sync::Notify);
+        }
+        false
+    } else {
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn register_windows_network_change_notify(_notify: Arc<tokio::sync::Notify>) -> bool {
+    false
 }
 
 struct AppState {
@@ -75,6 +240,7 @@ struct AppState {
     engine: Arc<EngineBridge>,
     tg_proxy: Arc<TgProxyManager>,
     driver_installing: Arc<AtomicBool>,
+    vpn_auto_paused: AtomicBool,
     adblock_configured_rules: AtomicUsize,
     tray: std::sync::Mutex<Option<TrayHandles>>,
 }
@@ -146,10 +312,39 @@ fn tray_labels(running: bool, is_en: bool) -> TrayLabels {
 
 fn sync_tray_ui(state: &AppState, cfg: &AppConfig) {
     let running = state.engine.is_running();
-    let labels = tray_labels(running, cfg.language == "en");
-    if let Ok(guard) = state.tray.lock() {
-        if let Some(ref handles) = *guard {
-            let _ = handles.status_item.set_text(labels.status);
+    let vpn_paused = !running && state.vpn_auto_paused.load(Ordering::Relaxed);
+    let en = cfg.language == "en";
+    let labels = tray_labels(running, en);
+    let tooltip = if vpn_paused {
+        if en {
+            "Foidy OpenWay – Paused (VPN)"
+        } else {
+            "Foidy OpenWay – Пауза (VPN)"
+        }
+    } else {
+        labels.tooltip
+    };
+    let status_text = if vpn_paused {
+        if en {
+            "Status: Paused (VPN)"
+        } else {
+            "Статус: Пауза (VPN)"
+        }
+    } else {
+        labels.status
+    };
+    let desired_icon_state: u8 = if !cfg.show_tray_status_icon {
+        0
+    } else if running {
+        1
+    } else if vpn_paused {
+        2
+    } else {
+        0
+    };
+    if let Ok(mut guard) = state.tray.lock() {
+        if let Some(ref mut handles) = *guard {
+            let _ = handles.status_item.set_text(status_text);
             let _ = handles.open_item.set_text(labels.open);
             let _ = handles.toggle_bypass_item.set_text(labels.toggle_bypass);
             let _ = handles.game_filter_item.set_text(labels.game_filter);
@@ -157,7 +352,39 @@ fn sync_tray_ui(state: &AppState, cfg: &AppConfig) {
             let _ = handles.quit_item.set_text(labels.quit);
             let _ = handles.game_filter_item.set_checked(cfg.game_filter_enabled);
             let _ = handles.tg_proxy_item.set_checked(cfg.tg_proxy_enabled);
-            let _ = handles.tray_icon.set_tooltip(Some(labels.tooltip));
+            let _ = handles.tray_icon.set_tooltip(Some(tooltip));
+            if handles.last_icon_state != desired_icon_state {
+                if desired_icon_state == 1 && handles.icon_active.is_none() {
+                    if let Some(ref base) = handles.icon_base {
+                        let w = base.width();
+                        let h = base.height();
+                        handles.icon_active = Some(tauri::image::Image::new_owned(
+                            render_tray_icon_with_dot(base.rgba(), w, h, [34, 197, 94]),
+                            w,
+                            h,
+                        ));
+                    }
+                } else if desired_icon_state == 2 && handles.icon_paused.is_none() {
+                    if let Some(ref base) = handles.icon_base {
+                        let w = base.width();
+                        let h = base.height();
+                        handles.icon_paused = Some(tauri::image::Image::new_owned(
+                            render_tray_icon_with_dot(base.rgba(), w, h, [245, 158, 11]),
+                            w,
+                            h,
+                        ));
+                    }
+                }
+                let target_icon = match desired_icon_state {
+                    1 => handles.icon_active.as_ref().or(handles.icon_base.as_ref()),
+                    2 => handles.icon_paused.as_ref().or(handles.icon_base.as_ref()),
+                    _ => handles.icon_base.as_ref(),
+                };
+                if let Some(icon) = target_icon {
+                    let _ = handles.tray_icon.set_icon(Some(icon.clone()));
+                }
+                handles.last_icon_state = desired_icon_state;
+            }
         }
     }
 }
@@ -550,9 +777,10 @@ async fn save_config_cmd(
     state: State<'_, AppState>,
     mut new_config: AppConfig,
 ) -> Result<AppConfig, String> {
+    let mut guard = state.config.lock().await;
+    new_config.first_run_tuned = guard.first_run_tuned;
     apply_hub_sync(&mut new_config);
     save_config(&new_config)?;
-    let mut guard = state.config.lock().await;
     for old_src in &guard.sources {
         if !new_config.sources.iter().any(|s| s.id == old_src.id) {
             delete_external_source_cache(&old_src.id);
@@ -571,7 +799,9 @@ async fn save_config_cmd(
     refresh_adblock_configured_rules(&state, &guard);
 
     if state.engine.is_running() {
-        if needs_restart {
+        if guard.needs_mandatory_retune() {
+            let _ = state.engine.stop();
+        } else if needs_restart {
             let _ = state.engine.start(&guard, None);
         } else {
             state.engine.hot_reload_config(&guard);
@@ -637,6 +867,332 @@ async fn reset_config_cmd(state: State<'_, AppState>) -> Result<AppConfig, Strin
     Ok(guard.clone())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExportProfileResult {
+    path: String,
+    filename: String,
+    summary: ProfileSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProfileInspectResult {
+    path: String,
+    filename: String,
+    app_version: Option<String>,
+    exported_at: Option<String>,
+    summary: ProfileSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImportProfileResult {
+    config: AppConfig,
+    summary: ProfileSummary,
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn show_profile_file_dialog(
+    save_mode: bool,
+    owner_hwnd: Option<isize>,
+    title: &str,
+    default_filename: Option<&str>,
+    filter_name: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT,
+        FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let should_uninit = init_hr.is_ok();
+
+        let result: Result<Option<std::path::PathBuf>, String> = (|| {
+            let dialog: IFileDialog = if save_mode {
+                let d: IFileSaveDialog =
+                    CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|e| e.to_string())?;
+                d.into()
+            } else {
+                let d: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|e| e.to_string())?;
+                d.into()
+            };
+
+            let title_w = to_wide_null(title);
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+
+            let filter_name_w = to_wide_null(filter_name);
+            let filter_spec_w = to_wide_null("*.json");
+            let spec = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(filter_name_w.as_ptr()),
+                pszSpec: PCWSTR(filter_spec_w.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&spec);
+            let _ = dialog.SetFileTypeIndex(1);
+
+            let def_ext_w = to_wide_null("json");
+            let _ = dialog.SetDefaultExtension(PCWSTR(def_ext_w.as_ptr()));
+
+            if let Some(name) = default_filename {
+                let name_w = to_wide_null(name);
+                let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
+            }
+
+            if let Ok(mut opts) = dialog.GetOptions() {
+                opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+                if save_mode {
+                    opts |= FOS_OVERWRITEPROMPT;
+                } else {
+                    opts |= FOS_FILEMUSTEXIST;
+                }
+                let _ = dialog.SetOptions(opts);
+            }
+
+            let hwnd = owner_hwnd
+                .map(|raw| HWND(raw as *mut core::ffi::c_void))
+                .unwrap_or_default();
+
+            match dialog.Show(hwnd) {
+                Ok(()) => {}
+                Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+                Err(err) => return Err(err.to_string()),
+            }
+
+            let item = dialog.GetResult().map_err(|e| e.to_string())?;
+            let path_ptr: PWSTR = item
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .map_err(|e| e.to_string())?;
+            let path_str = path_ptr.to_string().map_err(|e| e.to_string());
+            CoTaskMemFree(Some(path_ptr.0 as *const core::ffi::c_void));
+            Ok(Some(std::path::PathBuf::from(path_str?)))
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn show_profile_file_dialog(
+    _save_mode: bool,
+    _owner_hwnd: Option<isize>,
+    _title: &str,
+    _default_filename: Option<&str>,
+    _filter_name: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    Err("File dialog is supported on Windows only".to_string())
+}
+
+#[tauri::command]
+async fn export_profile_cmd(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<ExportProfileResult>, String> {
+    let cfg = state.config.lock().await.clone();
+    let backup = build_profile_backup(&cfg);
+    let summary = config::summarize_profile(&cfg);
+    let stamp = chrono::Local::now().format("%Y-%m-%d");
+    let default_name = format!("FoidyOpenWay-profile-{stamp}.json");
+    let title = loc("Экспорт профиля Foidy OpenWay", "Export Foidy OpenWay Profile").to_string();
+    let filter_name = loc("Профиль Foidy OpenWay (*.json)", "Foidy OpenWay Profile (*.json)").to_string();
+
+    #[cfg(windows)]
+    let owner_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner_hwnd: Option<isize> = {
+        let _ = &window;
+        None
+    };
+
+    let chosen = tokio::task::spawn_blocking(move || {
+        show_profile_file_dialog(true, owner_hwnd, &title, Some(&default_name), &filter_name)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let Some(path) = chosen else {
+        return Ok(None);
+    };
+
+    let serialized = serde_json::to_string_pretty(&backup).map_err(|e| {
+        if is_english() {
+            format!("Failed to serialize profile: {e}")
+        } else {
+            format!("Не удалось подготовить файл профиля: {e}")
+        }
+    })?;
+
+    std::fs::write(&path, serialized.as_bytes()).map_err(|e| {
+        if is_english() {
+            format!("Failed to write profile file: {e}")
+        } else {
+            format!("Не удалось сохранить файл профиля: {e}")
+        }
+    })?;
+
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("profile.json")
+        .to_string();
+
+    Ok(Some(ExportProfileResult {
+        path: path.to_string_lossy().to_string(),
+        filename,
+        summary,
+    }))
+}
+
+#[tauri::command]
+async fn pick_import_profile_cmd(
+    window: tauri::WebviewWindow,
+) -> Result<Option<ProfileInspectResult>, String> {
+    let title = loc("Импорт профиля Foidy OpenWay", "Import Foidy OpenWay Profile").to_string();
+    let filter_name = loc("Профиль Foidy OpenWay (*.json)", "Foidy OpenWay Profile (*.json)").to_string();
+
+    #[cfg(windows)]
+    let owner_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner_hwnd: Option<isize> = {
+        let _ = &window;
+        None
+    };
+
+    let chosen = tokio::task::spawn_blocking(move || {
+        show_profile_file_dialog(false, owner_hwnd, &title, None, &filter_name)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let Some(path) = chosen else {
+        return Ok(None);
+    };
+
+    let meta = std::fs::metadata(&path).map_err(|e| {
+        if is_english() {
+            format!("Failed to read file: {e}")
+        } else {
+            format!("Не удалось открыть файл: {e}")
+        }
+    })?;
+    if meta.len() > 20 * 1024 * 1024 {
+        return Err(loc(
+            "Файл профиля слишком большой (более 20 МБ)",
+            "Profile file is too large (over 20 MB)",
+        )
+        .to_string());
+    }
+
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        if is_english() {
+            format!("Failed to read profile file: {e}")
+        } else {
+            format!("Не удалось прочитать файл профиля: {e}")
+        }
+    })?;
+
+    let parsed = parse_profile_backup_json(&raw)?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("profile.json")
+        .to_string();
+
+    Ok(Some(ProfileInspectResult {
+        path: path.to_string_lossy().to_string(),
+        filename,
+        app_version: parsed.app_version,
+        exported_at: parsed.exported_at,
+        summary: parsed.summary,
+    }))
+}
+
+#[tauri::command]
+async fn apply_import_profile_cmd(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ImportProfileResult, String> {
+    let file_path = std::path::PathBuf::from(&path);
+    let raw = std::fs::read_to_string(&file_path).map_err(|e| {
+        if is_english() {
+            format!("Failed to read profile file: {e}")
+        } else {
+            format!("Не удалось прочитать файл профиля: {e}")
+        }
+    })?;
+
+    let parsed = parse_profile_backup_json(&raw)?;
+    let mut imported = parsed.config;
+    let summary = parsed.summary;
+
+    if imported.sync_with_hub && !is_foidy_hub_installed() {
+        imported.sync_with_hub = false;
+    }
+
+    let want_autostart = imported.autostart;
+    let actual_autostart = tokio::task::spawn_blocking(move || {
+        let _ = autostart::set_autostart_enabled(want_autostart);
+        autostart::is_autostart_enabled()
+    })
+    .await
+    .unwrap_or(false);
+    imported.autostart = actual_autostart;
+
+    apply_hub_sync(&mut imported);
+    save_config(&imported)?;
+
+    let mut guard = state.config.lock().await;
+    for old_src in &guard.sources {
+        if !imported.sources.iter().any(|s| s.id == old_src.id) {
+            delete_external_source_cache(&old_src.id);
+        }
+    }
+    for old_ab in &guard.adblock_sources {
+        if !imported.adblock_sources.iter().any(|s| s.id == old_ab.id) {
+            delete_adblock_source_cache(&old_ab.id);
+        }
+    }
+
+    *guard = imported.clone();
+    refresh_adblock_configured_rules(&state, &guard);
+
+    if state.engine.is_running() {
+        if guard.needs_mandatory_retune() {
+            let _ = state.engine.stop();
+        } else {
+            let _ = state.engine.start(&guard, None);
+        }
+    }
+    if guard.tg_proxy_enabled {
+        let _ = state.tg_proxy.start(guard.tg_proxy_port).await;
+    } else {
+        state.tg_proxy.stop();
+    }
+    sync_tray_ui(&state, &guard);
+
+    Ok(ImportProfileResult {
+        config: guard.clone(),
+        summary,
+    })
+}
+
 #[tauri::command]
 fn get_tg_proxy_snapshot_cmd(state: State<'_, AppState>) -> TgProxySnapshot {
     state.tg_proxy.snapshot()
@@ -690,6 +1246,14 @@ async fn start_bypass(app: AppHandle, state: State<'_, AppState>) -> Result<Engi
         .to_string());
     }
     let cfg = state.config.lock().await.clone();
+    if cfg.needs_mandatory_retune() {
+        return Err(loc(
+            "Обновлены технологии обхода – сначала выполните автоподбор стратегии под вашего провайдера",
+            "Bypass technologies were updated – please run ISP auto-tuning first",
+        )
+        .to_string());
+    }
+    state.vpn_auto_paused.store(false, Ordering::SeqCst);
     let res = state.engine.start(&cfg, None);
     sync_tray_ui(&state, &cfg);
     res
@@ -697,6 +1261,7 @@ async fn start_bypass(app: AppHandle, state: State<'_, AppState>) -> Result<Engi
 
 #[tauri::command]
 async fn stop_bypass(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+    state.vpn_auto_paused.store(false, Ordering::SeqCst);
     let snap = state.engine.stop();
     let cfg = state.config.lock().await.clone();
     sync_tray_ui(&state, &cfg);
@@ -845,7 +1410,7 @@ fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> St
         }
     }
 
-    out
+    crate::diagnostics::redact_sensitive_text(&out)
 }
 
 #[tauri::command]
@@ -1915,6 +2480,7 @@ fn main() {
     let initial_cfg = load_config();
     let minimize_to_tray_enabled = initial_cfg.close_action == CloseAction::MinimizeToTray;
     let start_in_tray = !launched_updated_arg
+        && !initial_cfg.needs_mandatory_retune()
         && minimize_to_tray_enabled
         && (launched_minimized_arg || initial_cfg.start_minimized);
     START_HIDDEN_IN_TRAY.store(start_in_tray, Ordering::SeqCst);
@@ -1931,7 +2497,7 @@ fn main() {
 
     if service_ready_init
         && initial_cfg.auto_start_bypass
-        && initial_cfg.first_run_tuned
+        && !initial_cfg.needs_mandatory_retune()
         && driver_already_installed
     {
         if let Err(err) = engine.start(&initial_cfg, None) {
@@ -1952,6 +2518,7 @@ fn main() {
         engine: Arc::clone(&engine),
         tg_proxy: Arc::clone(&tg_proxy),
         driver_installing: Arc::clone(&driver_installing),
+        vpn_auto_paused: AtomicBool::new(false),
         adblock_configured_rules: AtomicUsize::new(initial_ab_rules),
         tray: std::sync::Mutex::new(None),
     };
@@ -2028,11 +2595,192 @@ fn main() {
                 });
             }
 
+            {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let net_notify = Arc::new(tokio::sync::Notify::new());
+                    let registered = register_windows_network_change_notify(Arc::clone(&net_notify));
+                    if !registered {
+                        return;
+                    }
+                    let mut prev_vpn_adapters = tokio::task::spawn_blocking(inspect_windows_up_vpn_adapters)
+                        .await
+                        .unwrap_or_default();
+                    loop {
+                        net_notify.notified().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                        let Some(st) = app_handle.try_state::<AppState>() else {
+                            break;
+                        };
+                        let Ok(curr_adapters) =
+                            tokio::task::spawn_blocking(inspect_windows_up_vpn_adapters).await
+                        else {
+                            continue;
+                        };
+                        let was_auto_paused = st.vpn_auto_paused.load(Ordering::SeqCst);
+                        if curr_adapters == prev_vpn_adapters && !was_auto_paused {
+                            continue;
+                        }
+                        prev_vpn_adapters = curr_adapters;
+                        let Ok(vpn) = tokio::task::spawn_blocking(detect_active_vpn).await else {
+                            continue;
+                        };
+                        let _ = app_handle.emit("vpn-status-changed", &vpn);
+
+                        let cfg = st.config.lock().await.clone();
+                        if !cfg.auto_pause_on_vpn {
+                            st.vpn_auto_paused.store(false, Ordering::SeqCst);
+                            continue;
+                        }
+                        if vpn.active && st.engine.is_running() {
+                            let _ = st.engine.stop();
+                            st.vpn_auto_paused.store(true, Ordering::SeqCst);
+                            st.engine.push_log(
+                                "info",
+                                if is_english() {
+                                    format!(
+                                        "Bypass paused automatically while VPN is active ({})",
+                                        vpn.detected_vpns.join(", ")
+                                    )
+                                } else {
+                                    format!(
+                                        "Обход автоматически приостановлен на время работы VPN ({})",
+                                        vpn.detected_vpns.join(", ")
+                                    )
+                                },
+                            );
+                            sync_tray_ui(&st, &cfg);
+                            let _ = app_handle.emit(
+                                "vpn-auto-pause-changed",
+                                VpnAutoPauseEvent {
+                                    paused: true,
+                                    vpns: vpn.detected_vpns,
+                                },
+                            );
+                        } else if !vpn.active && st.vpn_auto_paused.load(Ordering::SeqCst) {
+                            st.vpn_auto_paused.store(false, Ordering::SeqCst);
+                            if !st.engine.is_running()
+                                && !cfg.needs_mandatory_retune()
+                                && check_driver_status().installed
+                            {
+                                let _ = st.engine.start(&cfg, None);
+                                st.engine.push_log(
+                                    "success",
+                                    if is_english() {
+                                        "VPN disconnected – bypass resumed automatically".to_string()
+                                    } else {
+                                        "VPN отключён – обход автоматически возобновлён".to_string()
+                                    },
+                                );
+                                sync_tray_ui(&st, &cfg);
+                                let _ = app_handle.emit(
+                                    "vpn-auto-pause-changed",
+                                    VpnAutoPauseEvent {
+                                        paused: false,
+                                        vpns: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+
+            if initial_cfg.auto_sync_sources == "on_startup" {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(18)).await;
+                    let Some(st) = app_handle.try_state::<AppState>() else {
+                        return;
+                    };
+                    let cfg_snapshot = st.config.lock().await.clone();
+                    let (enabled_sources, enabled_ab_sources) =
+                        collect_startup_sync_targets(&cfg_snapshot);
+                    if enabled_sources.is_empty() && enabled_ab_sources.is_empty() {
+                        return;
+                    }
+
+                    let mut updated_sources: Vec<ExternalSource> = Vec::new();
+                    for mut src in enabled_sources {
+                        let still_active = {
+                            let live = st.config.lock().await;
+                            live.auto_sync_sources == "on_startup"
+                                && live.sources.iter().any(|s| s.id == src.id && s.enabled)
+                        };
+                        if !still_active {
+                            continue;
+                        }
+                        if sync_external_source(&mut src, false).await.is_ok() {
+                            reconcile_source_against_config(&mut src, &cfg_snapshot);
+                            save_external_source_cache(
+                                &src.id,
+                                &src.cached_domains,
+                                &src.cached_cidrs,
+                            );
+                            src.cached_domains.clear();
+                            src.cached_cidrs.clear();
+                            updated_sources.push(src);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    }
+
+                    let mut updated_ab_sources: Vec<AdBlockSource> = Vec::new();
+                    for mut src in enabled_ab_sources {
+                        let still_active = {
+                            let live = st.config.lock().await;
+                            live.auto_sync_sources == "on_startup"
+                                && live.adblock_enabled
+                                && live
+                                    .adblock_sources
+                                    .iter()
+                                    .any(|s| s.id == src.id && s.enabled)
+                        };
+                        if !still_active {
+                            continue;
+                        }
+                        if sync_adblock_source(&mut src, &cfg_snapshot).await.is_ok() {
+                            updated_ab_sources.push(src);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    }
+
+                    if updated_sources.is_empty() && updated_ab_sources.is_empty() {
+                        return;
+                    }
+
+                    let mut cfg = st.config.lock().await;
+                    for upd in updated_sources {
+                        if let Some(slot) = cfg.sources.iter_mut().find(|s| s.id == upd.id) {
+                            let still_enabled = slot.enabled;
+                            *slot = upd;
+                            slot.enabled = still_enabled;
+                        }
+                    }
+                    for upd in updated_ab_sources {
+                        if let Some(slot) =
+                            cfg.adblock_sources.iter_mut().find(|s| s.id == upd.id)
+                        {
+                            let still_enabled = slot.enabled;
+                            *slot = upd;
+                            slot.enabled = still_enabled;
+                        }
+                    }
+                    let _ = save_config(&cfg);
+                    refresh_adblock_configured_rules(&st, &cfg);
+                    if st.engine.is_running() {
+                        st.engine.hot_reload_config(&cfg);
+                    }
+                    drop(cfg);
+                    let _ = app_handle.emit("sources-auto-synced", ());
+                });
+            }
+
             if !service_ready_init && !initial_svc.installed && !start_in_tray {
                 let app_handle = app.handle().clone();
                 let engine_ref = Arc::clone(&engine);
                 let installing_flag = Arc::clone(&driver_installing);
-                let auto_start = initial_cfg.auto_start_bypass && initial_cfg.first_run_tuned;
+                let auto_start =
+                    initial_cfg.auto_start_bypass && !initial_cfg.needs_mandatory_retune();
 
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
@@ -2086,7 +2834,8 @@ fn main() {
                 let app_handle = app.handle().clone();
                 let installing_flag = Arc::clone(&driver_installing);
                 let engine_ref = Arc::clone(&engine);
-                let auto_start = initial_cfg.auto_start_bypass;
+                let auto_start =
+                    initial_cfg.auto_start_bypass && !initial_cfg.needs_mandatory_retune();
 
                 installing_flag.store(true, Ordering::SeqCst);
                 tauri::async_runtime::spawn(async move {
@@ -2218,9 +2967,17 @@ fn main() {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             if let Some(st) = app_handle.try_state::<AppState>() {
+                                st.vpn_auto_paused.store(false, Ordering::SeqCst);
                                 let cfg = st.config.lock().await.clone();
                                 if st.engine.is_running() {
                                     let _ = st.engine.stop();
+                                } else if cfg.needs_mandatory_retune() {
+                                    if let Some(w) = app_handle.get_webview_window("main") {
+                                        let _ = w.unminimize();
+                                        let _ = w.show();
+                                        let _ = w.set_focus();
+                                    }
+                                    let _ = app_handle.emit("retune-required", ());
                                 } else {
                                     let _ = st.engine.start(&cfg, None);
                                 }
@@ -2290,8 +3047,39 @@ fn main() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
+            let icon_base = app.default_window_icon().map(|base_img| {
+                let (small, w, h) = downsample_rgba_to(
+                    base_img.rgba(),
+                    base_img.width(),
+                    base_img.height(),
+                    TRAY_ICON_SIZE,
+                );
+                tauri::image::Image::new_owned(small, w, h)
+            });
+            let initial_icon_state: u8 =
+                if initial_cfg.show_tray_status_icon && engine.is_running() {
+                    1
+                } else {
+                    0
+                };
+            let icon_active = if initial_icon_state == 1 {
+                icon_base.as_ref().map(|b| {
+                    tauri::image::Image::new_owned(
+                        render_tray_icon_with_dot(b.rgba(), b.width(), b.height(), [34, 197, 94]),
+                        b.width(),
+                        b.height(),
+                    )
+                })
+            } else {
+                None
+            };
+            let icon_paused = None;
+            if let Some(icon) = if initial_icon_state == 1 {
+                icon_active.as_ref().or(icon_base.as_ref())
+            } else {
+                icon_base.as_ref()
+            } {
+                tray_builder = tray_builder.icon(icon.clone());
             }
             let tray_icon = tray_builder.build(app)?;
             if let Some(st) = app.try_state::<AppState>() {
@@ -2304,6 +3092,10 @@ fn main() {
                         tg_proxy_item,
                         quit_item,
                         tray_icon,
+                        icon_base,
+                        icon_active,
+                        icon_paused,
+                        last_icon_state: initial_icon_state,
                     });
                 }
             }
@@ -2325,6 +3117,9 @@ fn main() {
             get_config,
             save_config_cmd,
             reset_config_cmd,
+            export_profile_cmd,
+            pick_import_profile_cmd,
+            apply_import_profile_cmd,
             get_engine_snapshot,
             get_adblock_rule_count_cmd,
             get_tg_proxy_snapshot_cmd,
@@ -2381,5 +3176,136 @@ fn main() {
         Err(e) => {
             eprintln!("Foidy OpenWay startup error: {e}");
         }
+    }
+}
+
+fn collect_startup_sync_targets(cfg: &AppConfig) -> (Vec<ExternalSource>, Vec<AdBlockSource>) {
+    if cfg.auto_sync_sources != "on_startup" {
+        return (Vec::new(), Vec::new());
+    }
+    let sources = cfg
+        .sources
+        .iter()
+        .filter(|s| s.enabled)
+        .cloned()
+        .collect();
+    let adblock_sources = if cfg.adblock_enabled {
+        cfg.adblock_sources
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (sources, adblock_sources)
+}
+
+#[cfg(test)]
+mod tray_icon_tests {
+    use super::{collect_startup_sync_targets, downsample_rgba_to, render_tray_icon_with_dot};
+    use crate::config::{AdBlockSource, AppConfig, ExternalSource, SiteListKind, SourceKind};
+
+    #[test]
+    fn startup_sync_respects_source_and_adblock_master_toggles() {
+        let mut cfg = AppConfig::default();
+        cfg.sources = vec![
+            ExternalSource {
+                id: "s-on".into(),
+                name: "On".into(),
+                url: "https://example.invalid/on.txt".into(),
+                kind: SourceKind::DomainInclude,
+                list_kind: Some(SiteListKind::Include),
+                detected_format: None,
+                enabled: true,
+                last_updated: None,
+                item_count: 0,
+                last_error: None,
+                cached_domains: Vec::new(),
+                cached_cidrs: Vec::new(),
+                domain_count: 0,
+                cidr_count: 0,
+                skipped_existing: 0,
+            },
+            ExternalSource {
+                id: "s-off".into(),
+                name: "Off".into(),
+                url: "https://example.invalid/off.txt".into(),
+                kind: SourceKind::DomainInclude,
+                list_kind: Some(SiteListKind::Include),
+                detected_format: None,
+                enabled: false,
+                last_updated: None,
+                item_count: 0,
+                last_error: None,
+                cached_domains: Vec::new(),
+                cached_cidrs: Vec::new(),
+                domain_count: 0,
+                cidr_count: 0,
+                skipped_existing: 0,
+            },
+        ];
+        cfg.adblock_sources = vec![
+            AdBlockSource {
+                id: "ab-on".into(),
+                name: "AB On".into(),
+                url: "https://example.invalid/ab-on.txt".into(),
+                enabled: true,
+                last_updated: None,
+                item_count: 0,
+                last_error: None,
+                cached_domains: Vec::new(),
+                skipped_existing: 0,
+            },
+            AdBlockSource {
+                id: "ab-off".into(),
+                name: "AB Off".into(),
+                url: "https://example.invalid/ab-off.txt".into(),
+                enabled: false,
+                last_updated: None,
+                item_count: 0,
+                last_error: None,
+                cached_domains: Vec::new(),
+                skipped_existing: 0,
+            },
+        ];
+
+        cfg.auto_sync_sources = "manual".into();
+        cfg.adblock_enabled = true;
+        let (s, ab) = collect_startup_sync_targets(&cfg);
+        assert!(s.is_empty() && ab.is_empty());
+
+        cfg.auto_sync_sources = "on_startup".into();
+        cfg.adblock_enabled = false;
+        let (s, ab) = collect_startup_sync_targets(&cfg);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].id, "s-on");
+        assert!(ab.is_empty());
+
+        cfg.adblock_enabled = true;
+        let (s, ab) = collect_startup_sync_targets(&cfg);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].id, "s-on");
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ab[0].id, "ab-on");
+    }
+
+    #[test]
+    fn downsamples_large_icon_to_compact_tray_size_and_draws_dot() {
+        let big = vec![255u8; 128 * 128 * 4];
+        let (small, w, h) = downsample_rgba_to(&big, 128, 128, 32);
+        assert_eq!((w, h), (32, 32));
+        assert_eq!(small.len(), 32 * 32 * 4);
+        assert_eq!(&small[0..4], &[255, 255, 255, 255]);
+
+        let base = vec![0u8; 32 * 32 * 4];
+        let with_dot = render_tray_icon_with_dot(&base, 32, 32, [34, 197, 94]);
+        assert_eq!(with_dot.len(), base.len());
+        assert_eq!(&with_dot[0..4], &[0, 0, 0, 0]);
+        let idx = (24 * 32 + 24) * 4;
+        assert_eq!(with_dot[idx], 34);
+        assert_eq!(with_dot[idx + 1], 197);
+        assert_eq!(with_dot[idx + 2], 94);
+        assert_eq!(with_dot[idx + 3], 255);
     }
 }

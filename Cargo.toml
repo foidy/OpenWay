@@ -1,6 +1,6 @@
 [package]
 name = "foidy-openway"
-version = "1.0.2"
+version = "1.0.3"
 description = "Foidy OpenWay - native DPI bypass studio for Windows"
 authors = ["foidy"]
 license = "AGPL-3.0-only"
@@ -38,6 +38,7 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_LibraryLoader",
@@ -49,6 +50,7 @@ windows = { version = "0.58", features = [
     "Win32_Networking_WinSock",
     "Win32_Graphics_Dwm",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -377,6 +377,174 @@ pub fn fill_fake_tls_with_dupsid(
     }
 }
 
+pub fn fill_cloned_tls_client_hello(
+    orig_payload: &[u8],
+    fake_sni: &str,
+    salt: u32,
+    keep_session_id: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    let new_sni = fake_sni.trim();
+    if new_sni.is_empty() || !new_sni.is_ascii() || new_sni.len() > 250 {
+        return false;
+    }
+    if !is_tls_client_hello_start(orig_payload) {
+        return false;
+    }
+    let rec_len = u16::from_be_bytes([orig_payload[3], orig_payload[4]]) as usize;
+    if 5 + rec_len != orig_payload.len() || rec_len < 42 {
+        return false;
+    }
+    let hs_len = ((orig_payload[6] as usize) << 16)
+        | ((orig_payload[7] as usize) << 8)
+        | (orig_payload[8] as usize);
+    if hs_len + 4 != rec_len {
+        return false;
+    }
+
+    let sid_len_pos = 5 + 4 + 2 + 32;
+    if sid_len_pos >= orig_payload.len() {
+        return false;
+    }
+    let sid_len = orig_payload[sid_len_pos] as usize;
+    let mut pos = sid_len_pos + 1 + sid_len;
+    if pos + 2 > orig_payload.len() {
+        return false;
+    }
+
+    let cipher_len = u16::from_be_bytes([orig_payload[pos], orig_payload[pos + 1]]) as usize;
+    pos += 2 + cipher_len;
+    if pos + 1 > orig_payload.len() {
+        return false;
+    }
+
+    let comp_len = orig_payload[pos] as usize;
+    pos += 1 + comp_len;
+    if pos + 2 > orig_payload.len() {
+        return false;
+    }
+
+    let ext_total_pos = pos;
+    let ext_total_len = u16::from_be_bytes([orig_payload[pos], orig_payload[pos + 1]]) as usize;
+    pos += 2;
+    let ext_end = pos + ext_total_len;
+    if ext_end > orig_payload.len() {
+        return false;
+    }
+
+    let mut sni_loc: Option<(usize, usize, usize, usize, usize)> = None;
+    while pos + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([orig_payload[pos], orig_payload[pos + 1]]);
+        let ext_len_pos = pos + 2;
+        let ext_len = u16::from_be_bytes([orig_payload[ext_len_pos], orig_payload[ext_len_pos + 1]]) as usize;
+        pos += 4;
+        if pos + ext_len > ext_end {
+            break;
+        }
+        if ext_type == 0x0000 && ext_len >= 5 {
+            let list_len_pos = pos;
+            let mut sni_pos = pos + 2;
+            while sni_pos + 3 <= pos + ext_len {
+                let name_type = orig_payload[sni_pos];
+                let name_len_pos = sni_pos + 1;
+                let name_len =
+                    u16::from_be_bytes([orig_payload[name_len_pos], orig_payload[name_len_pos + 1]]) as usize;
+                sni_pos += 3;
+                if name_type == 0 && name_len >= 3 && sni_pos + name_len <= pos + ext_len {
+                    sni_loc = Some((
+                        ext_len_pos,
+                        list_len_pos,
+                        name_len_pos,
+                        sni_pos,
+                        sni_pos + name_len,
+                    ));
+                    break;
+                }
+                sni_pos += name_len;
+            }
+            if sni_loc.is_some() {
+                break;
+            }
+        }
+        pos += ext_len;
+    }
+
+    let Some((ext_len_pos, list_len_pos, name_len_pos, name_start, name_end)) = sni_loc else {
+        return false;
+    };
+
+    let old_name_len = name_end - name_start;
+    let delta = new_sni.len() as isize - old_name_len as isize;
+
+    let patch_u16 = |val: usize| -> Option<u16> {
+        let next = val as isize + delta;
+        if next >= 0 && next <= u16::MAX as isize {
+            Some(next as u16)
+        } else {
+            None
+        }
+    };
+
+    let Some(new_rec_len) = patch_u16(rec_len) else {
+        return false;
+    };
+    let Some(new_hs_len) = (hs_len as isize + delta)
+        .try_into()
+        .ok()
+        .filter(|&v: &usize| v <= 0xFF_FFFF)
+    else {
+        return false;
+    };
+    let Some(new_ext_total) = patch_u16(ext_total_len) else {
+        return false;
+    };
+    let old_sni_ext_len = u16::from_be_bytes([orig_payload[ext_len_pos], orig_payload[ext_len_pos + 1]]) as usize;
+    let Some(new_sni_ext_len) = patch_u16(old_sni_ext_len) else {
+        return false;
+    };
+    let old_list_len = u16::from_be_bytes([orig_payload[list_len_pos], orig_payload[list_len_pos + 1]]) as usize;
+    let Some(new_list_len) = patch_u16(old_list_len) else {
+        return false;
+    };
+    let new_name_len = new_sni.len() as u16;
+
+    out.clear();
+    out.reserve((orig_payload.len() as isize + delta) as usize);
+    out.extend_from_slice(&orig_payload[..name_start]);
+    out.extend_from_slice(new_sni.as_bytes());
+    out.extend_from_slice(&orig_payload[name_end..]);
+
+    out[3..5].copy_from_slice(&new_rec_len.to_be_bytes());
+    out[6] = ((new_hs_len >> 16) & 0xFF) as u8;
+    out[7] = ((new_hs_len >> 8) & 0xFF) as u8;
+    out[8] = (new_hs_len & 0xFF) as u8;
+    out[ext_total_pos..ext_total_pos + 2].copy_from_slice(&new_ext_total.to_be_bytes());
+    out[ext_len_pos..ext_len_pos + 2].copy_from_slice(&new_sni_ext_len.to_be_bytes());
+    out[list_len_pos..list_len_pos + 2].copy_from_slice(&new_list_len.to_be_bytes());
+    out[name_len_pos..name_len_pos + 2].copy_from_slice(&new_name_len.to_be_bytes());
+
+    let mut state = salt ^ 0x9E37_79B9;
+    if state == 0 {
+        state = 0xA5A5_5A5A;
+    }
+    for b in &mut out[11..43] {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *b ^= (state & 0xFF) as u8;
+    }
+    if !keep_session_id && sid_len > 0 {
+        for b in &mut out[sid_len_pos + 1..sid_len_pos + 1 + sid_len] {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *b ^= (state & 0xFF) as u8;
+        }
+    }
+
+    true
+}
+
 pub fn build_fake_tls_client_hello(sni: &str) -> Vec<u8> {
     let clean_sni = if sni.trim().is_empty() {
         "www.google.com"
@@ -471,6 +639,25 @@ pub fn build_fake_discord_voice_udp() -> Vec<u8> {
         0xCA, 0x2D, 0xAA, 0x9D, 0xFA, 0xCC,
     ];
     crate::engine::quic::build_valid_quic_v1_initial("steamcommunity.com", &DCID)
+}
+
+pub fn build_fake_stun_request() -> Vec<u8> {
+    let mut tx_id = [0u8; 12];
+    let rng = SystemRandom::new();
+    let _ = rng.fill(&mut tx_id);
+
+    let mut pkt = Vec::with_capacity(100);
+    pkt.extend_from_slice(&0x0001u16.to_be_bytes());
+    pkt.extend_from_slice(&80u16.to_be_bytes());
+    pkt.extend_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+    pkt.extend_from_slice(&tx_id);
+
+    let mut attr_val = [0u8; 76];
+    let _ = rng.fill(&mut attr_val);
+    pkt.extend_from_slice(&0x8022u16.to_be_bytes());
+    pkt.extend_from_slice(&76u16.to_be_bytes());
+    pkt.extend_from_slice(&attr_val);
+    pkt
 }
 
 #[cfg(test)]

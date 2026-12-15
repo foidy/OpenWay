@@ -11,6 +11,13 @@
     <img src="https://img.shields.io/badge/License-AGPL--3.0-10B981?style=flat-square" alt="AGPL-3.0" />
     <img src="https://img.shields.io/badge/Telemetry-Zero-10B981?style=flat-square" alt="Zero Telemetry" />
   </p>
+  <p>
+    <a href="https://github.com/foidy/OpenWay/releases/latest/download/FoidyOpenWay_Setup.exe">
+      <img src="https://img.shields.io/badge/%E2%86%93%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20%C2%B7%20Download-10B981?style=for-the-badge" alt="Скачать / Download Foidy OpenWay" height="42" />
+    </a>
+    <br />
+    <sub>Windows 10/11 (x64) · <code>FoidyOpenWay_Setup.exe</code> · <a href="https://github.com/foidy/OpenWay/releases/latest">Все релизы / Releases</a></sub>
+  </p>
 </div>
 
 ---
@@ -33,7 +40,13 @@
 
 ### 📦 Установка и обновления
 
-1. Скачайте **`FoidyOpenWay_Setup.exe`** со страницы [GitHub Releases](https://github.com/foidy/OpenWay/releases/latest) или установите через [FoidyHub](https://github.com/foidy/FoidyHub).
+<p>
+  <a href="https://github.com/foidy/OpenWay/releases/latest/download/FoidyOpenWay_Setup.exe">
+    <img src="https://img.shields.io/badge/%E2%86%93%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20Foidy%20OpenWay-10B981?style=for-the-badge" alt="Скачать Foidy OpenWay (Windows x64)" height="38" />
+  </a>
+</p>
+
+1. Нажмите кнопку выше, чтобы сразу скачать **`FoidyOpenWay_Setup.exe`** (актуальная версия), либо откройте страницу [GitHub Releases](https://github.com/foidy/OpenWay/releases/latest) или установите через [FoidyHub](https://github.com/foidy/FoidyHub).
 2. Запустите установщик – он установит программу в `C:\Program Files\Foidy OpenWay`, зарегистрирует фоновую службу и создаст ярлыки.
 3. При первом включении OpenWay автоматически загрузит официальный сетевой драйвер и предложит автоподбор под вашего провайдера.
 
@@ -100,7 +113,13 @@ No FoidyHub installation is required. Includes one-click ISP auto-tuning, flexib
 
 ### 📦 Installation & Updates
 
-1. Download **`FoidyOpenWay_Setup.exe`** from [GitHub Releases](https://github.com/foidy/OpenWay/releases/latest) or install via **FoidyHub**.
+<p>
+  <a href="https://github.com/foidy/OpenWay/releases/latest/download/FoidyOpenWay_Setup.exe">
+    <img src="https://img.shields.io/badge/%E2%86%93%20Download%20Foidy%20OpenWay-10B981?style=for-the-badge" alt="Download Foidy OpenWay (Windows x64)" height="38" />
+  </a>
+</p>
+
+1. Click the button above to download **`FoidyOpenWay_Setup.exe`** directly (latest version), or grab it from [GitHub Releases](https://github.com/foidy/OpenWay/releases/latest) / **FoidyHub**.
 2. Run the installer – it installs to `C:\Program Files\Foidy OpenWay`, registers the background service, and creates shortcuts.
 3. On first use, OpenWay downloads the official WinDivert driver and offers ISP auto-tuning.
 

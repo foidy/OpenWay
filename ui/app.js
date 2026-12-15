@@ -65,6 +65,7 @@
     probingSingleIds: new Set(),
     stratPingRefreshing: false,
     helpOpenIds: new Set(),
+    helpCategory: 'all',
     powerToggling: false,
     lastPowerActive: false,
     clipboardSuggestion: null,
@@ -73,7 +74,9 @@
     editingSiteMetaTags: [],
     activeContextTriggerBtn: null,
     hubInstalled: false,
-    appVersion: '1.0.2',
+    appVersion: '1.0.3',
+    settingsTab: 'appearance',
+    pendingConfirmAction: null,
     updateInfo: null,
     updateBannerDismissed: false,
     updateInstalling: false,
@@ -359,6 +362,24 @@
     return sub?.name || '';
   }
 
+  function getIpGroupName(g) {
+    const cat = getCatalog();
+    if (g?.id && cat.ipGroups?.[g.id]?.name) return cat.ipGroups[g.id].name;
+    return g?.name || '';
+  }
+
+  function getIpGroupDesc(g) {
+    const cat = getCatalog();
+    if (g?.id && cat.ipGroups?.[g.id]?.desc) return cat.ipGroups[g.id].desc;
+    return g?.description || '';
+  }
+
+  function getIpSubgroupName(sub) {
+    const cat = getCatalog();
+    if (sub?.id && cat.ipSubgroups?.[sub.id]) return cat.ipSubgroups[sub.id];
+    return sub?.name || '';
+  }
+
   function getAdblockGroupNameById(id, fallback) {
     const cat = getCatalog();
     if (id && cat.adblockGroups?.[id]?.name) return cat.adblockGroups[id].name;
@@ -399,7 +420,9 @@
       return `CDN: ${formatProbeError(str.slice(4))}`;
     }
     switch (str) {
-      case 'stream_interrupted': return t('home.probeStreamInterrupted');
+      case 'stream_interrupted':
+      case 'stream_stalled_16kb':
+        return t('home.probeStreamInterrupted');
       case 'timeout': return t('home.probeTimeout');
       case 'reset': return t('home.probeReset');
       case 'unreachable': return t('home.probeUnreachable');
@@ -1128,6 +1151,7 @@
 
   const MAX_CUSTOM_SITE_TAGS = 10;
   const activeSiteFlipAnims = new Set();
+  const activeHelpFlipAnims = new Set();
 
   function getPresetSiteTags() {
     const lang = window.I18nManager ? window.I18nManager.getLanguage() : 'ru';
@@ -1536,6 +1560,100 @@
     document.getElementById('diag-recent-domains')?.addEventListener('scroll', hideContextMenu, { passive: true });
   }
 
+  const MODAL_FOCUSABLE_SELECTOR = [
+    'a[href]',
+    'button:not([disabled])',
+    'input:not([disabled]):not([type="hidden"])',
+    'select:not([disabled])',
+    'textarea:not([disabled])',
+    'summary',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(', ');
+
+  const modalReturnFocus = new Map();
+
+  function getTopOpenModal() {
+    const candidates = Array.from(
+      document.querySelectorAll('.overlay-backdrop, .welcome-screen, [role="dialog"][aria-modal="true"]')
+    ).filter((el) => {
+      if (
+        el.classList.contains('hidden') ||
+        el.classList.contains('overlay-closing') ||
+        el.classList.contains('welcome-closing')
+      ) {
+        return false;
+      }
+      const style = window.getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    });
+    if (!candidates.length) return null;
+    let top = candidates[0];
+    let topZ = parseInt(window.getComputedStyle(top).zIndex, 10) || 0;
+    for (let i = 1; i < candidates.length; i++) {
+      const z = parseInt(window.getComputedStyle(candidates[i]).zIndex, 10) || 0;
+      if (z >= topZ) {
+        top = candidates[i];
+        topZ = z;
+      }
+    }
+    return top;
+  }
+
+  function isModalElementFocusable(el) {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.hasAttribute('disabled') || el.tabIndex < 0) return false;
+    if (el.closest('.hidden, [hidden], [aria-hidden="true"]')) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const boxEl = el.closest('.toggle-switch') || el;
+    const rect = boxEl.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function getOpenPortalMenu() {
+    if (!state.openDropdownId) return null;
+    return document.querySelector(`.portal-dropdown-menu[data-for-dropdown="${state.openDropdownId}"]`);
+  }
+
+  function getDropdownMenuItems(menuEl) {
+    if (!menuEl) return [];
+    return Array.from(menuEl.querySelectorAll('.dropdown-item:not(.disabled):not([disabled])'));
+  }
+
+  function clearDropdownHighlight(menuEl) {
+    menuEl?.querySelectorAll('.dropdown-item.kb-active').forEach((el) => el.classList.remove('kb-active'));
+  }
+
+  function setDropdownHighlight(menuEl, index) {
+    const items = getDropdownMenuItems(menuEl);
+    if (!items.length) return null;
+    const wrapped = ((index % items.length) + items.length) % items.length;
+    items.forEach((item, i) => item.classList.toggle('kb-active', i === wrapped));
+    items[wrapped].scrollIntoView({ block: 'nearest' });
+    return items[wrapped];
+  }
+
+  function highlightInitialDropdownItem(menuEl, fallbackToLast = false) {
+    const items = getDropdownMenuItems(menuEl);
+    if (!items.length) return null;
+    const selectedIdx = items.findIndex((item) => item.classList.contains('selected'));
+    const targetIdx = selectedIdx >= 0 ? selectedIdx : fallbackToLast ? items.length - 1 : 0;
+    return setDropdownHighlight(menuEl, targetIdx);
+  }
+
+  function moveDropdownHighlight(menuEl, delta) {
+    const items = getDropdownMenuItems(menuEl);
+    if (!items.length) return null;
+    let currentIdx = items.findIndex((item) => item.classList.contains('kb-active'));
+    if (currentIdx < 0) {
+      currentIdx = items.findIndex((item) => item.classList.contains('selected'));
+    }
+    if (currentIdx < 0) {
+      return setDropdownHighlight(menuEl, delta > 0 ? 0 : items.length - 1);
+    }
+    return setDropdownHighlight(menuEl, currentIdx + delta);
+  }
+
   function initDesktopHardening() {
     document.addEventListener(
       'wheel',
@@ -1544,7 +1662,125 @@
       },
       { passive: false }
     );
+
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        const openMenu = getOpenPortalMenu();
+        const focusedTrigger =
+          e.target instanceof Element ? e.target.closest('.dropdown-trigger') : null;
+        const focusedDropdown = focusedTrigger?.closest('.custom-dropdown');
+
+        if (openMenu) {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            moveDropdownHighlight(openMenu, e.key === 'ArrowDown' ? 1 : -1);
+            return;
+          }
+          if (e.key === 'Home') {
+            e.preventDefault();
+            e.stopPropagation();
+            setDropdownHighlight(openMenu, 0);
+            return;
+          }
+          if (e.key === 'End') {
+            e.preventDefault();
+            e.stopPropagation();
+            const items = getDropdownMenuItems(openMenu);
+            if (items.length) setDropdownHighlight(openMenu, items.length - 1);
+            return;
+          }
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            const trigger = state.openDropdownId
+              ? document.querySelector(`#${state.openDropdownId} .dropdown-trigger`)
+              : null;
+            const activeItem =
+              openMenu.querySelector('.dropdown-item.kb-active') ||
+              openMenu.querySelector('.dropdown-item.selected') ||
+              getDropdownMenuItems(openMenu)[0];
+            if (activeItem) {
+              activeItem.click();
+              trigger?.focus();
+            }
+            return;
+          }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            closeAllDropdowns({ restoreFocus: true });
+            return;
+          }
+          if (e.key === 'Tab') {
+            closeAllDropdowns();
+          }
+        } else if (
+          focusedTrigger &&
+          focusedDropdown?.id &&
+          !focusedTrigger.disabled &&
+          (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          openPortalDropdown(focusedDropdown.id, {
+            keyboard: true,
+            initialLast: e.key === 'ArrowUp',
+          });
+          return;
+        }
+
+        if (e.key === 'Tab') {
+          const modal = getTopOpenModal();
+          if (modal) {
+            const focusables = Array.from(modal.querySelectorAll(MODAL_FOCUSABLE_SELECTOR)).filter(
+              isModalElementFocusable
+            );
+            if (!focusables.length) {
+              e.preventDefault();
+              return;
+            }
+            const active = document.activeElement;
+            const currentIndex = focusables.indexOf(active);
+            if (currentIndex === -1) {
+              e.preventDefault();
+              focusables[e.shiftKey ? focusables.length - 1 : 0].focus();
+              return;
+            }
+            if (e.shiftKey && currentIndex === 0) {
+              e.preventDefault();
+              focusables[focusables.length - 1].focus();
+              return;
+            }
+            if (!e.shiftKey && currentIndex === focusables.length - 1) {
+              e.preventDefault();
+              focusables[0].focus();
+              return;
+            }
+          }
+        }
+
+        if (e.key === 'Enter' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+          const target = e.target;
+          if (target instanceof HTMLInputElement && target.type === 'checkbox' && !target.disabled) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            target.click();
+            return;
+          }
+        }
+      },
+      true
+    );
+
     document.addEventListener('keydown', (e) => {
+      if (e.key === 'F1' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        e.preventDefault();
+        toggleHelpModal();
+        return;
+      }
       if (/^F([1-9]|1[0-2])$/.test(e.key)) {
         e.preventDefault();
         return;
@@ -1573,7 +1809,7 @@
           return;
         }
         if (state.openDropdownId) {
-          closeAllDropdowns();
+          closeAllDropdowns({ restoreFocus: true });
           return;
         }
         if (isModalVisible('modal-welcome')) {
@@ -1590,8 +1826,16 @@
           closeModal('modal-site-meta');
           return;
         }
+        if (isModalVisible('modal-app-update')) {
+          closeModal('modal-app-update');
+          return;
+        }
         if (isModalVisible('modal-confirm')) {
           closeModal('modal-confirm');
+          return;
+        }
+        if (isModalVisible('modal-help')) {
+          closeModal('modal-help');
           return;
         }
         if (isModalVisible('modal-settings')) {
@@ -1623,7 +1867,9 @@
     return (
       isModalVisible('modal-welcome') ||
       isModalVisible('modal-settings') ||
+      isModalVisible('modal-help') ||
       isModalVisible('modal-confirm') ||
+      isModalVisible('modal-app-update') ||
       isModalVisible('modal-site-meta') ||
       isModalVisible('modal-probe-picker')
     );
@@ -1634,8 +1880,12 @@
     if (!el) return;
     closeAllDropdowns();
     hideContextMenu();
-    if (document.activeElement && typeof document.activeElement.blur === 'function') {
-      document.activeElement.blur();
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (prevFocus && !el.contains(prevFocus)) {
+      modalReturnFocus.set(id, prevFocus);
+    }
+    if (prevFocus && typeof prevFocus.blur === 'function') {
+      prevFocus.blur();
     }
     el.classList.remove('overlay-closing');
     el.classList.remove('hidden');
@@ -1650,11 +1900,22 @@
     if (document.activeElement && typeof document.activeElement.blur === 'function') {
       document.activeElement.blur();
     }
+    const returnTarget = modalReturnFocus.get(id) || null;
+    modalReturnFocus.delete(id);
     el.classList.add('overlay-closing');
     setTimeout(() => {
       el.classList.add('hidden');
       el.classList.remove('overlay-closing');
       el.setAttribute('aria-hidden', 'true');
+      if (id === 'modal-confirm') {
+        state.pendingConfirmAction = null;
+      }
+      if (returnTarget && returnTarget.isConnected && isModalElementFocusable(returnTarget)) {
+        const top = getTopOpenModal();
+        if (!top || top.contains(returnTarget)) {
+          returnTarget.focus({ preventScroll: true });
+        }
+      }
     }, 140);
   }
 
@@ -1670,11 +1931,18 @@
     });
   }
 
-  function closeAllDropdowns() {
+  function closeAllDropdowns({ restoreFocus = false } = {}) {
+    const prevId = state.openDropdownId;
     state.openDropdownId = null;
     document.querySelectorAll('.custom-dropdown.open').forEach((dd) => dd.classList.remove('open'));
     const portal = document.getElementById('dropdown-portal');
     if (portal) portal.innerHTML = '';
+    if (restoreFocus && prevId) {
+      const trigger = document.querySelector(`#${prevId} .dropdown-trigger`);
+      if (trigger && !trigger.disabled) {
+        trigger.focus();
+      }
+    }
   }
 
   function registerDropdown(wrapperId, labelId, options, selectedValue, onSelect) {
@@ -1686,14 +1954,14 @@
     dropdownRegistry.set(wrapperId, { options, selectedValue, onSelect, labelId });
   }
 
-  function openPortalDropdown(wrapperId) {
+  function openPortalDropdown(wrapperId, { keyboard = false, initialLast = false } = {}) {
     const dd = document.getElementById(wrapperId);
     const cfg = dropdownRegistry.get(wrapperId);
     const portal = document.getElementById('dropdown-portal');
     if (!dd || !cfg || !portal) return;
 
     const trigger = dd.querySelector('.dropdown-trigger');
-    if (!trigger) return;
+    if (!trigger || trigger.disabled) return;
 
     closeAllDropdowns();
     dd.classList.add('open');
@@ -1702,6 +1970,7 @@
     const menu = document.createElement('div');
     menu.className = 'portal-dropdown-menu';
     menu.dataset.forDropdown = wrapperId;
+    menu.setAttribute('role', 'listbox');
 
     const scrollWrap = document.createElement('div');
     scrollWrap.className = 'portal-dropdown-scroll';
@@ -1710,6 +1979,9 @@
       const isSelected = opt.value === cfg.selectedValue;
       const item = document.createElement('button');
       item.type = 'button';
+      item.tabIndex = -1;
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', String(isSelected));
       item.className = `dropdown-item${isSelected ? ' selected' : ''}`;
       item.innerHTML = `
         <span>${escapeHtml(opt.label)}</span>
@@ -1727,6 +1999,12 @@
         cfg.onSelect(opt.value, e);
       });
       scrollWrap.appendChild(item);
+    });
+
+    menu.addEventListener('mouseover', (e) => {
+      const item = e.target.closest('.dropdown-item');
+      if (!item || !menu.contains(item)) return;
+      clearDropdownHighlight(menu);
     });
 
     menu.appendChild(scrollWrap);
@@ -1751,20 +2029,24 @@
       menu.style.top = `${Math.round(rect.bottom + 4)}px`;
       menu.style.transformOrigin = 'top center';
     }
+
+    if (keyboard) {
+      highlightInitialDropdownItem(menu, initialLast);
+    }
   }
 
   function setupPortalDropdowns() {
     document.addEventListener('click', (e) => {
       const trigger = e.target.closest('.dropdown-trigger');
       if (trigger) {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || trigger.disabled) return;
         e.stopPropagation();
         const dd = trigger.closest('.custom-dropdown');
         if (!dd || !dd.id) return;
         if (state.openDropdownId === dd.id) {
           closeAllDropdowns();
         } else {
-          openPortalDropdown(dd.id);
+          openPortalDropdown(dd.id, { keyboard: e.detail === 0 });
         }
         return;
       }
@@ -1781,9 +2063,9 @@
       closeAllDropdowns();
     });
 
-    window.addEventListener('resize', closeAllDropdowns);
-    document.getElementById('app-content')?.addEventListener('scroll', closeAllDropdowns, { passive: true });
-    document.querySelector('#modal-settings .overlay-body')?.addEventListener('scroll', closeAllDropdowns, { passive: true });
+    window.addEventListener('resize', () => closeAllDropdowns());
+    document.getElementById('app-content')?.addEventListener('scroll', () => closeAllDropdowns(), { passive: true });
+    document.getElementById('settings-content')?.addEventListener('scroll', () => closeAllDropdowns(), { passive: true });
   }
 
   function resolveThemeTransitionOptions(source) {
@@ -1931,7 +2213,7 @@
   }
 
   function updateVersionBadges() {
-    const ver = state.appVersion || '1.0.2';
+    const ver = state.appVersion || '1.0.3';
     const tb = document.getElementById('titlebar-version-tag');
     const ab = document.getElementById('about-version-tag');
     if (tb) tb.textContent = `v${ver}`;
@@ -2297,6 +2579,10 @@
     powerBtn.style.setProperty('--bench-dashoffset', `${dashOffset}`);
   }
 
+  function needsMandatoryRetune() {
+    return Boolean(state.config && !state.config.isp_tuned);
+  }
+
   function renderHomeTab() {
     if (!state.config) return;
     const snap = state.snapshot || {
@@ -2338,6 +2624,7 @@
     }
     state.lastPowerActive = isActive;
 
+    const retuneRequired = needsMandatoryRetune();
     let nextTitle;
     let nextSub;
     if (driverBusy || (!driverReady && !state.driverInstallError)) {
@@ -2354,6 +2641,9 @@
       nextSub =
         getStrategyName(snap.active_strategy_id, snap.active_strategy_name) ||
         t('home.statusSubRunning');
+    } else if (retuneRequired) {
+      nextTitle = t('home.statusStopped');
+      nextSub = t('home.statusSubRetuneRequired');
     } else {
       nextTitle = t('home.statusStopped');
       nextSub = t('home.statusSubStopped');
@@ -2383,6 +2673,15 @@
     renderHostsBanner();
     renderVpnBanner();
 
+    const bannerRetune = document.getElementById('banner-retune-required');
+    if (bannerRetune) {
+      bannerRetune.classList.toggle('hidden', !(retuneRequired && !state.benchmarkRunning));
+    }
+    const btnRetune = document.getElementById('btn-home-retune-required');
+    if (btnRetune) {
+      btnRetune.disabled = !driverReady || driverBusy || state.benchmarkRunning;
+    }
+
     const btnAutoPick = document.getElementById('btn-home-autopick');
     if (btnAutoPick) btnAutoPick.disabled = !driverReady || driverBusy || state.benchmarkRunning;
 
@@ -2397,12 +2696,20 @@
       stratOpts,
       state.config.active_strategy_id,
       async (val) => {
+        if (needsMandatoryRetune()) {
+          showToast(t('home.retuneRequiredToast'), 'info');
+          return;
+        }
         state.config.active_strategy_id = val;
         await saveCurrentConfig();
         renderHomeTab();
         renderStrategiesTab();
       }
     );
+    const stratTrigger = document.querySelector('#dd-home-strategy .dropdown-trigger');
+    if (stratTrigger) {
+      stratTrigger.disabled = retuneRequired || state.benchmarkRunning;
+    }
 
     const activeStrat = state.config.strategies.find((s) => s.id === state.config.active_strategy_id);
     document.getElementById('home-strategy-desc').textContent = activeStrat ? getStrategyDesc(activeStrat) : '';
@@ -2774,6 +3081,7 @@
     syncBenchmarkBaseline(state.config, false);
     const currentKey = getEffectiveBenchmarkKey(state.config);
     const shouldShow =
+      !needsMandatoryRetune() &&
       state.benchmarkBaselineKey !== null &&
       currentKey !== state.benchmarkBaselineKey &&
       !state.benchmarkRunning;
@@ -3256,6 +3564,16 @@
     if (!container || !state.config) return;
     container.innerHTML = '';
 
+    const retuneRequired = needsMandatoryRetune();
+    const bannerStratRetune = document.getElementById('banner-strat-retune-required');
+    if (bannerStratRetune) {
+      bannerStratRetune.classList.toggle('hidden', !(retuneRequired && !state.benchmarkRunning));
+    }
+    const btnStratRetune = document.getElementById('btn-strat-retune-required');
+    if (btnStratRetune) {
+      btnStratRetune.disabled = !state.driverStatus?.installed || state.driverInstalling || state.benchmarkRunning;
+    }
+
     const btnBench = document.getElementById('btn-strat-benchmark');
     if (btnBench) {
       btnBench.disabled = !state.driverStatus?.installed || state.driverInstalling || state.benchmarkRunning;
@@ -3288,7 +3606,14 @@
       const routeBadges = Array.isArray(s.route_overrides) && s.route_overrides.length > 0
         ? `<div class="strategy-tags">${s.route_overrides
             .map((ov) => {
-              const svc = ov.service_key === 'youtube' ? 'YouTube' : ov.service_key === 'discord' ? 'Discord' : ov.service_key;
+              const svc =
+                ov.service_key === 'youtube'
+                  ? 'YouTube'
+                  : ov.service_key === 'discord'
+                    ? 'Discord'
+                    : ov.service_key === 'cloudflare'
+                      ? 'Cloudflare'
+                      : ov.service_key;
               const targetName = getStrategyName(
                 ov.strategy_id,
                 ov.strategy_name ||
@@ -3314,7 +3639,7 @@
           ${routeBadges}
         </div>
         <div class="strategy-actions">
-          ${!isSelected ? `<button class="btn-primary btn-sm" data-select-strat="${escapeHtml(s.id)}" type="button">${escapeHtml(t('strategies.selectBtn'))}</button>` : ''}
+          ${!isSelected ? `<button class="btn-primary btn-sm" data-select-strat="${escapeHtml(s.id)}" type="button"${retuneRequired || state.benchmarkRunning ? ' disabled' : ''}>${escapeHtml(t('strategies.selectBtn'))}</button>` : ''}
         </div>
       `;
       container.appendChild(card);
@@ -3390,65 +3715,211 @@
     const q = state.listSearch.trim().toLowerCase();
 
     if (isIp) {
-      const rules = state.config.ip_rules.filter(
+      const allIpRules = state.config.ip_rules || [];
+      const rules = allIpRules.filter(
         (r) => !q || r.cidr.toLowerCase().includes(q) || r.label.toLowerCase().includes(q)
       );
-      const activeIpCount = state.config.ip_rules.filter((r) => r.enabled).length;
-      const sec = document.createElement('div');
-      sec.className = 'lists-section';
-      sec.innerHTML = `
-        <div class="lists-section-head">
-          <div class="lists-section-title-group">
-            <h3 class="lists-section-title">${escapeHtml(t('lists.sectionIpRules'))}</h3>
-            <span class="badge">${rules.length}</span>
-          </div>
-          <span class="lists-section-meta" data-section-meta="ip">${escapeHtml(
-            t('lists.enabledOfTotal', { active: activeIpCount, total: state.config.ip_rules.length })
-          )}</span>
-        </div>
-      `;
+      const allIpGroups = state.config.ip_groups || [];
+      const ipGroups = allIpGroups.filter((g) => {
+        if (!q) return true;
+        return (
+          g.name.toLowerCase().includes(q) ||
+          getIpGroupName(g).toLowerCase().includes(q) ||
+          g.description.toLowerCase().includes(q) ||
+          getIpGroupDesc(g).toLowerCase().includes(q) ||
+          (g.subgroups || []).some(
+            (sub) =>
+              sub.name.toLowerCase().includes(q) ||
+              getIpSubgroupName(sub).toLowerCase().includes(q) ||
+              sub.cidr.toLowerCase().includes(q)
+          )
+        );
+      });
 
-      const wrap = document.createElement('div');
-      wrap.className = 'sites-grid';
-      if (rules.length === 0) {
-        wrap.innerHTML = q
-          ? `<div class="card empty-state"><div>${escapeHtml(t('lists.emptySearch', { query: state.listSearch.trim() }))}</div><button class="btn-secondary btn-sm empty-state-action" data-reset-lists-search="1" type="button">${escapeHtml(t('lists.resetSearch'))}</button></div>`
-          : `<div class="card empty-state">${escapeHtml(t('lists.emptyUserSites'))}</div>`;
-      } else {
-        rules.forEach((r) => {
-          const isExclude = r.list_kind === 'exclude';
+      if (q && rules.length === 0 && ipGroups.length === 0) {
+        body.innerHTML = `<div class="card empty-state"><div>${escapeHtml(
+          t('lists.emptySearch', { query: state.listSearch.trim() })
+        )}</div><button class="btn-secondary btn-sm empty-state-action" data-reset-lists-search="1" type="button">${escapeHtml(
+          t('lists.resetSearch')
+        )}</button></div>`;
+        return;
+      }
+
+      if (!q || rules.length > 0) {
+        const ipUserSecKey = 'ip:user';
+        const ipUserCollapsed = !q && state.collapsedListSections.has(ipUserSecKey);
+        const activeIpCount = allIpRules.filter((r) => r.enabled).length;
+        const sec = document.createElement('div');
+        sec.className = `lists-section${ipUserCollapsed ? ' is-collapsed' : ''}`;
+        sec.dataset.listSection = ipUserSecKey;
+        sec.innerHTML = `
+          <div class="lists-section-head">
+            <button class="lists-section-toggle" type="button" data-toggle-list-section="${escapeHtml(ipUserSecKey)}" aria-expanded="${String(!ipUserCollapsed)}">
+              <div class="lists-section-title-group">
+                <svg class="lists-section-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+                <h3 class="lists-section-title">${escapeHtml(t('lists.sectionUserIpRules'))}</h3>
+                <span class="badge">${rules.length}</span>
+              </div>
+              ${
+                allIpRules.length > 0
+                  ? `<span class="lists-section-meta" data-section-meta="ip">${escapeHtml(
+                      t('lists.enabledOfTotal', { active: activeIpCount, total: allIpRules.length })
+                    )}</span>`
+                  : ''
+              }
+            </button>
+          </div>
+        `;
+
+        const secBody = document.createElement('div');
+        secBody.className = 'lists-section-body';
+        const secInner = document.createElement('div');
+        secInner.className = 'lists-section-inner';
+        const wrap = document.createElement('div');
+        wrap.className = 'sites-grid';
+        if (rules.length === 0) {
+          wrap.innerHTML = `<div class="card empty-state">${escapeHtml(t('lists.emptyIpRules'))}</div>`;
+        } else {
+          rules.forEach((r) => {
+            const isExclude = r.list_kind === 'exclude';
+            const card = document.createElement('div');
+            card.className = `site-card${r.enabled ? '' : ' is-disabled'}`;
+            card.innerHTML = `
+              <div class="site-card-top">
+                <div class="site-card-left">
+                  <div class="site-icon-box ${isExclude ? 'is-exclude' : 'is-ip'}" aria-hidden="true">${SVG_BRAND.ipNode}</div>
+                  <div class="site-info">
+                    <div class="site-title-row">
+                      <span class="site-title">${escapeHtml(r.label)}</span>
+                      <span class="site-domain-code">${escapeHtml(r.cidr)}</span>
+                      <span class="badge ${isExclude ? 'badge-warn' : 'badge-primary'}">${escapeHtml(
+                        isExclude ? t('lists.tabExclude') : t('lists.tabInclude')
+                      )}</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="site-card-controls">
+                  <label class="toggle-switch">
+                    <input type="checkbox" data-toggle-ip="${escapeHtml(r.id)}" ${r.enabled ? 'checked' : ''} />
+                    <span class="toggle-slider"></span>
+                  </label>
+                  <button class="btn-icon danger" data-del-ip="${escapeHtml(r.id)}" type="button" data-tooltip="${escapeHtml(t('lists.deleteSite'))}">
+                    ${TRASH_SVG}
+                  </button>
+                </div>
+              </div>
+            `;
+            wrap.appendChild(card);
+          });
+        }
+        secInner.appendChild(wrap);
+        secBody.appendChild(secInner);
+        sec.appendChild(secBody);
+        body.appendChild(sec);
+      }
+
+      if (ipGroups.length > 0) {
+        const ipGrpSecKey = 'ip:groups';
+        const ipGrpCollapsed = !q && state.collapsedListSections.has(ipGrpSecKey);
+        const activeIpGrpCount = allIpGroups.filter((g) => g.enabled).length;
+        const grpSection = document.createElement('div');
+        grpSection.className = `lists-section${ipGrpCollapsed ? ' is-collapsed' : ''}`;
+        grpSection.dataset.listSection = ipGrpSecKey;
+        grpSection.innerHTML = `
+          <div class="lists-section-head">
+            <button class="lists-section-toggle" type="button" data-toggle-list-section="${escapeHtml(ipGrpSecKey)}" aria-expanded="${String(!ipGrpCollapsed)}">
+              <div class="lists-section-title-group">
+                <svg class="lists-section-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+                <h3 class="lists-section-title">${escapeHtml(t('lists.sectionBuiltinIpGroups'))}</h3>
+                <span class="badge">${ipGroups.length}</span>
+              </div>
+              <span class="lists-section-meta" data-section-meta="ip-groups">${escapeHtml(
+                t('lists.enabledOfTotal', { active: activeIpGrpCount, total: allIpGroups.length })
+              )}</span>
+            </button>
+          </div>
+        `;
+
+        const grpBody = document.createElement('div');
+        grpBody.className = 'lists-section-body';
+        const grpInner = document.createElement('div');
+        grpInner.className = 'lists-section-inner';
+        const grpWrap = document.createElement('div');
+        grpWrap.className = 'sites-grid';
+
+        ipGroups.forEach((g) => {
+          const isExclude = g.list_kind === 'exclude';
+          const subs = Array.isArray(g.subgroups) ? g.subgroups : [];
+          const expanded = state.expandedGroups.has(g.id);
+          const activeSubCount = subs.filter((s) => s.enabled).length;
+          const expandLabel = expanded
+            ? t('lists.collapseDomains')
+            : t('lists.expandSubnets', { active: activeSubCount, total: subs.length });
+
+          const innerDrawerHtml = `<div class="subgroups-drawer">${subs
+            .map(
+              (sub) => `
+                <div class="subgroup-row${!g.enabled || !sub.enabled ? ' is-muted' : ''}" data-ip-subgroup-id="${escapeHtml(sub.id)}">
+                  <div class="subgroup-left">
+                    <span class="subgroup-icon-box" aria-hidden="true">${SVG_BRAND.ipNode}</span>
+                    <div class="subgroup-info">
+                      <div class="subgroup-name-row">
+                        <span class="subgroup-name">${escapeHtml(getIpSubgroupName(sub))}</span>
+                        <span class="site-domain-code">${escapeHtml(sub.cidr)}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <label class="toggle-switch">
+                    <input type="checkbox" data-toggle-ip-subgroup="${escapeHtml(g.id)}:${escapeHtml(sub.id)}" ${sub.enabled ? 'checked' : ''} ${!g.enabled ? 'disabled' : ''} />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              `
+            )
+            .join('')}</div>`;
+
           const card = document.createElement('div');
-          card.className = `site-card${r.enabled ? '' : ' is-disabled'}`;
+          card.className = `site-card${g.enabled ? '' : ' is-disabled'}${expanded ? ' is-expanded' : ''}`;
+          card.dataset.ipGroupCard = g.id;
           card.innerHTML = `
             <div class="site-card-top">
-              <div class="site-card-left">
-                <div class="site-icon-box ${isExclude ? 'is-exclude' : 'is-ip'}" aria-hidden="true">${SVG_BRAND.ipNode}</div>
+              <div class="site-card-left is-clickable" data-expand-ip-group="${escapeHtml(g.id)}">
+                <div class="site-icon-box ${isExclude ? 'is-exclude' : 'is-ip'}" aria-hidden="true">${isExclude ? SVG_BRAND.shield : SVG_BRAND.ipNode}</div>
                 <div class="site-info">
                   <div class="site-title-row">
-                    <span class="site-title">${escapeHtml(r.label)}</span>
-                    <span class="site-domain-code">${escapeHtml(r.cidr)}</span>
+                    <span class="site-title">${escapeHtml(getIpGroupName(g))}</span>
                     <span class="badge ${isExclude ? 'badge-warn' : 'badge-primary'}">${escapeHtml(
                       isExclude ? t('lists.tabExclude') : t('lists.tabInclude')
                     )}</span>
+                    <span class="badge" data-ip-group-count-badge="${escapeHtml(g.id)}">${escapeHtml(
+                      t('lists.subnetsCount', { count: activeSubCount })
+                    )}</span>
                   </div>
+                  <div class="site-sub">${escapeHtml(getIpGroupDesc(g))}</div>
                 </div>
               </div>
               <div class="site-card-controls">
+                <button class="btn-secondary btn-sm expand-btn${expanded ? ' is-open' : ''}" data-expand-ip-group="${escapeHtml(g.id)}" type="button"><span data-ip-group-expand-label="${escapeHtml(g.id)}">${escapeHtml(expandLabel)}</span>${CHEVRON_DOWN_SVG}</button>
                 <label class="toggle-switch">
-                  <input type="checkbox" data-toggle-ip="${escapeHtml(r.id)}" ${r.enabled ? 'checked' : ''} />
+                  <input type="checkbox" data-toggle-ip-group="${escapeHtml(g.id)}" ${g.enabled ? 'checked' : ''} />
                   <span class="toggle-slider"></span>
                 </label>
-                <button class="btn-icon danger" data-del-ip="${escapeHtml(r.id)}" type="button" data-tooltip="${escapeHtml(t('lists.deleteSite'))}">
-                  ${TRASH_SVG}
-                </button>
               </div>
             </div>
+            <div class="card-drawer-collapse"><div class="card-drawer-inner">${innerDrawerHtml}</div></div>
           `;
-          wrap.appendChild(card);
+          grpWrap.appendChild(card);
         });
+
+        grpInner.appendChild(grpWrap);
+        grpBody.appendChild(grpInner);
+        grpSection.appendChild(grpBody);
+        body.appendChild(grpSection);
       }
-      sec.appendChild(wrap);
-      body.appendChild(sec);
       return;
     }
 
@@ -4566,9 +5037,13 @@
     const setAutostart = document.getElementById('set-autostart');
     if (setAutostart) setAutostart.checked = autostartOn;
     document.getElementById('set-auto-start-bypass').checked = Boolean(state.config.auto_start_bypass);
+    const setAutoPauseVpn = document.getElementById('set-auto-pause-on-vpn');
+    if (setAutoPauseVpn) setAutoPauseVpn.checked = Boolean(state.config.auto_pause_on_vpn);
     const minTrayOn = state.config.close_action !== 'quit';
     const setMinTray = document.getElementById('set-minimize-to-tray');
     if (setMinTray) setMinTray.checked = minTrayOn;
+    const setTrayStatusIcon = document.getElementById('set-tray-status-icon');
+    if (setTrayStatusIcon) setTrayStatusIcon.checked = Boolean(state.config.show_tray_status_icon);
 
     const rowStartMin = document.getElementById('row-start-minimized');
     const wrapStartMin = document.getElementById('toggle-wrap-start-minimized');
@@ -4592,10 +5067,15 @@
     const setDoh = document.getElementById('set-doh-enabled');
     const dohOn = state.config.doh_enabled !== false;
     if (setDoh) setDoh.checked = dohOn;
-    document.getElementById('row-doh-provider')?.classList.toggle('is-row-muted', !dohOn);
+    const rowDoh = document.getElementById('row-doh-provider');
+    rowDoh?.classList.toggle('is-row-muted', !dohOn);
+    const dohTrigger = rowDoh?.querySelector('.dropdown-trigger');
+    if (dohTrigger) dohTrigger.disabled = !dohOn;
     document.getElementById('set-game-ports').value = state.config.game_filter_ports || '1024-65535';
     const setTgPort = document.getElementById('set-tg-proxy-port');
     if (setTgPort) setTgPort.value = String(state.config.tg_proxy_port || 1080);
+
+    syncSettingsPaneHeading();
 
     registerDropdown(
       'dd-quic-mode',
@@ -4630,7 +5110,25 @@
       }
     );
 
+    registerDropdown(
+      'dd-auto-sync-sources',
+      'dd-auto-sync-sources-label',
+      [
+        { value: 'manual', label: t('settings.autoSyncManual') },
+        { value: 'on_startup', label: t('settings.autoSyncOnStartup') },
+      ],
+      state.config.auto_sync_sources || 'manual',
+      async (val) => {
+        state.config.auto_sync_sources = val;
+        await saveCurrentConfig();
+      }
+    );
+
     updateVersionBadges();
+    const aboutUpdateDot = document.getElementById('settings-about-update-dot');
+    if (aboutUpdateDot) {
+      aboutUpdateDot.classList.toggle('hidden', !Boolean(state.updateInfo?.has_update));
+    }
     const aboutStatus = document.getElementById('about-update-status');
     if (aboutStatus && state.updateInfo) {
       if (state.updateInfo.has_update) {
@@ -4642,6 +5140,27 @@
         aboutStatus.textContent = '';
         aboutStatus.classList.remove('is-available');
       }
+    }
+  }
+
+  const SETTINGS_TAB_HEADING_KEYS = {
+    appearance: 'settings.appearanceSection',
+    startup: 'settings.startupSection',
+    network: 'settings.engineSection',
+    data: 'settings.dataSection',
+    about: 'settings.tabAbout',
+  };
+
+  function syncSettingsPaneHeading() {
+    const tab = state.settingsTab || 'appearance';
+    const headerEl = document.getElementById('settings-main-header');
+    const titleEl = document.getElementById('settings-pane-heading');
+    const isAbout = tab === 'about';
+    if (headerEl) headerEl.classList.toggle('is-about', isAbout);
+    if (titleEl) {
+      titleEl.classList.toggle('hidden', isAbout);
+      const key = SETTINGS_TAB_HEADING_KEYS[tab] || 'settings.appearanceSection';
+      titleEl.textContent = t(key);
     }
   }
 
@@ -4659,46 +5178,272 @@
     }
   }
 
+  const HELP_ITEM_META = {
+    'youtube-slow': {
+      cat: 'services',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="7.5 4.5 19.5 12 7.5 19.5 7.5 4.5"></polygon></svg>',
+      actions: [
+        { key: 'settings-network', labelKey: 'help.actionNetworkSettings' },
+        { key: 'strategies', labelKey: 'help.actionStrategies' },
+      ],
+    },
+    'discord-voice': {
+      cat: 'services',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"></path><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"></path><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"></path></svg>',
+      actions: [{ key: 'strategies', labelKey: 'help.actionStrategies' }],
+    },
+    'mobile-tethering': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="2" ry="2"></rect><line x1="12" y1="17.5" x2="12.01" y2="17.5"></line></svg>',
+      actions: [{ key: 'strategies', labelKey: 'help.actionStrategies' }],
+    },
+    'site-not-opening': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>',
+      actions: [{ key: 'lists-include', labelKey: 'help.actionLists' }],
+    },
+    'ru-sites-issue': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>',
+      actions: [{ key: 'lists-exclude', labelKey: 'help.actionExclusions' }],
+    },
+    'telegram-issue': {
+      cat: 'services',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>',
+      actions: [{ key: 'home', labelKey: 'help.actionHome' }],
+    },
+    'start-error-conflicts': {
+      cat: 'issues',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>',
+      actions: [{ key: 'diagnostics', labelKey: 'help.actionDiagnostics' }],
+    },
+    'vpn-compatibility': {
+      cat: 'issues',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>',
+      actions: [],
+    },
+  };
+
+  const HELP_DEFAULT_ICON =
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>';
+
+  const HELP_ACTION_ARROW_SVG =
+    '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>';
+
   function getLocalizedHelpData() {
     const lang = window.I18nManager ? window.I18nManager.getLanguage() : 'ru';
     const root = window.OPENWAY_LOCALES || {};
     return root[lang]?.help || root.ru?.help || { items: [] };
   }
 
-  function renderHelpTab() {
+  function openHelpModal() {
+    if (
+      isModalVisible('modal-welcome') ||
+      isModalVisible('modal-confirm') ||
+      isModalVisible('modal-app-update') ||
+      isModalVisible('modal-site-meta') ||
+      isModalVisible('modal-probe-picker')
+    ) {
+      return;
+    }
+    if (isModalVisible('modal-settings')) {
+      closeModal('modal-settings');
+    }
+    renderHelpTab();
+    openModal('modal-help');
+  }
+
+  function toggleHelpModal() {
+    if (isModalVisible('modal-help')) {
+      closeModal('modal-help');
+    } else {
+      openHelpModal();
+    }
+  }
+
+  function renderHelpTab(options = {}) {
     const listWrap = document.getElementById('help-faq-list');
     if (!listWrap) return;
 
     const help = getLocalizedHelpData();
-    const items = help.items || [];
+    const allItems = help.items || [];
+    const activeCat = state.helpCategory || 'all';
+
+    const catCounts = { all: allItems.length, services: 0, network: 0, issues: 0 };
+    allItems.forEach((item) => {
+      const cat = (HELP_ITEM_META[item.id] || { cat: 'issues' }).cat;
+      if (Object.prototype.hasOwnProperty.call(catCounts, cat)) {
+        catCounts[cat] += 1;
+      }
+    });
+    document.querySelectorAll('#help-filter-pills [data-help-cat-count]').forEach((el) => {
+      const cat = el.dataset.helpCatCount;
+      if (cat && Object.prototype.hasOwnProperty.call(catCounts, cat)) {
+        el.textContent = String(catCounts[cat]);
+      }
+    });
+
+    const reduceMotion = prefersReducedMotion();
+    const shouldFlip = Boolean(options.flip && !reduceMotion);
+    const firstSnapshots = new Map();
+
+    if (shouldFlip) {
+      for (const anim of activeHelpFlipAnims) {
+        try {
+          anim.cancel();
+        } catch (_) {}
+      }
+      activeHelpFlipAnims.clear();
+
+      listWrap.querySelectorAll('.help-faq-item[data-help-id]').forEach((card) => {
+        const id = card.dataset.helpId;
+        if (!id) return;
+        const rect = card.getBoundingClientRect();
+        firstSnapshots.set(id, {
+          rect,
+          width: rect.width,
+          height: rect.height,
+          clone: card.cloneNode(true),
+        });
+      });
+    }
+
+    const items = allItems.filter((item) => {
+      const meta = HELP_ITEM_META[item.id] || { cat: 'issues' };
+      return activeCat === 'all' || meta.cat === activeCat;
+    });
 
     listWrap.innerHTML = '';
+
     items.forEach((item) => {
+      const meta = HELP_ITEM_META[item.id] || { cat: 'issues', icon: HELP_DEFAULT_ICON, actions: [] };
       const isOpen = state.helpOpenIds.has(item.id);
       const card = document.createElement('div');
       card.className = `help-faq-item${isOpen ? ' is-open' : ''}`;
       card.dataset.helpId = item.id;
 
       const stepsHtml = (item.steps || [])
-        .map((step) => `<li>${escapeHtml(step)}</li>`)
+        .map((step) => `<li><span>${escapeHtml(step)}</span></li>`)
         .join('');
+
+      const actionsHtml =
+        meta.actions && meta.actions.length
+          ? `<div class="help-faq-actions">${meta.actions
+              .map(
+                (act) =>
+                  `<button type="button" class="btn-secondary btn-sm help-faq-action-btn" data-help-action="${escapeHtml(act.key)}"><span>${escapeHtml(t(act.labelKey))}</span>${HELP_ACTION_ARROW_SVG}</button>`
+              )
+              .join('')}</div>`
+          : '';
 
       card.innerHTML = `
         <button class="help-faq-trigger" type="button" aria-expanded="${isOpen ? 'true' : 'false'}">
-          <div class="help-faq-head-text">
-            <span class="help-faq-question">${escapeHtml(item.question)}</span>
-            <span class="help-faq-summary">${escapeHtml(item.summary)}</span>
+          <div class="help-faq-trigger-left">
+            <span class="help-faq-icon" aria-hidden="true">${meta.icon || HELP_DEFAULT_ICON}</span>
+            <div class="help-faq-head-text">
+              <span class="help-faq-question">${escapeHtml(item.question)}</span>
+              <span class="help-faq-summary">${escapeHtml(item.summary)}</span>
+            </div>
           </div>
           ${CHEVRON_DOWN_SVG}
         </button>
-        <div class="help-faq-collapse">
+        <div class="help-faq-collapse" aria-hidden="${isOpen ? 'false' : 'true'}">
           <div class="help-faq-body">
             <ol class="help-faq-steps">${stepsHtml}</ol>
+            ${actionsHtml}
           </div>
         </div>
       `;
       listWrap.appendChild(card);
     });
+
+    if (options.resetScroll) {
+      const modalBody = document.getElementById('help-modal-body');
+      if (modalBody) modalBody.scrollTop = 0;
+    }
+
+    if (shouldFlip && firstSnapshots.size > 0) {
+      const FLIP_EASE = 'cubic-bezier(0.23, 1, 0.32, 1)';
+      const ENTER_STAGGER_MS = [0, 20, 40, 60, 80, 100];
+      const trackAnim = (anim) => {
+        if (!anim) return;
+        activeHelpFlipAnims.add(anim);
+        const done = () => activeHelpFlipAnims.delete(anim);
+        anim.onfinish = done;
+        anim.oncancel = done;
+      };
+
+      const nextListRect = listWrap.getBoundingClientRect();
+      const nextCards = Array.from(listWrap.querySelectorAll('.help-faq-item[data-help-id]'));
+      const nextIds = new Set(nextCards.map((c) => c.dataset.helpId));
+
+      firstSnapshots.forEach((snap, id) => {
+        if (nextIds.has(id)) return;
+        const ghost = snap.clone;
+        ghost.classList.add('help-faq-flip-ghost');
+        ghost.removeAttribute('data-help-id');
+        ghost.style.left = `${Math.round(snap.rect.left - nextListRect.left)}px`;
+        ghost.style.top = `${Math.round(snap.rect.top - nextListRect.top)}px`;
+        ghost.style.width = `${Math.round(snap.width)}px`;
+        ghost.style.height = `${Math.round(snap.height)}px`;
+        listWrap.appendChild(ghost);
+        if (typeof ghost.animate === 'function') {
+          const anim = ghost.animate(
+            [
+              { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+              { opacity: 0, transform: 'translate3d(0, 0, 0) scale(0.95)' },
+            ],
+            { duration: 150, easing: FLIP_EASE, fill: 'forwards' }
+          );
+          anim.onfinish = () => {
+            ghost.remove();
+            activeHelpFlipAnims.delete(anim);
+          };
+          anim.oncancel = () => {
+            ghost.remove();
+            activeHelpFlipAnims.delete(anim);
+          };
+          activeHelpFlipAnims.add(anim);
+        } else {
+          ghost.remove();
+        }
+      });
+
+      let enterIdx = 0;
+      nextCards.forEach((card) => {
+        if (typeof card.animate !== 'function') return;
+        const id = card.dataset.helpId;
+        const first = firstSnapshots.get(id);
+        const lastRect = card.getBoundingClientRect();
+        if (first) {
+          const dx = first.rect.left - lastRect.left;
+          const dy = first.rect.top - lastRect.top;
+          if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
+            trackAnim(
+              card.animate(
+                [
+                  { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+                  { transform: 'translate3d(0, 0, 0)' },
+                ],
+                { duration: 245, easing: FLIP_EASE }
+              )
+            );
+          }
+        } else {
+          const delay = ENTER_STAGGER_MS[Math.min(enterIdx, ENTER_STAGGER_MS.length - 1)];
+          enterIdx += 1;
+          trackAnim(
+            card.animate(
+              [
+                { opacity: 0, transform: 'translate3d(0, 7px, 0) scale(0.975)' },
+                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+              ],
+              { duration: 190, delay, easing: FLIP_EASE, fill: 'backwards' }
+            )
+          );
+        }
+      });
+    }
   }
 
   async function navigateToTab(tab) {
@@ -4719,8 +5464,6 @@
       snapshotGridFlip(document.getElementById('diag-checks-grid'));
       snapshotGridFlip(document.getElementById('diag-issues-grid'));
       await refreshDiagnostics(false);
-    } else if (tab === 'help') {
-      renderHelpTab();
     }
   }
 
@@ -4786,7 +5529,7 @@
   function shouldShowOnboardingOnStartup() {
     try {
       if (state.config?.start_minimized) return false;
-      if (state.config?.onboarding_completed || state.config?.first_run_tuned) return false;
+      if (state.config?.onboarding_completed || state.config?.isp_tuned) return false;
       if (localStorage.getItem('openway_onboarding_seen') === 'true') return false;
       return true;
     } catch (_) {
@@ -4849,7 +5592,7 @@
       autoBypass.checked = Boolean(state.config.auto_start_bypass);
     }
 
-    const isRetune = Boolean(state.config?.first_run_tuned);
+    const isRetune = Boolean(state.config?.isp_tuned);
     const titleEl = document.getElementById('welcome-step2-title');
     const subEl = document.getElementById('welcome-step2-subtitle');
     if (titleEl) {
@@ -5350,7 +6093,7 @@
         state.snapshot = await invoke('stop_bypass');
         state.wasBypassRunning = false;
         showToast(t('toasts.bypassStopped'), 'info');
-      } else if (state.config && !state.config.first_run_tuned) {
+      } else if (needsMandatoryRetune()) {
         state.powerToggling = false;
         await runAutoBenchmark();
         return;
@@ -5799,6 +6542,7 @@
     });
     document.getElementById('btn-home-retry-driver')?.addEventListener('click', installDriverFlow);
     document.getElementById('btn-home-reset-hosts')?.addEventListener('click', resetHostsFlow);
+    document.getElementById('btn-home-retune-required')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('btn-home-autopick')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('btn-probe-services')?.addEventListener('click', runServiceProbes);
 
@@ -5828,10 +6572,15 @@
     });
 
     document.getElementById('btn-strat-refresh-ping')?.addEventListener('click', refreshActiveStrategyPing);
+    document.getElementById('btn-strat-retune-required')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('btn-strat-benchmark')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('strategies-list')?.addEventListener('click', async (e) => {
       const btn = e.target.closest('button[data-select-strat]');
       if (!btn || !state.config) return;
+      if (needsMandatoryRetune()) {
+        showToast(t('home.retuneRequiredToast'), 'info');
+        return;
+      }
       state.config.active_strategy_id = btn.dataset.selectStrat;
       await saveCurrentConfig();
       renderHomeTab();
@@ -6286,6 +7035,43 @@
           }
           await saveCurrentConfig();
         }
+      } else if (input.dataset.toggleIpGroup) {
+        const grp = (state.config.ip_groups || []).find((g) => g.id === input.dataset.toggleIpGroup);
+        if (grp) {
+          grp.enabled = input.checked;
+          cardEl?.classList.toggle('is-disabled', !grp.enabled);
+          cardEl?.querySelectorAll('.subgroup-row').forEach((rowEl) => {
+            const subInput = rowEl.querySelector('input[data-toggle-ip-subgroup]');
+            if (subInput) {
+              subInput.disabled = !grp.enabled;
+              rowEl.classList.toggle('is-muted', !grp.enabled || !subInput.checked);
+            }
+          });
+          const allIpGrps = state.config.ip_groups || [];
+          const metaEl = listsBody.querySelector('[data-section-meta="ip-groups"]');
+          if (metaEl) {
+            metaEl.textContent = t('lists.enabledOfTotal', {
+              active: allIpGrps.filter((g) => g.enabled).length,
+              total: allIpGrps.length,
+            });
+          }
+          await saveCurrentConfig();
+        }
+      } else if (input.dataset.toggleIpSubgroup) {
+        const [grpId, subId] = input.dataset.toggleIpSubgroup.split(':');
+        const grp = (state.config.ip_groups || []).find((g) => g.id === grpId);
+        const sub = grp?.subgroups?.find((s) => s.id === subId);
+        if (grp && sub) {
+          sub.enabled = input.checked;
+          const rowEl = input.closest('.subgroup-row');
+          rowEl?.classList.toggle('is-muted', !grp.enabled || !sub.enabled);
+          const activeSubs = (grp.subgroups || []).filter((s) => s.enabled).length;
+          const countBadge = cardEl?.querySelector(`[data-ip-group-count-badge="${CSS.escape(grp.id)}"]`);
+          if (countBadge) {
+            countBadge.textContent = t('lists.subnetsCount', { count: activeSubs });
+          }
+          await saveCurrentConfig();
+        }
       }
     });
 
@@ -6365,6 +7151,29 @@
               : hasSubs
               ? t('lists.expandServices', { active: activeSubCount, total: grp.subgroups.length })
               : t('lists.expandDomains');
+          }
+        }
+        return;
+      }
+      const expandIpGrpBtn = e.target.closest('[data-expand-ip-group]');
+      if (expandIpGrpBtn) {
+        const id = expandIpGrpBtn.dataset.expandIpGroup;
+        const card = expandIpGrpBtn.closest('.site-card');
+        const nextOpen = !state.expandedGroups.has(id);
+        if (nextOpen) state.expandedGroups.add(id);
+        else state.expandedGroups.delete(id);
+        if (card) {
+          card.classList.toggle('is-expanded', nextOpen);
+          const btnEl = card.querySelector(`button.expand-btn[data-expand-ip-group="${CSS.escape(id)}"]`);
+          btnEl?.classList.toggle('is-open', nextOpen);
+          const lblEl = card.querySelector(`[data-ip-group-expand-label="${CSS.escape(id)}"]`);
+          const grp = (state.config.ip_groups || []).find((g) => g.id === id);
+          if (lblEl && grp) {
+            const subs = Array.isArray(grp.subgroups) ? grp.subgroups : [];
+            const activeSubCount = subs.filter((s) => s.enabled).length;
+            lblEl.textContent = nextOpen
+              ? t('lists.collapseDomains')
+              : t('lists.expandSubnets', { active: activeSubCount, total: subs.length });
           }
         }
         return;
@@ -6580,19 +7389,69 @@
       renderDiagnosticsTab(true);
     });
     document.getElementById('btn-logs-copy')?.addEventListener('click', async () => {
-      const text = state.logs.map((l) => `[${l.time}] [${l.level.toUpperCase()}] ${l.message}`).join('\n');
+      const rawText = state.logs.map((l) => `[${l.time}] [${l.level.toUpperCase()}] ${l.message}`).join('\n');
+      const text = rawText.replace(
+        /(^|[^a-zA-Z0-9])[A-Za-z]:([\\/])Users\2(?!(?:Public|Default|All Users)(?:[\\/]|$))[^\\/\r\n"')\]>|]+/gi,
+        '$1%USERPROFILE%'
+      );
       try {
         await navigator.clipboard.writeText(text);
         showToast(t('toasts.logsCopied'), 'success');
       } catch (_) {}
     });
 
+    document.getElementById('btn-open-help')?.addEventListener('click', () => {
+      openHelpModal();
+    });
+
     document.getElementById('btn-open-settings')?.addEventListener('click', () => {
+      if (isModalVisible('modal-help')) {
+        closeModal('modal-help');
+      }
       renderSettingsModal();
       openModal('modal-settings');
     });
 
+    document.querySelectorAll('#help-filter-pills .tag-filter-pill').forEach((pill) => {
+      pill.addEventListener('click', () => {
+        const nextCat = pill.dataset.helpCat || 'all';
+        if (nextCat === state.helpCategory) return;
+        state.helpCategory = nextCat;
+        document.querySelectorAll('#help-filter-pills .tag-filter-pill').forEach((p) => {
+          const active = p === pill;
+          p.classList.toggle('active', active);
+          p.setAttribute('aria-selected', String(active));
+        });
+        renderHelpTab({ flip: true, resetScroll: true });
+      });
+    });
+
     document.getElementById('help-faq-list')?.addEventListener('click', (e) => {
+      const actionBtn = e.target.closest('[data-help-action]');
+      if (actionBtn) {
+        const act = actionBtn.dataset.helpAction;
+        closeModal('modal-help');
+        if (act === 'strategies') {
+          navigateToTab('strategies');
+        } else if (act === 'home') {
+          navigateToTab('home');
+        } else if (act === 'diagnostics') {
+          navigateToTab('diagnostics');
+        } else if (act === 'lists-include' || act === 'lists-exclude') {
+          state.listView = act === 'lists-exclude' ? 'exclude' : 'include';
+          document.querySelectorAll('#lists-kind-tabs .seg-btn').forEach((b) => {
+            b.classList.toggle('active', b.dataset.listView === state.listView);
+          });
+          navigateToTab('lists');
+          renderListsTab();
+        } else if (act === 'settings-network') {
+          switchSettingsTab('network');
+          renderSettingsModal();
+          setTimeout(() => openModal('modal-settings'), 150);
+        }
+        return;
+      }
+
       const trigger = e.target.closest('.help-faq-trigger');
       if (!trigger) return;
       const item = trigger.closest('.help-faq-item');
@@ -6600,6 +7459,7 @@
       if (!item || !id) return;
       const nowOpen = item.classList.toggle('is-open');
       trigger.setAttribute('aria-expanded', String(nowOpen));
+      item.querySelector('.help-faq-collapse')?.setAttribute('aria-hidden', String(!nowOpen));
       if (nowOpen) {
         state.helpOpenIds.add(id);
       } else {
@@ -6613,15 +7473,54 @@
       if (url) invoke?.('open_external_url', { url });
     });
 
-    document.querySelectorAll('.settings-tab-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        closeAllDropdowns();
-        const target = btn.dataset.settingsTab;
-        document.querySelectorAll('.settings-tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-        document.querySelectorAll('.settings-pane').forEach((p) => {
-          p.classList.toggle('active', p.id === `tab-${target}`);
-        });
+    const switchSettingsTab = (target) => {
+      if (!target) return;
+      closeAllDropdowns();
+      state.settingsTab = target;
+      document.querySelectorAll('.settings-nav-btn').forEach((b) => {
+        const isActive = b.dataset.settingsTab === target;
+        b.classList.toggle('active', isActive);
+        b.setAttribute('aria-selected', String(isActive));
       });
+      document.querySelectorAll('#modal-settings .settings-pane').forEach((p) => {
+        p.classList.toggle('active', p.id === `settings-pane-${target}`);
+      });
+      syncSettingsPaneHeading();
+      const contentEl = document.getElementById('settings-content');
+      if (contentEl) contentEl.scrollTop = 0;
+    };
+
+    const settingsNavBtns = Array.from(document.querySelectorAll('.settings-nav-btn'));
+    settingsNavBtns.forEach((btn, idx) => {
+      btn.addEventListener('click', () => {
+        switchSettingsTab(btn.dataset.settingsTab);
+      });
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+          e.preventDefault();
+          let nextIdx = idx;
+          if (e.key === 'ArrowDown') nextIdx = (idx + 1) % settingsNavBtns.length;
+          else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + settingsNavBtns.length) % settingsNavBtns.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = settingsNavBtns.length - 1;
+          const nextBtn = settingsNavBtns[nextIdx];
+          if (nextBtn) {
+            switchSettingsTab(nextBtn.dataset.settingsTab);
+            nextBtn.focus();
+          }
+        }
+      });
+    });
+
+    const advCard = document.getElementById('settings-advanced-card');
+    const advBtn = document.getElementById('btn-toggle-settings-advanced');
+    const advBody = document.getElementById('settings-advanced-body');
+    advBtn?.addEventListener('click', () => {
+      if (!advCard) return;
+      closeAllDropdowns();
+      const collapsed = advCard.classList.toggle('collapsed');
+      advBtn.setAttribute('aria-expanded', String(!collapsed));
+      advBody?.setAttribute('aria-hidden', String(collapsed));
     });
 
     document.getElementById('set-sync-with-hub')?.addEventListener('change', async (e) => {
@@ -6697,6 +7596,11 @@
       state.config.auto_start_bypass = e.target.checked;
       await saveCurrentConfig();
     });
+    document.getElementById('set-auto-pause-on-vpn')?.addEventListener('change', async (e) => {
+      if (!state.config) return;
+      state.config.auto_pause_on_vpn = e.target.checked;
+      await saveCurrentConfig();
+    });
     document.getElementById('set-start-minimized')?.addEventListener('change', async (e) => {
       if (!state.config || state.config.close_action === 'quit') return;
       state.config.start_minimized = e.target.checked;
@@ -6706,6 +7610,11 @@
       if (!state.config) return;
       state.config.close_action = e.target.checked ? 'minimize_to_tray' : 'quit';
       renderSettingsModal();
+      await saveCurrentConfig();
+    });
+    document.getElementById('set-tray-status-icon')?.addEventListener('change', async (e) => {
+      if (!state.config) return;
+      state.config.show_tray_status_icon = e.target.checked;
       await saveCurrentConfig();
     });
 
@@ -6739,7 +7648,13 @@
     document.getElementById('set-doh-enabled')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.doh_enabled = e.target.checked;
-      document.getElementById('row-doh-provider')?.classList.toggle('is-row-muted', !e.target.checked);
+      const rowDoh = document.getElementById('row-doh-provider');
+      rowDoh?.classList.toggle('is-row-muted', !e.target.checked);
+      const dohTrigger = rowDoh?.querySelector('.dropdown-trigger');
+      if (dohTrigger) dohTrigger.disabled = !e.target.checked;
+      if (!e.target.checked && state.openDropdownId === 'dd-doh-provider') {
+        closeAllDropdowns();
+      }
       await saveCurrentConfig();
     });
     document.getElementById('set-game-ports')?.addEventListener('change', async (e) => {
@@ -7183,20 +8098,145 @@
       });
     });
 
-    document.getElementById('btn-request-reset')?.addEventListener('click', () => {
+    const CONFIRM_ICON_RESET_SVG =
+      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></svg>';
+    const CONFIRM_ICON_IMPORT_SVG =
+      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" /></svg>';
+
+    const openConfirmDialog = ({
+      title,
+      message,
+      detailHtml = '',
+      confirmText,
+      variant = 'danger',
+      wide = false,
+      onConfirm,
+    }) => {
+      const container = document.querySelector('#modal-confirm .modal-confirm-container');
+      const titleEl = document.getElementById('confirm-title');
+      const msgEl = document.getElementById('confirm-message');
+      const detailEl = document.getElementById('confirm-detail');
+      const iconBox = document.getElementById('confirm-icon-box');
+      const okBtn = document.getElementById('btn-confirm-ok');
+
+      if (container) container.classList.toggle('is-wide', Boolean(wide));
+      if (titleEl) titleEl.textContent = title;
+      if (msgEl) msgEl.textContent = message;
+      if (detailEl) {
+        if (detailHtml) {
+          detailEl.innerHTML = detailHtml;
+          detailEl.classList.remove('hidden');
+        } else {
+          detailEl.innerHTML = '';
+          detailEl.classList.add('hidden');
+        }
+      }
+      if (iconBox) {
+        iconBox.classList.toggle('is-primary', variant === 'primary');
+        iconBox.innerHTML = variant === 'primary' ? CONFIRM_ICON_IMPORT_SVG : CONFIRM_ICON_RESET_SVG;
+      }
+      if (okBtn) {
+        okBtn.classList.toggle('is-primary', variant === 'primary');
+        okBtn.textContent = confirmText;
+      }
+      state.pendingConfirmAction = onConfirm;
       openModal('modal-confirm');
+    };
+
+    document.getElementById('btn-request-reset')?.addEventListener('click', () => {
+      openConfirmDialog({
+        title: t('confirm.resetTitle'),
+        message: t('confirm.resetQuestion'),
+        confirmText: t('confirm.confirmReset'),
+        variant: 'danger',
+        wide: false,
+        onConfirm: async () => {
+          state.config = await invoke('reset_config_cmd');
+          await refreshAdblockRuleCount();
+          applyConfigAppearanceToUi(state.config, { animate: true, type: 'crossfade' });
+          closeModal('modal-confirm');
+          showToast(t('toasts.resetDone'), 'success');
+          renderAll();
+        },
+      });
     });
-    document.getElementById('btn-confirm-ok')?.addEventListener('click', async () => {
+
+    document.getElementById('btn-export-profile')?.addEventListener('click', async () => {
       if (!invoke) return;
+      const btn = document.getElementById('btn-export-profile');
+      if (btn) btn.disabled = true;
       try {
-        state.config = await invoke('reset_config_cmd');
-        await refreshAdblockRuleCount();
-        applyConfigAppearanceToUi(state.config, { animate: true, type: 'crossfade' });
-        closeModal('modal-confirm');
-        showToast(t('toasts.resetDone'), 'success');
-        renderAll();
+        const res = await invoke('export_profile_cmd');
+        if (res && res.filename) {
+          showToast(t('toasts.profileExported', { file: res.filename }), 'success');
+        }
       } catch (err) {
         showToast(formatUserError(err), 'error');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btn-import-profile')?.addEventListener('click', async () => {
+      if (!invoke) return;
+      const btn = document.getElementById('btn-import-profile');
+      if (btn) btn.disabled = true;
+      try {
+        const picked = await invoke('pick_import_profile_cmd');
+        if (!picked) return;
+        const sum = picked.summary || {};
+        const totalSources = (sum.sources || 0) + (sum.adblock_sources || 0);
+        const verTag = picked.app_version ? `v${escapeHtml(picked.app_version)}` : '';
+        const detailHtml = `
+          <div class="confirm-file-row">
+            <span class="confirm-file-name" data-auto-ellipsis-tooltip>${escapeHtml(picked.filename)}</span>
+            ${verTag ? `<span class="confirm-file-ver">${verTag}</span>` : ''}
+          </div>
+          <div class="confirm-meta-pills">
+            <span class="confirm-meta-pill">${escapeHtml(t('confirm.importMetaSites', { count: sum.user_sites || 0 }))}</span>
+            <span class="confirm-meta-pill">${escapeHtml(t('confirm.importMetaIp', { count: sum.ip_rules || 0 }))}</span>
+            <span class="confirm-meta-pill">${escapeHtml(t('confirm.importMetaSources', { count: totalSources }))}</span>
+            <span class="confirm-meta-pill">${escapeHtml(t('confirm.importMetaAdblock', { count: sum.adblock_rules || 0 }))}</span>
+          </div>
+        `;
+        openConfirmDialog({
+          title: t('confirm.importTitle'),
+          message: t('confirm.importQuestion'),
+          detailHtml,
+          confirmText: t('confirm.confirmImport'),
+          variant: 'primary',
+          wide: true,
+          onConfirm: async () => {
+            const res = await invoke('apply_import_profile_cmd', { path: picked.path });
+            state.config = res.config;
+            state.lastProbesSig = null;
+            await refreshAdblockRuleCount();
+            applyConfigAppearanceToUi(state.config, { animate: true, type: 'crossfade' });
+            closeModal('modal-confirm');
+            showToast(t('toasts.profileImported', { file: picked.filename }), 'success');
+            renderAll();
+            if (state.diagnostics) {
+              refreshDiagnostics(false);
+            }
+          },
+        });
+      } catch (err) {
+        showToast(formatUserError(err), 'error');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btn-confirm-ok')?.addEventListener('click', async () => {
+      if (!invoke || typeof state.pendingConfirmAction !== 'function') return;
+      const okBtn = document.getElementById('btn-confirm-ok');
+      if (okBtn) okBtn.disabled = true;
+      try {
+        await state.pendingConfirmAction();
+      } catch (err) {
+        showToast(formatUserError(err), 'error');
+      } finally {
+        if (okBtn) okBtn.disabled = false;
       }
     });
 
@@ -7265,6 +8305,7 @@
     document.getElementById('btn-probe-retune')?.addEventListener('click', () => runAutoBenchmark());
 
     bindStandardModal('modal-settings', ['btn-close-settings']);
+    bindStandardModal('modal-help', ['btn-close-help']);
     bindStandardModal('modal-confirm', ['btn-close-confirm', 'btn-confirm-cancel']);
     bindStandardModal('modal-site-meta', ['btn-close-site-meta', 'btn-site-meta-cancel']);
     bindStandardModal('modal-probe-picker', ['btn-close-probe-picker', 'btn-probe-picker-done']);
@@ -7337,6 +8378,47 @@
             state.tgProxy = await invoke('get_tg_proxy_snapshot_cmd');
             state.wasBypassRunning = Boolean(state.snapshot?.running);
             renderAll();
+          } catch (_) {}
+        });
+
+        listen('retune-required', () => {
+          ensureHomeTabForMorph();
+          renderAll();
+          showToast(t('home.retuneRequiredToast'), 'info');
+        });
+
+        listen('vpn-status-changed', (event) => {
+          if (!event.payload) return;
+          const prevActive = Boolean(state.vpnStatus?.active);
+          state.vpnStatus = event.payload;
+          if (!state.vpnStatus.active && prevActive) {
+            state.vpnBannerDismissed = false;
+          }
+          renderHomeTab();
+        });
+
+        listen('vpn-auto-pause-changed', async (event) => {
+          if (!invoke) return;
+          try {
+            state.snapshot = await invoke('get_engine_snapshot');
+            state.vpnStatus = await invoke('get_vpn_status_cmd');
+            state.wasBypassRunning = Boolean(state.snapshot?.running);
+            renderHomeTab();
+            if (event.payload?.paused) {
+              showToast(t('toasts.vpnAutoPaused'), 'info');
+            } else {
+              showToast(t('toasts.vpnAutoResumed'), 'success');
+            }
+          } catch (_) {}
+        });
+
+        listen('sources-auto-synced', async () => {
+          if (!invoke) return;
+          try {
+            state.config = await invoke('get_config');
+            await refreshAdblockRuleCount();
+            renderSourcesTab();
+            renderAdblockTab();
           } catch (_) {}
         });
 
