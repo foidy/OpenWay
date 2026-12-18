@@ -12,7 +12,7 @@ use crate::config::{
     parse_exact_domain, parse_site_input, AdBlockSource, AppConfig, ExternalSource, SiteListKind,
     SourceKind,
 };
-use crate::ecosystem::{get_app_data_dir, is_english, loc};
+use crate::ecosystem::{get_app_data_dir, is_english, is_reparse_point, is_service_mode, loc};
 use crate::engine::matcher::is_valid_cidr_string;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -111,7 +111,8 @@ fn decode_owcache_lists(bytes: &[u8], expected_kind: u8) -> Option<(Vec<String>,
     let dom_str = std::str::from_utf8(dom_slice).ok()?;
     let cidr_str = std::str::from_utf8(cidr_slice).ok()?;
 
-    let mut domains = Vec::with_capacity(dom_count);
+    let dom_cap = dom_count.min(dom_len / 2 + 1).min(500_000);
+    let mut domains = Vec::with_capacity(dom_cap);
     if !dom_str.is_empty() {
         for line in dom_str.split('\n') {
             if !line.is_empty() {
@@ -120,7 +121,8 @@ fn decode_owcache_lists(bytes: &[u8], expected_kind: u8) -> Option<(Vec<String>,
         }
     }
 
-    let mut cidrs = Vec::with_capacity(cidr_count);
+    let cidr_cap = cidr_count.min(cidr_len / 2 + 1).min(500_000);
+    let mut cidrs = Vec::with_capacity(cidr_cap);
     if !cidr_str.is_empty() {
         for line in cidr_str.split('\n') {
             if !line.is_empty() {
@@ -220,9 +222,25 @@ pub fn save_external_source_cache(source_id: &str, domains: &[String], cidrs: &[
     }
 }
 
+const MAX_CACHE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_cache_file_safe(path: &Path) -> Option<Vec<u8>> {
+    if is_reparse_point(path) || path.parent().is_some_and(is_reparse_point) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_CACHE_FILE_BYTES {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
 pub fn load_external_source_cache_arc(source_id: &str) -> Arc<ExternalSourceCacheData> {
     let ow_path = external_source_owcache_path(source_id);
-    let ow_mtime = fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok());
+    let ow_mtime = fs::symlink_metadata(&ow_path)
+        .ok()
+        .filter(|m| m.file_type().is_file() && !is_reparse_point(&ow_path))
+        .and_then(|m| m.modified().ok());
 
     let cache = EXTERNAL_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if ow_mtime.is_some() {
@@ -233,8 +251,7 @@ pub fn load_external_source_cache_arc(source_id: &str) -> Arc<ExternalSourceCach
                 }
             }
         }
-        if let Some((domains, cidrs)) = fs::read(&ow_path)
-            .ok()
+        if let Some((domains, cidrs)) = read_cache_file_safe(&ow_path)
             .and_then(|bytes| decode_owcache_lists(&bytes, OWCACHE_KIND_EXTERNAL))
         {
             let arc = Arc::new(ExternalSourceCacheData { domains, cidrs });
@@ -246,7 +263,10 @@ pub fn load_external_source_cache_arc(source_id: &str) -> Arc<ExternalSourceCach
     }
 
     let legacy_path = external_source_legacy_path(source_id);
-    let legacy_mtime = fs::metadata(&legacy_path).ok().and_then(|m| m.modified().ok());
+    let legacy_mtime = fs::symlink_metadata(&legacy_path)
+        .ok()
+        .filter(|m| m.file_type().is_file() && !is_reparse_point(&legacy_path))
+        .and_then(|m| m.modified().ok());
     if legacy_mtime.is_some() {
         if let Ok(guard) = cache.lock() {
             if let Some((cached_mtime, data)) = guard.get(source_id) {
@@ -255,14 +275,18 @@ pub fn load_external_source_cache_arc(source_id: &str) -> Arc<ExternalSourceCach
                 }
             }
         }
-        if let Some(data) = fs::read(&legacy_path)
-            .ok()
+        if let Some(data) = read_cache_file_safe(&legacy_path)
             .and_then(|bytes| serde_json::from_slice::<ExternalSourceCacheData>(&bytes).ok())
         {
-            let encoded = encode_owcache_lists(OWCACHE_KIND_EXTERNAL, &data.domains, &data.cidrs);
-            let final_mtime = if write_file_atomic(&ow_path, &encoded).is_ok() {
-                let _ = fs::remove_file(&legacy_path);
-                fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok())
+            let final_mtime = if !is_service_mode() {
+                let encoded =
+                    encode_owcache_lists(OWCACHE_KIND_EXTERNAL, &data.domains, &data.cidrs);
+                if write_file_atomic(&ow_path, &encoded).is_ok() {
+                    let _ = fs::remove_file(&legacy_path);
+                    fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok())
+                } else {
+                    legacy_mtime
+                }
             } else {
                 legacy_mtime
             };
@@ -313,6 +337,230 @@ pub async fn sync_external_source(
     Ok(count)
 }
 
+fn is_forbidden_remote_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_forbidden_remote_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+pub fn is_safe_remote_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = h.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if is_forbidden_remote_ip(ip) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_unsafe_local_source_path(raw: &str) -> bool {
+    let s = raw.trim().trim_matches('"');
+    if s.is_empty() || s.starts_with(r"\\") || s.starts_with("//") {
+        return true;
+    }
+    let path = Path::new(s);
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => return true,
+            #[cfg(windows)]
+            std::path::Component::Prefix(p) => {
+                if !matches!(p.kind(), std::path::Prefix::Disk(_)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+async fn fetch_remote_text_bounded(
+    url_str: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    size_err: String,
+) -> Result<String, String> {
+    if !is_safe_remote_url(url_str) {
+        return Err(loc(
+            "Недопустимый или локальный адрес источника",
+            "Invalid or local source URL is not allowed",
+        )
+        .to_string());
+    }
+    let parsed = reqwest::Url::parse(url_str).map_err(|_| {
+        loc("Некорректный адрес источника", "Invalid source URL").to_string()
+    })?;
+    if let Some(host) = parsed.host_str() {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+            for addr in addrs {
+                if is_forbidden_remote_ip(addr.ip()) {
+                    return Err(loc(
+                        "Адрес источника указывает на локальную или приватную сеть",
+                        "Source URL resolves to a local or private network address",
+                    )
+                    .to_string());
+                }
+            }
+        }
+    }
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if is_safe_remote_url(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("disallowed redirect target")
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(redirect_policy)
+        .user_agent(format!("FoidyOpenWay/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| {
+            if is_english() {
+                format!("HTTP client error: {e}")
+            } else {
+                format!("Ошибка HTTP-клиента: {e}")
+            }
+        })?;
+
+    let mut resp = client.get(url_str).send().await.map_err(|e| {
+        if is_english() {
+            format!("Failed to download source: {e}")
+        } else {
+            format!("Не удалось загрузить источник: {e}")
+        }
+    })?;
+
+    if !resp.status().is_success() {
+        return Err(if is_english() {
+            format!("Server returned HTTP {}", resp.status().as_u16())
+        } else {
+            format!("Сервер вернул код HTTP {}", resp.status().as_u16())
+        });
+    }
+
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(size_err);
+        }
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if is_english() {
+            format!("Failed to read response body: {e}")
+        } else {
+            format!("Ошибка чтения содержимого: {e}")
+        }
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(size_err);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    String::from_utf8(buf).map_err(|_| {
+        loc(
+            "Содержимое источника не является корректным текстом UTF-8",
+            "Source content is not valid UTF-8 text",
+        )
+        .to_string()
+    })
+}
+
+async fn read_local_source_text_bounded(
+    raw: &str,
+    max_bytes: u64,
+    size_err: String,
+) -> Result<String, String> {
+    if is_unsafe_local_source_path(raw) {
+        return Err(loc(
+            "Сетевые (UNC) и служебные пути к файлам не поддерживаются",
+            "Network (UNC) and device file paths are not supported",
+        )
+        .to_string());
+    }
+    let path = std::path::PathBuf::from(raw.trim().trim_matches('"'));
+    tokio::task::spawn_blocking(move || {
+        if is_reparse_point(&path) {
+            return Err(loc(
+                "Символические ссылки не поддерживаются для файлов источников",
+                "Symbolic links are not supported for source files",
+            )
+            .to_string());
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            if is_english() {
+                format!("Failed to open source file: {e}")
+            } else {
+                format!("Не удалось открыть файл источника: {e}")
+            }
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(loc(
+                "Указанный путь не является обычным файлом",
+                "Specified path is not a regular file",
+            )
+            .to_string());
+        }
+        if meta.len() > max_bytes {
+            return Err(size_err);
+        }
+        fs::read_to_string(&path).map_err(|e| {
+            if is_english() {
+                format!("Failed to read source file: {e}")
+            } else {
+                format!("Не удалось прочитать файл источника: {e}")
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 async fn fetch_source_text(location: &str) -> Result<String, String> {
     let trimmed = location.trim();
     if trimmed.is_empty() {
@@ -320,71 +568,25 @@ async fn fetch_source_text(location: &str) -> Result<String, String> {
     }
 
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .user_agent("FoidyOpenWay/1.0.0")
-            .build()
-            .map_err(|e| {
-                if is_english() {
-                    format!("HTTP client error: {e}")
-                } else {
-                    format!("Ошибка HTTP-клиента: {e}")
-                }
-            })?;
-
-        let resp = client.get(trimmed).send().await.map_err(|e| {
-            if is_english() {
-                format!("Failed to download source: {e}")
-            } else {
-                format!("Не удалось загрузить источник: {e}")
-            }
-        })?;
-
-        if !resp.status().is_success() {
-            return Err(if is_english() {
-                format!("Server returned HTTP {}", resp.status().as_u16())
-            } else {
-                format!("Сервер вернул код HTTP {}", resp.status().as_u16())
-            });
-        }
-
-        let text = resp.text().await.map_err(|e| {
-            if is_english() {
-                format!("Failed to read response body: {e}")
-            } else {
-                format!("Ошибка чтения содержимого: {e}")
-            }
-        })?;
-        if text.len() > 8 * 1024 * 1024 {
-            return Err(
-                loc("Размер источника превышает лимит 8 МБ", "Source size exceeds 8 MB limit")
-                    .to_string(),
-            );
-        }
-        Ok(text)
+        fetch_remote_text_bounded(
+            trimmed,
+            8 * 1024 * 1024,
+            15,
+            loc("Размер источника превышает лимит 8 МБ", "Source size exceeds 8 MB limit")
+                .to_string(),
+        )
+        .await
     } else {
-        let path = Path::new(trimmed.trim_matches('"'));
-        let meta = fs::metadata(path).map_err(|e| {
-            if is_english() {
-                format!("Failed to open source file: {e}")
-            } else {
-                format!("Не удалось открыть файл источника: {e}")
-            }
-        })?;
-        if meta.len() > 8 * 1024 * 1024 {
-            return Err(loc(
+        read_local_source_text_bounded(
+            trimmed,
+            8 * 1024 * 1024,
+            loc(
                 "Размер файла источника превышает лимит 8 МБ",
                 "Source file size exceeds 8 MB limit",
             )
-            .to_string());
-        }
-        fs::read_to_string(path).map_err(|e| {
-            if is_english() {
-                format!("Failed to read source file: {e}")
-            } else {
-                format!("Не удалось прочитать файл источника: {e}")
-            }
-        })
+            .to_string(),
+        )
+        .await
     }
 }
 
@@ -936,7 +1138,10 @@ pub fn save_adblock_source_cache(source_id: &str, domains: &[String]) {
 
 pub fn load_adblock_source_cache_arc(source_id: &str) -> Arc<Vec<String>> {
     let ow_path = adblock_owcache_file_path(source_id);
-    let ow_mtime = fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok());
+    let ow_mtime = fs::symlink_metadata(&ow_path)
+        .ok()
+        .filter(|m| m.file_type().is_file() && !is_reparse_point(&ow_path))
+        .and_then(|m| m.modified().ok());
 
     let cache = ADBLOCK_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if ow_mtime.is_some() {
@@ -947,8 +1152,7 @@ pub fn load_adblock_source_cache_arc(source_id: &str) -> Arc<Vec<String>> {
                 }
             }
         }
-        if let Some((domains, _)) = fs::read(&ow_path)
-            .ok()
+        if let Some((domains, _)) = read_cache_file_safe(&ow_path)
             .and_then(|bytes| decode_owcache_lists(&bytes, OWCACHE_KIND_ADBLOCK))
         {
             let arc = Arc::new(domains);
@@ -960,7 +1164,10 @@ pub fn load_adblock_source_cache_arc(source_id: &str) -> Arc<Vec<String>> {
     }
 
     let legacy_path = adblock_legacy_file_path(source_id);
-    let legacy_mtime = fs::metadata(&legacy_path).ok().and_then(|m| m.modified().ok());
+    let legacy_mtime = fs::symlink_metadata(&legacy_path)
+        .ok()
+        .filter(|m| m.file_type().is_file() && !is_reparse_point(&legacy_path))
+        .and_then(|m| m.modified().ok());
     if legacy_mtime.is_some() {
         if let Ok(guard) = cache.lock() {
             if let Some((cached_mtime, domains)) = guard.get(source_id) {
@@ -969,25 +1176,31 @@ pub fn load_adblock_source_cache_arc(source_id: &str) -> Arc<Vec<String>> {
                 }
             }
         }
-        if let Ok(raw) = fs::read_to_string(&legacy_path) {
-            let domains: Vec<String> = raw
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            let encoded = encode_owcache_lists(OWCACHE_KIND_ADBLOCK, &domains, &[]);
-            let final_mtime = if write_file_atomic(&ow_path, &encoded).is_ok() {
-                let _ = fs::remove_file(&legacy_path);
-                fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok())
-            } else {
-                legacy_mtime
-            };
-            let arc = Arc::new(domains);
-            if let Ok(mut guard) = cache.lock() {
-                guard.insert(source_id.to_string(), (final_mtime, Arc::clone(&arc)));
+        if let Some(raw_bytes) = read_cache_file_safe(&legacy_path) {
+            if let Ok(raw) = String::from_utf8(raw_bytes) {
+                let domains: Vec<String> = raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                let final_mtime = if !is_service_mode() {
+                    let encoded = encode_owcache_lists(OWCACHE_KIND_ADBLOCK, &domains, &[]);
+                    if write_file_atomic(&ow_path, &encoded).is_ok() {
+                        let _ = fs::remove_file(&legacy_path);
+                        fs::metadata(&ow_path).ok().and_then(|m| m.modified().ok())
+                    } else {
+                        legacy_mtime
+                    }
+                } else {
+                    legacy_mtime
+                };
+                let arc = Arc::new(domains);
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(source_id.to_string(), (final_mtime, Arc::clone(&arc)));
+                }
+                return arc;
             }
-            return arc;
         }
     }
 
@@ -1092,72 +1305,33 @@ pub fn parse_adblock_domains_text(raw: &str) -> Vec<String> {
 async fn fetch_adblock_source_text(location: &str) -> Result<String, String> {
     let trimmed = location.trim();
     if trimmed.is_empty() {
-        return Err(loc("Пустой адрес базы антирекламы", "Filter list URL or path is empty").to_string());
+        return Err(
+            loc("Пустой адрес базы антирекламы", "Filter list URL or path is empty").to_string(),
+        );
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent("FoidyOpenWay/1.0.0")
-            .build()
-            .map_err(|e| {
-                if is_english() {
-                    format!("HTTP client error: {e}")
-                } else {
-                    format!("Ошибка HTTP-клиента: {e}")
-                }
-            })?;
-        let resp = client.get(trimmed).send().await.map_err(|e| {
-            if is_english() {
-                format!("Failed to download filter list: {e}")
-            } else {
-                format!("Не удалось загрузить базу: {e}")
-            }
-        })?;
-        if !resp.status().is_success() {
-            return Err(if is_english() {
-                format!("Server returned HTTP {}", resp.status().as_u16())
-            } else {
-                format!("Сервер вернул код HTTP {}", resp.status().as_u16())
-            });
-        }
-        let text = resp.text().await.map_err(|e| {
-            if is_english() {
-                format!("Failed to read filter list: {e}")
-            } else {
-                format!("Ошибка чтения базы: {e}")
-            }
-        })?;
-        if text.len() > ADBLOCK_MAX_SOURCE_BYTES {
-            return Err(loc(
+        fetch_remote_text_bounded(
+            trimmed,
+            ADBLOCK_MAX_SOURCE_BYTES,
+            20,
+            loc(
                 "Размер базы превышает лимит 16 МБ",
                 "Filter list size exceeds 16 MB limit",
             )
-            .to_string());
-        }
-        Ok(text)
+            .to_string(),
+        )
+        .await
     } else {
-        let path = Path::new(trimmed.trim_matches('"'));
-        let meta = fs::metadata(path).map_err(|e| {
-            if is_english() {
-                format!("Failed to open filter list file: {e}")
-            } else {
-                format!("Не удалось открыть файл базы: {e}")
-            }
-        })?;
-        if meta.len() > ADBLOCK_MAX_SOURCE_BYTES as u64 {
-            return Err(loc(
+        read_local_source_text_bounded(
+            trimmed,
+            ADBLOCK_MAX_SOURCE_BYTES as u64,
+            loc(
                 "Размер файла базы превышает лимит 16 МБ",
                 "Filter list file exceeds 16 MB limit",
             )
-            .to_string());
-        }
-        fs::read_to_string(path).map_err(|e| {
-            if is_english() {
-                format!("Failed to read filter list file: {e}")
-            } else {
-                format!("Не удалось прочитать файл базы: {e}")
-            }
-        })
+            .to_string(),
+        )
+        .await
     }
 }
 
@@ -1409,5 +1583,28 @@ mod tests {
             decode_owcache_lists(&empty, OWCACHE_KIND_ADBLOCK).expect("valid empty owcache");
         assert!(ed.is_empty());
         assert!(ec.is_empty());
+
+        let mut huge_count = empty.clone();
+        huge_count[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let sum = fnv1a_64(&huge_count[16..]);
+        huge_count[8..16].copy_from_slice(&sum.to_le_bytes());
+        let (hd, hc) =
+            decode_owcache_lists(&huge_count, OWCACHE_KIND_ADBLOCK).expect("bounded capacity");
+        assert!(hd.is_empty());
+        assert!(hc.is_empty());
+    }
+
+    #[test]
+    fn remote_and_local_source_security_validation() {
+        assert!(is_safe_remote_url("https://raw.githubusercontent.com/user/repo/main/list.txt"));
+        assert!(!is_safe_remote_url("http://127.0.0.1:8080/list.txt"));
+        assert!(!is_safe_remote_url("http://169.254.169.254/latest/meta-data"));
+        assert!(!is_safe_remote_url("http://192.168.1.1/list.txt"));
+        assert!(!is_safe_remote_url("http://localhost/list.txt"));
+        assert!(!is_safe_remote_url("file:///C:/Windows/win.ini"));
+        assert!(is_unsafe_local_source_path(r"\\attacker.example\share\list.txt"));
+        assert!(is_unsafe_local_source_path(r"\\.\CON"));
+        assert!(is_unsafe_local_source_path(r"C:\lists\..\secret.txt"));
+        assert!(!is_unsafe_local_source_path(r"C:\lists\my_domains.txt"));
     }
 }

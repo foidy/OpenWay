@@ -170,6 +170,55 @@ pub struct SiteGroup {
     pub subgroups: Vec<SiteSubgroup>,
 }
 
+pub const MAX_USER_SITE_GROUPS_PER_KIND: usize = 20;
+
+pub const USER_GROUP_COLORS: [&str; 10] = [
+    "blue", "indigo", "violet", "pink", "red", "orange", "amber", "green", "teal", "slate",
+];
+
+pub const USER_GROUP_ICONS: [&str; 10] = [
+    "folder", "work", "games", "media", "code", "globe", "star", "study", "music", "shield",
+];
+
+pub fn default_user_group_color() -> String {
+    "blue".to_string()
+}
+
+pub fn default_user_group_icon() -> String {
+    "folder".to_string()
+}
+
+pub fn normalize_user_group_color(raw: &str) -> String {
+    let clean = raw.trim().to_ascii_lowercase();
+    if USER_GROUP_COLORS.contains(&clean.as_str()) {
+        clean
+    } else {
+        default_user_group_color()
+    }
+}
+
+pub fn normalize_user_group_icon(raw: &str) -> String {
+    let clean = raw.trim().to_ascii_lowercase();
+    if USER_GROUP_ICONS.contains(&clean.as_str()) {
+        clean
+    } else {
+        default_user_group_icon()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSiteGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_user_group_color")]
+    pub color: String,
+    #[serde(default = "default_user_group_icon")]
+    pub icon_key: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub list_kind: SiteListKind,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSiteEntry {
     pub id: String,
@@ -180,6 +229,8 @@ pub struct UserSiteEntry {
     pub enabled: bool,
     pub list_kind: SiteListKind,
     #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub note: String,
@@ -361,6 +412,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub high_contrast: bool,
     #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default)]
     pub sync_with_hub: bool,
     #[serde(default)]
     pub autostart: bool,
@@ -401,6 +454,8 @@ pub struct AppConfig {
     pub quic_mode: QuicMode,
     pub strategies: Vec<StrategyProfile>,
     pub site_groups: Vec<SiteGroup>,
+    #[serde(default)]
+    pub user_site_groups: Vec<UserSiteGroup>,
     pub user_sites: Vec<UserSiteEntry>,
     pub ip_rules: Vec<IpRuleEntry>,
     #[serde(default = "default_ip_groups")]
@@ -428,6 +483,7 @@ impl Default for AppConfig {
             theme_mode: "dark".to_string(),
             language: "ru".to_string(),
             high_contrast: false,
+            reduce_motion: false,
             sync_with_hub: false,
             autostart: false,
             auto_update: true,
@@ -454,6 +510,7 @@ impl Default for AppConfig {
             quic_mode: QuicMode::DropFallbackTcp,
             strategies: default_strategies(),
             site_groups: default_site_groups(),
+            user_site_groups: Vec::new(),
             user_sites: Vec::new(),
             ip_rules: Vec::new(),
             ip_groups: default_ip_groups(),
@@ -473,6 +530,27 @@ impl AppConfig {
     #[inline]
     pub fn needs_mandatory_retune(&self) -> bool {
         !self.first_run_tuned
+    }
+
+    #[inline]
+    pub fn is_user_site_group_enabled(&self, site: &UserSiteEntry) -> bool {
+        let Some(gid) = site.group_id.as_deref() else {
+            return true;
+        };
+        self.user_site_groups
+            .iter()
+            .find(|g| g.id == gid && g.list_kind == site.list_kind)
+            .map(|g| g.enabled)
+            .unwrap_or(true)
+    }
+
+    #[inline]
+    pub fn is_user_site_effectively_enabled(&self, site: &UserSiteEntry) -> bool {
+        let section_enabled = match site.list_kind {
+            SiteListKind::Include => self.user_include_enabled,
+            SiteListKind::Exclude => self.user_exclude_enabled,
+        };
+        section_enabled && site.enabled && self.is_user_site_group_enabled(site)
     }
 }
 
@@ -2550,6 +2628,7 @@ pub fn create_user_site_entry(
         related_domains: parsed.related_domains,
         enabled: true,
         list_kind,
+        group_id: None,
         tags: Vec::new(),
         note: String::new(),
     })
@@ -2613,7 +2692,7 @@ pub fn find_domain_coverage(
         if matches {
             info.already_in_user_sites = true;
             info.user_site_label = Some(site.label.clone());
-            info.user_site_enabled = site.enabled;
+            info.user_site_enabled = site.enabled && cfg.is_user_site_group_enabled(site);
             break;
         }
     }
@@ -2761,7 +2840,7 @@ fn find_domain_coverage_only_bypass(cfg: &AppConfig, cand: &str) -> Option<Strin
     if cfg.user_include_enabled {
         for site in &cfg.user_sites {
             if site.list_kind == SiteListKind::Include
-                && site.enabled
+                && cfg.is_user_site_effectively_enabled(site)
                 && (domain_matches_rule(cand, &site.domain)
                     || site
                         .related_domains
@@ -3003,6 +3082,9 @@ pub fn apply_hub_sync(cfg: &mut AppConfig) {
         if let Some(hc) = snap.high_contrast {
             cfg.high_contrast = hc;
         }
+        if let Some(rm) = snap.reduce_motion {
+            cfg.reduce_motion = rm;
+        }
     } else {
         cfg.theme = normalize_theme(&cfg.theme);
         cfg.theme_mode = normalize_theme_mode(&cfg.theme_mode);
@@ -3168,6 +3250,100 @@ pub(crate) fn ensure_builtin_defaults(cfg: &mut AppConfig) {
     }
     if !matches!(cfg.auto_sync_sources.as_str(), "manual" | "on_startup") {
         cfg.auto_sync_sources = default_auto_sync_sources();
+    }
+
+    // Normalize user site groups (cap per list_kind so dropdowns stay clean)
+    let mut seen_group_ids = std::collections::HashSet::new();
+    let mut include_grp_count = 0usize;
+    let mut exclude_grp_count = 0usize;
+    cfg.user_site_groups.retain_mut(|g| {
+        g.name = g.name.trim().to_string();
+        if g.name.is_empty() {
+            return false;
+        }
+        if g.id.trim().is_empty() {
+            g.id = format!("ugrp-{}", Uuid::new_v4().simple());
+        }
+        if !seen_group_ids.insert(g.id.clone()) {
+            return false;
+        }
+        let counter = match g.list_kind {
+            SiteListKind::Include => &mut include_grp_count,
+            SiteListKind::Exclude => &mut exclude_grp_count,
+        };
+        if *counter >= MAX_USER_SITE_GROUPS_PER_KIND {
+            return false;
+        }
+        *counter += 1;
+        g.color = normalize_user_group_color(&g.color);
+        g.icon_key = normalize_user_group_icon(&g.icon_key);
+        true
+    });
+
+    // One-time seamless migration: legacy user_sites.tags -> user_site_groups
+    let mut migrated_color_idx = cfg.user_site_groups.len();
+    for site in &mut cfg.user_sites {
+        if site.group_id.is_none() {
+            if let Some(first_tag) = site
+                .tags
+                .iter()
+                .map(|t| t.trim())
+                .find(|t| !t.is_empty())
+                .map(ToString::to_string)
+            {
+                let tag_lower = first_tag.to_lowercase();
+                if let Some(existing) = cfg
+                    .user_site_groups
+                    .iter()
+                    .find(|g| g.list_kind == site.list_kind && g.name.to_lowercase() == tag_lower)
+                {
+                    site.group_id = Some(existing.id.clone());
+                } else {
+                    let kind_count = cfg
+                        .user_site_groups
+                        .iter()
+                        .filter(|g| g.list_kind == site.list_kind)
+                        .count();
+                    if kind_count < MAX_USER_SITE_GROUPS_PER_KIND {
+                        let (preset_color, preset_icon) = match tag_lower.as_str() {
+                            "работа" | "work" => ("indigo", "work"),
+                            "учёба" | "учеба" | "study" => ("teal", "study"),
+                            "игры" | "games" => ("amber", "games"),
+                            "медиа" | "media" => ("pink", "media"),
+                            _ => (
+                                USER_GROUP_COLORS[migrated_color_idx % USER_GROUP_COLORS.len()],
+                                "folder",
+                            ),
+                        };
+                        migrated_color_idx += 1;
+                        let new_id = format!("ugrp-{}", Uuid::new_v4().simple());
+                        cfg.user_site_groups.push(UserSiteGroup {
+                            id: new_id.clone(),
+                            name: first_tag,
+                            color: preset_color.to_string(),
+                            icon_key: preset_icon.to_string(),
+                            enabled: true,
+                            list_kind: site.list_kind,
+                        });
+                        site.group_id = Some(new_id);
+                    }
+                }
+            }
+        }
+        site.tags.clear();
+    }
+
+    // Clear any stale or cross-kind group_id references
+    for site in &mut cfg.user_sites {
+        if let Some(gid) = site.group_id.as_deref() {
+            let valid = cfg
+                .user_site_groups
+                .iter()
+                .any(|g| g.id == gid && g.list_kind == site.list_kind);
+            if !valid {
+                site.group_id = None;
+            }
+        }
     }
 }
 
@@ -3361,9 +3537,31 @@ pub fn parse_profile_backup_json(raw: &str) -> Result<ParsedProfileBackup, Strin
 
     ensure_builtin_defaults(&mut cfg);
     cfg.onboarding_completed = true;
+    cfg.auto_sync_sources = "manual".to_string();
     cfg.tg_proxy_port = cfg.tg_proxy_port.clamp(1024, 65535);
     if cfg.game_filter_ports.trim().is_empty() {
         cfg.game_filter_ports = "1024-65535".to_string();
+    }
+    cfg.sources
+        .retain(|s| crate::sources::is_safe_remote_url(&s.url));
+    cfg.sources.truncate(100);
+    cfg.adblock_sources
+        .retain(|s| crate::sources::is_safe_remote_url(&s.url));
+    cfg.adblock_sources.truncate(100);
+    cfg.probe_targets
+        .retain(|p| p.builtin || crate::sources::is_safe_remote_url(&p.url));
+    for pt in &mut cfg.probe_targets {
+        if !pt.builtin {
+            pt.extra_urls
+                .retain(|u| crate::sources::is_safe_remote_url(u));
+            pt.extra_urls.truncate(8);
+        }
+    }
+    cfg.probe_targets.truncate(100);
+    cfg.user_sites.truncate(5000);
+    cfg.user_site_groups.truncate(200);
+    for strat in &mut cfg.strategies {
+        strat.split_positions.truncate(16);
     }
     let summary = summarize_profile(&cfg);
 
@@ -3518,7 +3716,8 @@ mod tests {
             related_domains: vec![],
             enabled: true,
             list_kind: SiteListKind::Include,
-            tags: vec!["work".to_string()],
+            group_id: None,
+            tags: vec![],
             note: "test".to_string(),
         });
 
@@ -3635,5 +3834,84 @@ mod tests {
             .find(|s| s.id == "ip-sub-lan-192")
             .unwrap()
             .enabled);
+    }
+
+    #[test]
+    fn user_site_groups_migration_and_matcher_toggle() {
+        let legacy_json = serde_json::json!({
+            "user_sites": [
+                {
+                    "id": "s1",
+                    "label": "Alpha",
+                    "domain": "alpha-work.example",
+                    "original_url": null,
+                    "related_domains": [],
+                    "enabled": true,
+                    "list_kind": "include",
+                    "tags": ["Работа", "Extra"],
+                    "note": "main"
+                },
+                {
+                    "id": "s2",
+                    "label": "Beta",
+                    "domain": "beta-work.example",
+                    "original_url": null,
+                    "related_domains": [],
+                    "enabled": true,
+                    "list_kind": "include",
+                    "tags": ["работа"],
+                    "note": ""
+                },
+                {
+                    "id": "s3",
+                    "label": "Solo",
+                    "domain": "solo-site.example",
+                    "original_url": null,
+                    "related_domains": [],
+                    "enabled": true,
+                    "list_kind": "include",
+                    "tags": [],
+                    "note": ""
+                }
+            ]
+        })
+        .to_string();
+
+        let mut cfg: AppConfig = serde_json::from_str(&legacy_json).expect("legacy json");
+        ensure_builtin_defaults(&mut cfg);
+
+        assert_eq!(cfg.user_site_groups.len(), 1);
+        assert_eq!(cfg.user_site_groups[0].name, "Работа");
+        assert_eq!(cfg.user_site_groups[0].color, "indigo");
+        assert_eq!(cfg.user_site_groups[0].icon_key, "work");
+        let gid = cfg.user_site_groups[0].id.clone();
+
+        assert_eq!(cfg.user_sites[0].group_id.as_deref(), Some(gid.as_str()));
+        assert_eq!(cfg.user_sites[1].group_id.as_deref(), Some(gid.as_str()));
+        assert_eq!(cfg.user_sites[2].group_id, None);
+        assert!(cfg.user_sites.iter().all(|s| s.tags.is_empty()));
+
+        // Matcher honors group enabled toggle
+        let pub_ip: std::net::IpAddr = "93.184.216.34".parse().unwrap();
+        let matcher_on = crate::engine::matcher::TrafficMatcher::from_config(&cfg);
+        assert!(matcher_on.should_desync_domain("alpha-work.example", pub_ip));
+        assert!(matcher_on.should_desync_domain("solo-site.example", pub_ip));
+
+        cfg.user_site_groups[0].enabled = false;
+        let matcher_off = crate::engine::matcher::TrafficMatcher::from_config(&cfg);
+        assert!(!matcher_off.should_desync_domain("alpha-work.example", pub_ip));
+        assert!(!matcher_off.should_desync_domain("beta-work.example", pub_ip));
+        assert!(matcher_off.should_desync_domain("solo-site.example", pub_ip));
+
+        // Profile backup preserves user_site_groups & group_id
+        let backup = build_profile_backup(&cfg);
+        let backup_json = serde_json::to_string(&backup).expect("serialize backup");
+        let restored = parse_profile_backup_json(&backup_json).expect("restore backup");
+        assert_eq!(restored.config.user_site_groups.len(), 1);
+        assert!(!restored.config.user_site_groups[0].enabled);
+        assert_eq!(
+            restored.config.user_sites[0].group_id.as_deref(),
+            Some(gid.as_str())
+        );
     }
 }

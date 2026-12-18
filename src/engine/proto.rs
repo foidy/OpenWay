@@ -263,7 +263,11 @@ pub fn parse_http_request(payload: &[u8]) -> Option<HttpRequestInfo> {
         if trimmed.is_empty() {
             break;
         }
-        if host_info.is_none() && trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("host:") {
+        let trimmed_bytes = trimmed.as_bytes();
+        if host_info.is_none()
+            && trimmed_bytes.len() > 5
+            && trimmed_bytes[..5].eq_ignore_ascii_case(b"host:")
+        {
             let raw_val = &trimmed[5..];
             let leading_ws = raw_val.len() - raw_val.trim_start().len();
             let host_value_offset = offset + 5 + leading_ws;
@@ -285,7 +289,9 @@ pub fn parse_http_request(payload: &[u8]) -> Option<HttpRequestInfo> {
                     is_upgrade: false,
                 });
             }
-        } else if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("upgrade:") {
+        } else if trimmed_bytes.len() > 8
+            && trimmed_bytes[..8].eq_ignore_ascii_case(b"upgrade:")
+        {
             let val = trimmed[8..].trim().to_ascii_lowercase();
             if val.contains("websocket") || val.contains("h2c") {
                 is_upgrade = true;
@@ -767,5 +773,8 @@ mod tests {
 
         let plain = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         assert!(!parse_http_request(plain).unwrap().is_upgrade);
+
+        let utf8_req = "GET /🚀 HTTP/1.1\r\nX-aaф: 1\r\nHost: example.com\r\n\r\n".as_bytes();
+        assert_eq!(parse_http_request(utf8_req).unwrap().host, "example.com");
     }
 }

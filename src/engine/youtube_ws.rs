@@ -21,9 +21,9 @@ const RESET_RETRY_GUARD: Duration = Duration::from_secs(2);
 
 #[inline]
 pub fn is_googlevideo_domain(domain: &str) -> bool {
-    let d = domain.trim().trim_end_matches('.');
-    d.eq_ignore_ascii_case("googlevideo.com")
-        || (d.len() > 16 && d[d.len() - 16..].eq_ignore_ascii_case(".googlevideo.com"))
+    let b = domain.trim().trim_end_matches('.').as_bytes();
+    b.eq_ignore_ascii_case(b"googlevideo.com")
+        || (b.len() > 16 && b[b.len() - 16..].eq_ignore_ascii_case(b".googlevideo.com"))
 }
 
 #[derive(Debug, Clone, Copy)]

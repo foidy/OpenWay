@@ -44,6 +44,12 @@ pub struct VpnStatus {
     pub system_proxy: Option<String>,
     #[serde(default)]
     pub has_dpi_conflict: bool,
+    #[serde(default)]
+    pub detected_vpn_exes: Vec<String>,
+    #[serde(default)]
+    pub conflict_details: Vec<String>,
+    #[serde(default)]
+    pub can_stop_conflict: bool,
 }
 
 const DPI_TOOL_PROCESSES: &[(&str, &str)] = &[
@@ -78,32 +84,9 @@ pub struct DiagnosticsReport {
     pub checks: Vec<DiagnosticCheck>,
 }
 
-const CONFLICT_PROCESSES: &[(&str, &str)] = &[
-    ("openvpn.exe", "OpenVPN"),
-    ("wireguard.exe", "WireGuard VPN"),
-    ("xray.exe", "Xray / VLESS VPN"),
-    ("v2ray.exe", "V2Ray VPN"),
-    ("v2rayn.exe", "v2rayN VPN"),
-    ("v2raytun.exe", "v2RayTun VPN"),
-    ("sing-box.exe", "sing-box VPN"),
-    ("nekobox.exe", "NekoBox VPN"),
-    ("nekoray.exe", "NekoRay VPN"),
-    ("hiddify.exe", "Hiddify VPN"),
-    ("amneziawg.exe", "AmneziaWG"),
-    ("amneziavpn.exe", "AmneziaVPN"),
-    ("warp-svc.exe", "Cloudflare WARP"),
-    ("tailscaled.exe", "Tailscale"),
-    ("mullvad-daemon.exe", "Mullvad VPN"),
-    ("mihomo.exe", "Clash / Mihomo"),
-    ("verge-mihomo.exe", "Clash Verge"),
-    ("clash-verge.exe", "Clash Verge"),
-    ("flclash.exe", "FlClash"),
-    ("flclashcore.exe", "FlClash"),
-    ("mihomo-party.exe", "Mihomo Party"),
-    ("happ.exe", "Happ VPN"),
-    ("karing.exe", "Karing VPN"),
-    ("throne.exe", "Throne VPN"),
-    ("adguardvpn.exe", "AdGuard VPN"),
+/// Processes that always conflict with WinDivert / DPI bypass whenever running
+/// (unlike VPN daemons/clients that may sit idle without TUN or system proxy).
+const ALWAYS_CONFLICT_PROCESSES: &[(&str, &str)] = &[
     ("adguardsvc.exe", "AdGuard (WFP)"),
 ];
 
@@ -119,44 +102,147 @@ const WFP_CONFLICT_SERVICES: &[(&str, &str)] = &[
     ("SmartByte Network Service", "SmartByte Network Service"),
 ];
 
-const VPN_DAEMON_PROCESSES: &[(&str, &str)] = &[
-    ("openvpn.exe", "OpenVPN"),
-    ("wireguard.exe", "WireGuard"),
-    ("xray.exe", "Xray / VLESS"),
-    ("v2ray.exe", "V2Ray"),
-    ("sing-box.exe", "sing-box"),
-    ("amneziawg.exe", "AmneziaWG"),
-    ("warp-svc.exe", "Cloudflare WARP"),
-    ("mullvad-daemon.exe", "Mullvad VPN"),
-    ("nordvpn-service.exe", "NordVPN"),
-    ("protonvpn-service.exe", "ProtonVPN"),
-    ("expressvpnd.exe", "ExpressVPN"),
-    ("tun2socks.exe", "TUN VPN"),
+#[derive(Debug, Clone, Copy)]
+struct VpnDaemonSpec {
+    exe: &'static str,
+    label: &'static str,
+    /// True for VPN services/managers that stay alive in the background even when disconnected.
+    /// Only linked to an active conflict when their own VPN adapter is UP.
+    always_on_service: bool,
+    adapter_labels: &'static [&'static str],
+}
+
+const VPN_DAEMON_SPECS: &[VpnDaemonSpec] = &[
+    VpnDaemonSpec {
+        exe: "openvpn.exe",
+        label: "OpenVPN",
+        always_on_service: false,
+        adapter_labels: &["OpenVPN", "OpenVPN TAP"],
+    },
+    VpnDaemonSpec {
+        exe: "wireguard.exe",
+        label: "WireGuard",
+        always_on_service: true,
+        adapter_labels: &["WireGuard"],
+    },
+    VpnDaemonSpec {
+        exe: "xray.exe",
+        label: "Xray / VLESS",
+        always_on_service: false,
+        adapter_labels: &["Xray TUN"],
+    },
+    VpnDaemonSpec {
+        exe: "v2ray.exe",
+        label: "V2Ray",
+        always_on_service: false,
+        adapter_labels: &["V2Ray TUN", "v2RayTun TUN"],
+    },
+    VpnDaemonSpec {
+        exe: "sing-box.exe",
+        label: "sing-box",
+        always_on_service: false,
+        adapter_labels: &["sing-box TUN"],
+    },
+    VpnDaemonSpec {
+        exe: "amneziawg.exe",
+        label: "AmneziaWG",
+        always_on_service: true,
+        adapter_labels: &["AmneziaWG"],
+    },
+    VpnDaemonSpec {
+        exe: "warp-svc.exe",
+        label: "Cloudflare WARP",
+        always_on_service: true,
+        adapter_labels: &["Cloudflare WARP"],
+    },
+    VpnDaemonSpec {
+        exe: "mullvad-daemon.exe",
+        label: "Mullvad VPN",
+        always_on_service: true,
+        adapter_labels: &["Mullvad VPN"],
+    },
+    VpnDaemonSpec {
+        exe: "nordvpn-service.exe",
+        label: "NordVPN",
+        always_on_service: true,
+        adapter_labels: &["NordVPN"],
+    },
+    VpnDaemonSpec {
+        exe: "protonvpn-service.exe",
+        label: "ProtonVPN",
+        always_on_service: true,
+        adapter_labels: &["ProtonVPN"],
+    },
+    VpnDaemonSpec {
+        exe: "expressvpnd.exe",
+        label: "ExpressVPN",
+        always_on_service: true,
+        adapter_labels: &["ExpressVPN"],
+    },
+    VpnDaemonSpec {
+        exe: "tun2socks.exe",
+        label: "TUN VPN",
+        always_on_service: false,
+        adapter_labels: &["TUN VPN"],
+    },
 ];
 
-const VPN_CLIENT_PROCESS_PATTERNS: &[(&str, &str)] = &[
-    ("flclash", "FlClash"),
-    ("clash-verge", "Clash Verge"),
-    ("verge-mihomo", "Clash Verge"),
-    ("mihomo-party", "Mihomo Party"),
-    ("mihomo", "Clash / Mihomo"),
-    ("clash-meta", "Clash Meta"),
-    ("clash-nyanpasu", "Clash Nyanpasu"),
-    ("hiddify", "Hiddify"),
-    ("nekobox", "NekoBox"),
-    ("nekoray", "NekoRay"),
-    ("v2rayn", "v2rayN"),
-    ("v2raytun", "v2RayTun"),
-    ("amnezia", "AmneziaVPN"),
-    ("karing", "Karing"),
-    ("happ", "Happ"),
-    ("throne", "Throne"),
-    ("adguardvpn", "AdGuard VPN"),
-    ("surfshark", "Surfshark VPN"),
-    ("windscribe", "Windscribe VPN"),
-    ("outline", "Outline VPN"),
-    ("psiphon", "Psiphon"),
-    ("planetvpn", "Planet VPN"),
+#[derive(Debug, Clone, Copy)]
+struct VpnClientPattern {
+    pat: &'static str,
+    label: &'static str,
+    /// Require exact stem or boundary prefix (`pat`, `pat-*`, `pat_*`, `pat *`) to avoid
+    /// false matches on unrelated executables like `ThroneAndLiberty.exe` or `Happy*.exe`.
+    strict_boundary: bool,
+}
+
+const VPN_CLIENT_PROCESS_PATTERNS: &[VpnClientPattern] = &[
+    VpnClientPattern { pat: "flclash", label: "FlClash", strict_boundary: false },
+    VpnClientPattern { pat: "clash-verge", label: "Clash Verge", strict_boundary: false },
+    VpnClientPattern { pat: "clash verge", label: "Clash Verge", strict_boundary: false },
+    VpnClientPattern { pat: "verge-mihomo", label: "Clash Verge", strict_boundary: false },
+    VpnClientPattern { pat: "mihomo-party", label: "Mihomo Party", strict_boundary: false },
+    VpnClientPattern { pat: "mihomo", label: "Clash / Mihomo", strict_boundary: false },
+    VpnClientPattern { pat: "clash-meta", label: "Clash Meta", strict_boundary: false },
+    VpnClientPattern { pat: "clash-nyanpasu", label: "Clash Nyanpasu", strict_boundary: false },
+    VpnClientPattern { pat: "hiddify", label: "Hiddify", strict_boundary: false },
+    VpnClientPattern { pat: "nekobox", label: "NekoBox", strict_boundary: false },
+    VpnClientPattern { pat: "nekoray", label: "NekoRay", strict_boundary: false },
+    VpnClientPattern { pat: "v2raytun", label: "v2RayTun", strict_boundary: false },
+    VpnClientPattern { pat: "v2rayn", label: "v2rayN", strict_boundary: false },
+    VpnClientPattern { pat: "invisibleman", label: "Invisible Man XRay", strict_boundary: false },
+    VpnClientPattern { pat: "invisible man", label: "Invisible Man XRay", strict_boundary: false },
+    VpnClientPattern { pat: "amnezia", label: "AmneziaVPN", strict_boundary: false },
+    VpnClientPattern { pat: "karing", label: "Karing", strict_boundary: true },
+    VpnClientPattern { pat: "happ", label: "Happ", strict_boundary: true },
+    VpnClientPattern { pat: "throne", label: "Throne", strict_boundary: true },
+    VpnClientPattern { pat: "adguardvpn", label: "AdGuard VPN", strict_boundary: false },
+    VpnClientPattern { pat: "adguard vpn", label: "AdGuard VPN", strict_boundary: false },
+    VpnClientPattern { pat: "surfshark", label: "Surfshark VPN", strict_boundary: false },
+    VpnClientPattern { pat: "windscribe", label: "Windscribe VPN", strict_boundary: false },
+    VpnClientPattern { pat: "outline", label: "Outline VPN", strict_boundary: true },
+    VpnClientPattern { pat: "psiphon", label: "Psiphon", strict_boundary: false },
+    VpnClientPattern { pat: "planetvpn", label: "Planet VPN", strict_boundary: false },
+    VpnClientPattern { pat: "planet vpn", label: "Planet VPN", strict_boundary: false },
+];
+
+/// Static Windows services associated with specific VPN adapters.
+/// Only stopped when the matching VPN adapter is actively UP.
+const VPN_WINDOWS_SERVICES: &[(&str, &str, &[&str])] = &[
+    ("CloudflareWARP", "Cloudflare WARP", &["Cloudflare WARP"]),
+    ("MullvadVPN", "Mullvad VPN", &["Mullvad VPN"]),
+    ("nordvpn-service", "NordVPN", &["NordVPN"]),
+    ("ProtonVPN Service", "ProtonVPN", &["ProtonVPN"]),
+    ("ProtonVPN WireGuard", "ProtonVPN", &["ProtonVPN"]),
+    ("ExpressVPNAppService", "ExpressVPN", &["ExpressVPN"]),
+    ("ExpressVPNDaemon", "ExpressVPN", &["ExpressVPN"]),
+    ("OpenVPNService", "OpenVPN", &["OpenVPN", "OpenVPN TAP"]),
+    ("OpenVPNServiceInteractive", "OpenVPN", &["OpenVPN", "OpenVPN TAP"]),
+    ("AmneziaVPN-service", "AmneziaVPN", &["AmneziaWG"]),
+    ("AdGuardVPN Service", "AdGuard VPN", &["AdGuard VPN"]),
+    ("Clash Verge Service", "Clash Verge", &["Clash VPN", "Clash / Mihomo", "Wintun VPN", "VPN TUN"]),
+    ("HiddifyCliService", "Hiddify", &["Hiddify TUN", "sing-box TUN", "Wintun VPN", "VPN TUN"]),
+    ("v2RayTunService", "v2RayTun", &["v2RayTun TUN", "V2Ray TUN", "Xray TUN", "Wintun VPN", "VPN TUN"]),
 ];
 
 const EXCLUDED_VIRTUAL_ADAPTER_PATTERNS: &[&str] = &[
@@ -197,6 +283,7 @@ const VPN_ADAPTER_PATTERNS: &[(&str, &str)] = &[
     ("hiddify", "Hiddify TUN"),
     ("nekobox", "NekoBox TUN"),
     ("nekoray", "NekoRay TUN"),
+    ("v2raytun", "v2RayTun TUN"),
     ("v2ray", "V2Ray TUN"),
     ("xray", "Xray TUN"),
     ("karing", "Karing TUN"),
@@ -207,6 +294,7 @@ const VPN_ADAPTER_PATTERNS: &[(&str, &str)] = &[
     ("nordlynx", "NordVPN"),
     ("protonvpn", "ProtonVPN"),
     ("proton vpn", "ProtonVPN"),
+    ("expressvpn", "ExpressVPN"),
     ("adguard vpn", "AdGuard VPN"),
     ("adguardvpn", "AdGuard VPN"),
     ("surfshark", "Surfshark VPN"),
@@ -573,6 +661,105 @@ fn detect_windows_system_proxy() -> Option<String> {
 }
 
 #[cfg(windows)]
+pub fn has_user_wininet_proxy() -> bool {
+    read_wininet_system_proxy().is_some()
+}
+
+#[cfg(not(windows))]
+pub fn has_user_wininet_proxy() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn notify_wininet_proxy_changed() {
+    use windows::core::{s, w};
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+
+    type InternetSetOptionWFn =
+        unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut std::ffi::c_void, u32) -> i32;
+
+    unsafe {
+        let Ok(hmod) = LoadLibraryExW(w!("wininet.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            return;
+        };
+        if let Some(proc_addr) = GetProcAddress(hmod, s!("InternetSetOptionW")) {
+            let func: InternetSetOptionWFn = std::mem::transmute(proc_addr);
+            let _ = func(std::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null_mut(), 0);
+            let _ = func(std::ptr::null_mut(), INTERNET_OPTION_REFRESH, std::ptr::null_mut(), 0);
+        }
+        let _ = FreeLibrary(hmod);
+    }
+}
+
+/// Disables the current user's Windows WinINET system proxy (HKCU\...\Internet Settings\ProxyEnable = 0).
+/// Must run in the logged-in user's process (not a LocalSystem service).
+#[cfg(windows)]
+pub fn disable_user_wininet_proxy() -> Result<Option<String>, String> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_DWORD,
+    };
+
+    if read_wininet_system_proxy().is_none() {
+        return Ok(None);
+    }
+
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return Err(format!(
+            "Failed to open Internet Settings registry key (code {})",
+            opened.0
+        ));
+    }
+
+    let zero: u32 = 0;
+    let res = unsafe {
+        RegSetValueExW(
+            hkey,
+            w!("ProxyEnable"),
+            0,
+            REG_DWORD,
+            Some(&zero.to_le_bytes()),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if res.is_err() {
+        return Err(format!(
+            "Failed to disable system proxy (code {})",
+            res.0
+        ));
+    }
+
+    notify_wininet_proxy_changed();
+    Ok(Some(
+        loc("Системный прокси Windows", "Windows system proxy").to_string(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn disable_user_wininet_proxy() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[cfg(windows)]
 pub fn stop_conflicting_dpi_tools() -> Result<Vec<String>, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -624,21 +811,71 @@ pub fn stop_conflicting_dpi_tools() -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
-pub fn detect_active_vpn() -> VpnStatus {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::All,
-        sysinfo::ProcessRefreshKind::new(),
-    );
-    detect_active_vpn_with_system(&sys)
+fn match_client_pattern_in_name(name_lower: &str, p: &VpnClientPattern) -> bool {
+    let stem = name_lower.strip_suffix(".exe").unwrap_or(name_lower).trim();
+    if stem.is_empty() {
+        return false;
+    }
+    if p.strict_boundary {
+        stem == p.pat
+            || stem.starts_with(&format!("{}-", p.pat))
+            || stem.starts_with(&format!("{}_", p.pat))
+            || stem.starts_with(&format!("{} ", p.pat))
+            || stem == format!("{}client", p.pat)
+            || stem == format!("{}vpn", p.pat)
+            || stem == format!("{}desktop", p.pat)
+    } else {
+        stem.contains(p.pat)
+    }
 }
 
-fn detect_active_vpn_with_system(sys: &System) -> VpnStatus {
-    let mut detected_vpns: Vec<String> = Vec::new();
-    let mut detected_adapters: Vec<String> = Vec::new();
-    let mut running_clients: Vec<&'static str> = Vec::new();
+fn match_client_in_name(name_lower: &str) -> Option<&'static VpnClientPattern> {
+    VPN_CLIENT_PROCESS_PATTERNS
+        .iter()
+        .find(|p| match_client_pattern_in_name(name_lower, p))
+}
+
+fn identify_client_from_path(path: &std::path::Path) -> Option<&'static str> {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os_str) = comp {
+            let lower = os_str.to_string_lossy().to_ascii_lowercase();
+            if let Some(p) = match_client_in_name(&lower) {
+                return Some(p.label);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct RunningDaemon {
+    exe: String,
+    resolved_label: &'static str,
+    always_on_service: bool,
+    adapter_labels: &'static [&'static str],
+}
+
+#[derive(Debug, Clone)]
+struct RunningClient {
+    exe: String,
+    label: &'static str,
+    pat: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ActiveVpnStopPlan {
+    services: Vec<(String, String)>, // (service_name, display_label)
+    client_exes: Vec<(String, String)>, // (exe_name, display_label)
+    daemon_exes: Vec<(String, String)>, // (exe_name, display_label)
+}
+
+fn collect_running_processes_for_vpn(
+    sys: &System,
+) -> (Vec<String>, Vec<String>, Vec<RunningDaemon>, Vec<RunningClient>) {
     let mut detected_dpi_tools: Vec<String> = Vec::new();
     let mut detected_dpi_exes: Vec<String> = Vec::new();
+    let mut running_daemons: Vec<RunningDaemon> = Vec::new();
+    let mut running_clients: Vec<RunningClient> = Vec::new();
 
     for proc in sys.processes().values() {
         let name = proc.name().to_string_lossy().to_ascii_lowercase();
@@ -652,24 +889,55 @@ fn detect_active_vpn_with_system(sys: &System) -> VpnStatus {
                 }
             }
         }
-        for &(exe, label) in VPN_DAEMON_PROCESSES {
-            if name == exe && !detected_vpns.iter().any(|v| v == label) {
-                detected_vpns.push(label.to_string());
+
+        if let Some(spec) = VPN_DAEMON_SPECS.iter().find(|s| s.exe == name) {
+            let resolved_label = proc
+                .exe()
+                .and_then(identify_client_from_path)
+                .or_else(|| {
+                    proc.parent().and_then(|ppid| sys.process(ppid)).and_then(|parent| {
+                        let pname = parent.name().to_string_lossy().to_ascii_lowercase();
+                        match_client_in_name(&pname)
+                            .map(|p| p.label)
+                            .or_else(|| parent.exe().and_then(identify_client_from_path))
+                    })
+                })
+                .unwrap_or(spec.label);
+
+            if !running_daemons
+                .iter()
+                .any(|d| d.exe == name && d.resolved_label == resolved_label)
+            {
+                running_daemons.push(RunningDaemon {
+                    exe: name.clone(),
+                    resolved_label,
+                    always_on_service: spec.always_on_service,
+                    adapter_labels: spec.adapter_labels,
+                });
             }
+            continue;
         }
-        for &(pat, label) in VPN_CLIENT_PROCESS_PATTERNS {
-            if name.contains(pat) && !running_clients.contains(&label) {
-                running_clients.push(label);
+
+        if let Some(p) = match_client_in_name(&name) {
+            if !running_clients.iter().any(|c| c.exe == name) {
+                running_clients.push(RunningClient {
+                    exe: name,
+                    label: p.label,
+                    pat: p.pat,
+                });
             }
         }
     }
 
-    for &(svc, label) in DPI_TOOL_SERVICES {
-        if is_named_windows_service_running(svc) && !detected_dpi_tools.iter().any(|v| v == label) {
-            detected_dpi_tools.push(label.to_string());
-        }
-    }
+    (
+        detected_dpi_tools,
+        detected_dpi_exes,
+        running_daemons,
+        running_clients,
+    )
+}
 
+fn collect_active_vpn_adapters() -> Vec<(String, &'static str)> {
     let mut adapter_matches = inspect_windows_up_vpn_adapters();
 
     let networks = Networks::new_with_refreshed_list();
@@ -686,54 +954,446 @@ fn detect_active_vpn_with_system(sys: &System) -> VpnStatus {
             continue;
         }
         if let Some(label) = classify_vpn_adapter(iface_name, "", false, &ipv4s) {
-            if !adapter_matches.iter().any(|(n, _)| n.eq_ignore_ascii_case(iface_name)) {
+            if !adapter_matches
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(iface_name))
+            {
                 adapter_matches.push((iface_name.clone(), label));
             }
         }
     }
 
-    let has_active_tun = !adapter_matches.is_empty();
-    for (iface_name, label) in adapter_matches {
-        if !detected_adapters.iter().any(|a| a.eq_ignore_ascii_case(&iface_name)) {
-            detected_adapters.push(iface_name);
+    adapter_matches
+}
+
+#[cfg(windows)]
+fn list_running_dynamic_tunnel_services() -> Vec<(String, String)> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let Ok(out) = Command::new("sc")
+        .args(["query", "type=", "service", "state=", "active"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("SERVICE_NAME:") {
+            let svc = rest.trim();
+            let lower = svc.to_ascii_lowercase();
+            if lower.starts_with("wireguardtunnel$") {
+                found.push((svc.to_string(), "WireGuard".to_string()));
+            } else if lower.starts_with("amneziawgtunnel$") {
+                found.push((svc.to_string(), "AmneziaWG".to_string()));
+            }
         }
-        let is_generic = label == "Wintun VPN" || label == "VPN TUN";
-        if is_generic && !running_clients.is_empty() {
-            for client in &running_clients {
-                let tag = format!("{client} (TUN)");
-                if !detected_vpns.iter().any(|v| v == &tag) {
-                    detected_vpns.push(tag);
+    }
+    found
+}
+
+#[cfg(not(windows))]
+fn list_running_dynamic_tunnel_services() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+fn build_vpn_status(
+    mut detected_dpi_tools: Vec<String>,
+    detected_dpi_exes: Vec<String>,
+    running_daemons: &[RunningDaemon],
+    running_clients: &[RunningClient],
+    adapter_matches: &[(String, &'static str)],
+    system_proxy: Option<String>,
+    running_vpn_services: &[(String, String, &'static [&'static str])],
+) -> (VpnStatus, ActiveVpnStopPlan) {
+    let mut detected_vpns: Vec<String> = Vec::new();
+    let mut detected_adapters: Vec<String> = Vec::new();
+    let mut detected_vpn_exes: Vec<String> = Vec::new();
+    let mut conflict_details: Vec<String> = Vec::new();
+    let mut stop_plan = ActiveVpnStopPlan::default();
+
+    let has_active_tun = !adapter_matches.is_empty();
+    let has_system_proxy = system_proxy.is_some();
+
+    let push_unique = |vec: &mut Vec<String>, item: String| {
+        if !vec.iter().any(|x| x.eq_ignore_ascii_case(&item)) {
+            vec.push(item);
+        }
+    };
+
+    if has_active_tun {
+        let has_generic_adapter = adapter_matches
+            .iter()
+            .any(|(_, lbl)| *lbl == "Wintun VPN" || *lbl == "VPN TUN");
+
+        // Determine which running daemons & clients belong to the UP VPN adapter(s).
+        let mut active_daemon_labels: Vec<&'static str> = Vec::new();
+        for d in running_daemons {
+            let matches_adapter = adapter_matches.iter().any(|(iface, lbl)| {
+                d.adapter_labels.contains(lbl)
+                    || lbl
+                        .to_ascii_lowercase()
+                        .contains(&d.resolved_label.to_ascii_lowercase())
+                    || iface
+                        .to_ascii_lowercase()
+                        .contains(&d.resolved_label.to_ascii_lowercase())
+            });
+            let relevant = if d.always_on_service {
+                matches_adapter
+            } else {
+                has_generic_adapter || matches_adapter
+            };
+            if relevant {
+                if !active_daemon_labels.contains(&d.resolved_label) {
+                    active_daemon_labels.push(d.resolved_label);
+                }
+                push_unique(&mut detected_vpn_exes, d.exe.clone());
+                if !stop_plan.daemon_exes.iter().any(|(e, _)| e == &d.exe) {
+                    stop_plan
+                        .daemon_exes
+                        .push((d.exe.clone(), d.resolved_label.to_string()));
                 }
             }
-        } else if !detected_vpns.iter().any(|v| v == label) {
-            detected_vpns.push(label.to_string());
         }
-    }
 
-    let system_proxy = detect_windows_system_proxy();
-    if !has_active_tun && !running_clients.is_empty() && system_proxy.is_some() {
-        let proxy_suffix = loc("Прокси", "Proxy");
-        for client in &running_clients {
-            let tag = format!("{client} ({proxy_suffix})");
-            if !detected_vpns.iter().any(|v| v == &tag) {
-                detected_vpns.push(tag);
+        let mut active_client_labels: Vec<&'static str> = Vec::new();
+        for c in running_clients {
+            let matches_adapter = adapter_matches.iter().any(|(iface, lbl)| {
+                let lbl_low = lbl.to_ascii_lowercase();
+                let iface_low = iface.to_ascii_lowercase();
+                lbl_low.contains(c.pat)
+                    || lbl_low.contains(&c.label.to_ascii_lowercase())
+                    || iface_low.contains(c.pat)
+            });
+            let matches_daemon = active_daemon_labels.contains(&c.label);
+            if has_generic_adapter || matches_adapter || matches_daemon {
+                if !active_client_labels.contains(&c.label) {
+                    active_client_labels.push(c.label);
+                }
+                push_unique(&mut detected_vpn_exes, c.exe.clone());
+                if !stop_plan.client_exes.iter().any(|(e, _)| e == &c.exe) {
+                    stop_plan
+                        .client_exes
+                        .push((c.exe.clone(), c.label.to_string()));
+                }
+            }
+        }
+
+        // Combined human-friendly app labels for generic Wintun/TUN adapters.
+        // Prefer specific client labels (e.g. "v2RayTun") over generic daemon labels when present.
+        let mut generic_app_labels: Vec<&'static str> = active_client_labels.clone();
+        for lbl in &active_daemon_labels {
+            let is_generic_core = matches!(*lbl, "Xray / VLESS" | "V2Ray" | "sing-box" | "TUN VPN");
+            if is_generic_core && !active_client_labels.is_empty() {
+                continue;
+            }
+            if !generic_app_labels.contains(lbl) {
+                generic_app_labels.push(lbl);
+            }
+        }
+
+        for (iface_name, label) in adapter_matches {
+            push_unique(&mut detected_adapters, iface_name.clone());
+            let is_generic = *label == "Wintun VPN" || *label == "VPN TUN";
+            if is_generic && !generic_app_labels.is_empty() {
+                for app in &generic_app_labels {
+                    push_unique(&mut detected_vpns, format!("{app} (TUN)"));
+                }
+            } else {
+                push_unique(&mut detected_vpns, (*label).to_string());
+            }
+        }
+
+        // Match running VPN Windows services belonging to the UP adapter(s).
+        for (svc_name, svc_label, adapter_lbls) in running_vpn_services {
+            let matches = adapter_matches.iter().any(|(_, lbl)| adapter_lbls.contains(lbl));
+            if matches && !stop_plan.services.iter().any(|(s, _)| s == svc_name) {
+                stop_plan
+                    .services
+                    .push((svc_name.clone(), svc_label.clone()));
             }
         }
     }
 
+    if has_system_proxy {
+        let mut proxy_client_labels: Vec<&'static str> = Vec::new();
+        for c in running_clients {
+            if !proxy_client_labels.contains(&c.label) {
+                proxy_client_labels.push(c.label);
+            }
+            push_unique(&mut detected_vpn_exes, c.exe.clone());
+            if !stop_plan.client_exes.iter().any(|(e, _)| e == &c.exe) {
+                stop_plan
+                    .client_exes
+                    .push((c.exe.clone(), c.label.to_string()));
+            }
+        }
+
+        let mut proxy_daemon_labels: Vec<&'static str> = Vec::new();
+        for d in running_daemons {
+            if d.always_on_service {
+                continue;
+            }
+            if !proxy_daemon_labels.contains(&d.resolved_label) {
+                proxy_daemon_labels.push(d.resolved_label);
+            }
+            push_unique(&mut detected_vpn_exes, d.exe.clone());
+            if !stop_plan.daemon_exes.iter().any(|(e, _)| e == &d.exe) {
+                stop_plan
+                    .daemon_exes
+                    .push((d.exe.clone(), d.resolved_label.to_string()));
+            }
+        }
+
+        if !has_active_tun {
+            let proxy_suffix = loc("Прокси", "Proxy");
+            let mut proxy_apps: Vec<&'static str> = proxy_client_labels.clone();
+            for lbl in &proxy_daemon_labels {
+                let is_generic_core =
+                    matches!(*lbl, "Xray / VLESS" | "V2Ray" | "sing-box" | "TUN VPN");
+                if is_generic_core && !proxy_client_labels.is_empty() {
+                    continue;
+                }
+                if !proxy_apps.contains(lbl) {
+                    proxy_apps.push(lbl);
+                }
+            }
+            for app in proxy_apps {
+                push_unique(&mut detected_vpns, format!("{app} ({proxy_suffix})"));
+            }
+        }
+    }
+
+    // Build clear, human-readable details explaining WHY the banner appeared.
+    if !detected_adapters.is_empty() {
+        let adapter_preview = detected_adapters
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        conflict_details.push(format!(
+            "{} {adapter_preview}",
+            loc("адаптер", "adapter")
+        ));
+    }
+    if let Some(ref proxy) = system_proxy {
+        conflict_details.push(format!(
+            "{} {proxy}",
+            loc("системный прокси", "system proxy")
+        ));
+    }
+    if !detected_vpn_exes.is_empty() {
+        let exes_preview = detected_vpn_exes
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let proc_word = if detected_vpn_exes.len() == 1 {
+            loc("процесс", "process")
+        } else {
+            loc("процессы", "processes")
+        };
+        conflict_details.push(format!("{proc_word} {exes_preview}"));
+    }
+
+    // Keep DPI tools deduplicated as well.
+    detected_dpi_tools.sort();
+    detected_dpi_tools.dedup();
     let has_dpi_conflict = !detected_dpi_tools.is_empty();
-    VpnStatus {
+    let can_stop_conflict = has_dpi_conflict
+        || has_system_proxy
+        || !stop_plan.services.is_empty()
+        || !stop_plan.client_exes.is_empty()
+        || !stop_plan.daemon_exes.is_empty();
+
+    let status = VpnStatus {
         active: !detected_vpns.is_empty()
             || !detected_adapters.is_empty()
             || has_dpi_conflict
-            || system_proxy.is_some(),
+            || has_system_proxy,
         detected_vpns,
         detected_adapters,
         detected_dpi_tools,
         detected_dpi_exes,
         system_proxy,
         has_dpi_conflict,
+        detected_vpn_exes,
+        conflict_details,
+        can_stop_conflict,
+    };
+
+    (status, stop_plan)
+}
+
+fn collect_running_vpn_services() -> Vec<(String, String, &'static [&'static str])> {
+    let mut services: Vec<(String, String, &'static [&'static str])> = Vec::new();
+    for &(svc, label, adapter_lbls) in VPN_WINDOWS_SERVICES {
+        if is_named_windows_service_running(svc) {
+            services.push((svc.to_string(), label.to_string(), adapter_lbls));
+        }
     }
+    for (svc, label) in list_running_dynamic_tunnel_services() {
+        let adapter_lbls: &'static [&'static str] = if label == "AmneziaWG" {
+            &["AmneziaWG"]
+        } else {
+            &["WireGuard"]
+        };
+        services.push((svc, label, adapter_lbls));
+    }
+    services
+}
+
+pub fn detect_active_vpn() -> VpnStatus {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+    );
+    detect_active_vpn_with_system(&sys)
+}
+
+fn detect_active_vpn_with_system(sys: &System) -> VpnStatus {
+    let (mut detected_dpi_tools, detected_dpi_exes, running_daemons, running_clients) =
+        collect_running_processes_for_vpn(sys);
+
+    for &(svc, label) in DPI_TOOL_SERVICES {
+        if is_named_windows_service_running(svc) && !detected_dpi_tools.iter().any(|v| v == label) {
+            detected_dpi_tools.push(label.to_string());
+        }
+    }
+
+    let adapter_matches = collect_active_vpn_adapters();
+    let system_proxy = detect_windows_system_proxy();
+    let running_vpn_services = if !adapter_matches.is_empty() {
+        collect_running_vpn_services()
+    } else {
+        Vec::new()
+    };
+
+    let (status, _) = build_vpn_status(
+        detected_dpi_tools,
+        detected_dpi_exes,
+        &running_daemons,
+        &running_clients,
+        &adapter_matches,
+        system_proxy,
+        &running_vpn_services,
+    );
+    status
+}
+
+/// Stops active conflicting VPN services, VPN client/daemon processes, and resets WinHTTP proxy.
+/// Only targets services/processes associated with an active TUN adapter or active system proxy.
+#[cfg(windows)]
+pub fn stop_conflicting_vpn_tools(user_proxy_active: bool) -> Result<Vec<String>, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+    );
+    let (detected_dpi_tools, detected_dpi_exes, running_daemons, running_clients) =
+        collect_running_processes_for_vpn(&sys);
+    let adapter_matches = collect_active_vpn_adapters();
+    let winhttp_proxy = read_winhttp_system_proxy();
+    let effective_proxy = if user_proxy_active {
+        Some("WinINET".to_string())
+    } else {
+        winhttp_proxy.clone()
+    };
+    let running_vpn_services = if !adapter_matches.is_empty() {
+        collect_running_vpn_services()
+    } else {
+        Vec::new()
+    };
+
+    let (_, stop_plan) = build_vpn_status(
+        detected_dpi_tools,
+        detected_dpi_exes,
+        &running_daemons,
+        &running_clients,
+        &adapter_matches,
+        effective_proxy,
+        &running_vpn_services,
+    );
+
+    let mut stopped: Vec<String> = Vec::new();
+    let mut push_stopped = |label: String| {
+        if !stopped.iter().any(|s| s.eq_ignore_ascii_case(&label)) {
+            stopped.push(label);
+        }
+    };
+
+    // 1. Stop matching VPN Windows services first so they don't auto-respawn daemons/TUN adapters.
+    for (svc, label) in &stop_plan.services {
+        let out = Command::new("sc")
+            .args(["stop", svc])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if out.map(|o| o.status.success()).unwrap_or(false) {
+            push_stopped(label.clone());
+        }
+    }
+
+    // 2. Kill matching GUI client processes first (with /T tree kill so child cores exit too).
+    for (exe, label) in &stop_plan.client_exes {
+        let ok = Command::new("taskkill")
+            .args(["/F", "/T", "/IM", exe])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            || Command::new("taskkill")
+                .args(["/F", "/IM", exe])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        if ok {
+            push_stopped(label.clone());
+        }
+    }
+
+    // 3. Kill remaining matching VPN daemon processes (e.g. standalone xray.exe / sing-box.exe).
+    for (exe, label) in &stop_plan.daemon_exes {
+        let ok = Command::new("taskkill")
+            .args(["/F", "/IM", exe])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            push_stopped(label.clone());
+        }
+    }
+
+    // 4. Reset system-wide WinHTTP proxy if configured.
+    if winhttp_proxy.is_some() {
+        let out = Command::new("netsh")
+            .args(["winhttp", "reset", "proxy"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if out.map(|o| o.status.success()).unwrap_or(false) {
+            push_stopped(loc("Системный прокси WinHTTP", "WinHTTP system proxy").to_string());
+        }
+    }
+
+    Ok(stopped)
+}
+
+#[cfg(not(windows))]
+pub fn stop_conflicting_vpn_tools(_user_proxy_active: bool) -> Result<Vec<String>, String> {
+    Ok(Vec::new())
 }
 
 pub fn run_diagnostics(
@@ -750,10 +1410,15 @@ pub fn run_diagnostics(
     let mut sys = System::new();
     sys.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::All,
-        sysinfo::ProcessRefreshKind::new(),
+        sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
     );
-    let conflicts = detect_conflicting_processes_with_system(&sys);
+    let mut conflicts = detect_conflicting_processes_with_system(&sys);
     let vpn = detect_active_vpn_with_system(&sys);
+    for active_vpn in &vpn.detected_vpns {
+        if !conflicts.iter().any(|c| c == active_vpn) {
+            conflicts.push(active_vpn.clone());
+        }
+    }
     let hosts = inspect_hosts_file();
     let (dns_servers, doh_configured) = inspect_windows_dns();
 
@@ -1122,7 +1787,7 @@ fn detect_conflicting_processes_with_system(sys: &System) -> Vec<String> {
 
     for proc in sys.processes().values() {
         let name = proc.name().to_string_lossy().to_ascii_lowercase();
-        for (exe, label) in DPI_TOOL_PROCESSES.iter().chain(CONFLICT_PROCESSES.iter()) {
+        for (exe, label) in DPI_TOOL_PROCESSES.iter().chain(ALWAYS_CONFLICT_PROCESSES.iter()) {
             if name == *exe && !found.iter().any(|f: &String| f == label) {
                 found.push((*label).to_string());
             }
@@ -2048,5 +2713,137 @@ mod tests {
         assert!(scrubbed.contains("142.250.74.46:443"));
         assert!(!scrubbed.contains("Пользователь"));
         assert!(!scrubbed.contains("Ivan"));
+    }
+
+    #[test]
+    fn idle_vpn_daemons_and_clients_do_not_trigger_false_active_vpn() {
+        let daemons = vec![
+            RunningDaemon {
+                exe: "xray.exe".into(),
+                resolved_label: "v2RayTun",
+                always_on_service: false,
+                adapter_labels: &["Xray TUN"],
+            },
+            RunningDaemon {
+                exe: "warp-svc.exe".into(),
+                resolved_label: "Cloudflare WARP",
+                always_on_service: true,
+                adapter_labels: &["Cloudflare WARP"],
+            },
+        ];
+        let clients = vec![RunningClient {
+            exe: "v2raytun.exe".into(),
+            label: "v2RayTun",
+            pat: "v2raytun",
+        }];
+        let (status, plan) = build_vpn_status(
+            Vec::new(),
+            Vec::new(),
+            &daemons,
+            &clients,
+            &[],
+            None,
+            &[],
+        );
+        assert!(!status.active);
+        assert!(status.detected_vpns.is_empty());
+        assert!(status.detected_vpn_exes.is_empty());
+        assert!(!status.can_stop_conflict);
+        assert!(plan.client_exes.is_empty());
+        assert!(plan.daemon_exes.is_empty());
+    }
+
+    #[test]
+    fn active_proxy_identifies_xray_parent_app_and_excludes_idle_warp() {
+        let daemons = vec![
+            RunningDaemon {
+                exe: "xray.exe".into(),
+                resolved_label: "v2RayTun",
+                always_on_service: false,
+                adapter_labels: &["Xray TUN"],
+            },
+            RunningDaemon {
+                exe: "warp-svc.exe".into(),
+                resolved_label: "Cloudflare WARP",
+                always_on_service: true,
+                adapter_labels: &["Cloudflare WARP"],
+            },
+        ];
+        let (status, plan) = build_vpn_status(
+            Vec::new(),
+            Vec::new(),
+            &daemons,
+            &[],
+            &[],
+            Some("127.0.0.1:10808".into()),
+            &[],
+        );
+        assert!(status.active);
+        assert!(status.can_stop_conflict);
+        assert_eq!(status.detected_vpns.len(), 1);
+        assert!(status.detected_vpns[0].starts_with("v2RayTun ("));
+        assert_eq!(status.detected_vpn_exes, vec!["xray.exe".to_string()]);
+        assert!(status.conflict_details.iter().any(|d| d.contains("127.0.0.1:10808")));
+        assert!(status.conflict_details.iter().any(|d| d.contains("xray.exe")));
+        assert_eq!(plan.daemon_exes.len(), 1);
+        assert_eq!(plan.daemon_exes[0].0, "xray.exe");
+    }
+
+    #[test]
+    fn active_wintun_adapter_links_xray_and_ignores_unrelated_always_on_service() {
+        let daemons = vec![
+            RunningDaemon {
+                exe: "xray.exe".into(),
+                resolved_label: "Xray / VLESS",
+                always_on_service: false,
+                adapter_labels: &["Xray TUN"],
+            },
+            RunningDaemon {
+                exe: "warp-svc.exe".into(),
+                resolved_label: "Cloudflare WARP",
+                always_on_service: true,
+                adapter_labels: &["Cloudflare WARP"],
+            },
+        ];
+        let adapters = vec![("Meta".to_string(), "Wintun VPN")];
+        let (status, plan) = build_vpn_status(
+            Vec::new(),
+            Vec::new(),
+            &daemons,
+            &[],
+            &adapters,
+            None,
+            &[],
+        );
+        assert!(status.active);
+        assert!(status.can_stop_conflict);
+        assert_eq!(status.detected_vpns, vec!["Xray / VLESS (TUN)".to_string()]);
+        assert_eq!(status.detected_vpn_exes, vec!["xray.exe".to_string()]);
+        assert_eq!(plan.daemon_exes.len(), 1);
+        assert_eq!(plan.daemon_exes[0].0, "xray.exe");
+    }
+
+    #[test]
+    fn strict_client_patterns_avoid_unrelated_executables_and_identify_paths() {
+        assert!(match_client_in_name("throneandliberty.exe").is_none());
+        assert!(match_client_in_name("happywheels.exe").is_none());
+        assert!(match_client_in_name("whatsapp.exe").is_none());
+        assert_eq!(match_client_in_name("happ.exe").map(|p| p.label), Some("Happ"));
+        assert_eq!(
+            match_client_in_name("happ-desktop.exe").map(|p| p.label),
+            Some("Happ")
+        );
+        assert_eq!(
+            match_client_in_name("throne.exe").map(|p| p.label),
+            Some("Throne")
+        );
+        assert_eq!(
+            identify_client_from_path(std::path::Path::new(r"C:\Program Files\v2RayTun\xray.exe")),
+            Some("v2RayTun")
+        );
+        assert_eq!(
+            identify_client_from_path(std::path::Path::new(r"C:\Users\User\AppData\Local\Happ\bin\xray.exe")),
+            Some("Happ")
+        );
     }
 }

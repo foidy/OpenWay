@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -64,6 +64,7 @@ pub struct HubSyncFastPayload {
     pub theme_mode: Option<String>,
     pub language: Option<String>,
     pub high_contrast: Option<bool>,
+    pub reduce_motion: Option<bool>,
 }
 
 struct CachedSharedTheme {
@@ -73,6 +74,123 @@ struct CachedSharedTheme {
 
 static SHARED_THEME_CACHE: OnceLock<Mutex<Option<CachedSharedTheme>>> = OnceLock::new();
 static APP_DATA_DIR_OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static IS_SERVICE_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_service_mode(enabled: bool) {
+    IS_SERVICE_MODE.store(enabled, Ordering::SeqCst);
+}
+
+#[inline]
+pub fn is_service_mode() -> bool {
+    IS_SERVICE_MODE.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn is_reparse_point(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub fn harden_programdata_dir(dir: &Path, admins_only: bool) {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{LocalFree, BOOL, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    let sddl = if admins_only {
+        "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"
+    } else {
+        "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;AU)"
+    };
+    let sddl_w = to_wide(sddl);
+    let mut path_w = to_wide(&dir.to_string_lossy());
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok()
+        {
+            let mut dacl_present = BOOL(0);
+            let mut dacl_defaulted = BOOL(0);
+            let mut p_dacl: *mut ACL = std::ptr::null_mut();
+            if GetSecurityDescriptorDacl(
+                sd,
+                &mut dacl_present,
+                &mut p_dacl,
+                &mut dacl_defaulted,
+            )
+            .is_ok()
+                && dacl_present.as_bool()
+            {
+                let _ = SetNamedSecurityInfoW(
+                    PWSTR(path_w.as_mut_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(p_dacl),
+                    None,
+                );
+            }
+            let _ = LocalFree(HLOCAL(sd.0));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn harden_programdata_dir(_dir: &Path, _admins_only: bool) {}
+
+pub fn get_programdata_root_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            let pd_str = pd.to_string_lossy();
+            if pd_str.is_ascii() && !pd_str.contains(' ') {
+                return PathBuf::from(pd).join("FoidyOpenWay");
+            }
+        }
+        PathBuf::from(r"C:\ProgramData\FoidyOpenWay")
+    }
+    #[cfg(not(windows))]
+    {
+        get_app_data_dir()
+    }
+}
+
+#[cfg(not(test))]
+pub fn get_compiled_cache_dir() -> PathBuf {
+    if is_service_mode() {
+        let root = get_programdata_root_dir();
+        let cache = root.join("cache").join("compiled_cache");
+        if fs::create_dir_all(&cache).is_ok() {
+            harden_programdata_dir(&root.join("cache"), true);
+        }
+        cache
+    } else {
+        get_app_data_dir().join("compiled_cache")
+    }
+}
 
 pub fn set_app_data_dir_override(path: PathBuf) {
     let lock = APP_DATA_DIR_OVERRIDE.get_or_init(|| Mutex::new(None));
@@ -294,6 +412,7 @@ fn parse_shared_theme_value(val: &Value, hub_installed: bool) -> HubSyncFastPayl
             .and_then(Value::as_str)
             .map(normalize_language),
         high_contrast: val.get("high_contrast").and_then(Value::as_bool),
+        reduce_motion: val.get("reduce_motion").and_then(Value::as_bool),
     }
 }
 
@@ -369,6 +488,7 @@ pub fn read_hub_snapshot() -> HubSyncFastPayload {
         snapshot.theme_mode = fast.theme_mode;
         snapshot.language = fast.language;
         snapshot.high_contrast = fast.high_contrast;
+        snapshot.reduce_motion = fast.reduce_motion;
     }
 
     let hub_cfg_path = get_foidy_hub_config_path();
@@ -392,6 +512,9 @@ pub fn read_hub_snapshot() -> HubSyncFastPayload {
                 }
                 if snapshot.high_contrast.is_none() {
                     snapshot.high_contrast = val.get("high_contrast").and_then(Value::as_bool);
+                }
+                if snapshot.reduce_motion.is_none() {
+                    snapshot.reduce_motion = val.get("reduce_motion").and_then(Value::as_bool);
                 }
             }
         }

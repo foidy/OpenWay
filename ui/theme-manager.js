@@ -5,6 +5,7 @@
     THEME: 'foidy_theme_preset',
     MODE: 'foidy_theme_mode',
     HIGH_CONTRAST: 'foidy_high_contrast',
+    REDUCE_MOTION: 'foidy_reduce_motion',
   };
 
   const VALID_THEMES = ['monochrome', 'purple', 'oled'];
@@ -25,6 +26,7 @@
       this.currentMode = 'dark';
       this.resolvedMode = 'dark';
       this.highContrast = false;
+      this.reduceMotion = false;
       this.listeners = new Set();
       this.systemMediaQuery = null;
       this._boundSystemListener = null;
@@ -34,6 +36,7 @@
     }
 
     _prefersReducedMotion() {
+      if (this.reduceMotion) return true;
       return Boolean(
         typeof window !== 'undefined' &&
           window.matchMedia &&
@@ -162,15 +165,25 @@
       const savedTheme = normalizeThemePreset(localStorage.getItem(STORAGE_KEYS.THEME));
       const savedMode = localStorage.getItem(STORAGE_KEYS.MODE);
       const savedHighContrast = localStorage.getItem(STORAGE_KEYS.HIGH_CONTRAST);
+      const savedReduceMotion = localStorage.getItem(STORAGE_KEYS.REDUCE_MOTION);
 
-      this.currentTheme = normalizeThemePreset(options.theme || savedTheme || options.defaultTheme || 'monochrome');
-      this.currentMode = options.mode || savedMode || options.defaultMode || 'dark';
+      const initTheme = normalizeThemePreset(options.theme || savedTheme || options.defaultTheme || 'monochrome');
+      const initMode = options.mode || savedMode || options.defaultMode || 'dark';
+      this.currentTheme = VALID_THEMES.includes(initTheme) ? initTheme : 'monochrome';
+      this.currentMode = VALID_MODES.includes(initMode) ? initMode : 'dark';
       if (typeof options.highContrast === 'boolean') {
         this.highContrast = options.highContrast;
       } else if (savedHighContrast !== null) {
         this.highContrast = savedHighContrast === 'true';
       } else {
         this.highContrast = Boolean(options.defaultHighContrast);
+      }
+      if (typeof options.reduceMotion === 'boolean') {
+        this.reduceMotion = options.reduceMotion;
+      } else if (savedReduceMotion !== null) {
+        this.reduceMotion = savedReduceMotion === 'true';
+      } else {
+        this.reduceMotion = Boolean(options.defaultReduceMotion);
       }
 
       if (window.matchMedia) {
@@ -289,16 +302,31 @@
       return this;
     }
 
+    setReduceMotion(enabled, persist = true) {
+      const target = Boolean(enabled);
+      this.reduceMotion = target;
+      if (persist) {
+        try {
+          localStorage.setItem(STORAGE_KEYS.REDUCE_MOTION, target ? 'true' : 'false');
+        } catch (_) {}
+      }
+      this.applyToDOM();
+      this._notify();
+      return this;
+    }
+
     applyToDOM() {
       const root = document.documentElement;
       const body = document.body;
       const isDark = this.resolvedMode === 'dark';
       const contrastVal = this.highContrast ? 'high' : 'normal';
+      const reduceVal = this.reduceMotion ? 'true' : 'false';
 
       root.setAttribute('data-theme', this.currentTheme);
       root.setAttribute('data-mode', this.currentMode);
       root.setAttribute('data-resolved-mode', this.resolvedMode);
       root.setAttribute('data-contrast', contrastVal);
+      root.setAttribute('data-reduce-motion', reduceVal);
       root.style.colorScheme = isDark ? 'dark' : 'light';
       if (root.style.backgroundColor) root.style.backgroundColor = '';
       if (root.style.color) root.style.color = '';
@@ -307,15 +335,18 @@
         body.setAttribute('data-theme', this.currentTheme);
         body.setAttribute('data-mode', this.currentMode);
         body.setAttribute('data-contrast', contrastVal);
+        body.setAttribute('data-reduce-motion', reduceVal);
         if (body.style.backgroundColor) body.style.backgroundColor = '';
         if (body.style.color) body.style.color = '';
       }
 
       root.classList.toggle('dark', isDark);
       root.classList.toggle('high-contrast', this.highContrast);
+      root.classList.toggle('reduce-motion', this.reduceMotion);
       if (body) {
         body.classList.toggle('dark', isDark);
         body.classList.toggle('high-contrast', this.highContrast);
+        body.classList.toggle('reduce-motion', this.reduceMotion);
       }
     }
 
@@ -337,6 +368,7 @@
         mode: this.currentMode,
         resolvedMode: this.resolvedMode,
         highContrast: this.highContrast,
+        reduceMotion: this.reduceMotion,
       };
 
       this.listeners.forEach((fn) => {
@@ -362,6 +394,14 @@
 
     getHighContrast() {
       return this.highContrast;
+    }
+
+    getReduceMotion() {
+      return this.reduceMotion;
+    }
+
+    isReducedMotion() {
+      return this._prefersReducedMotion();
     }
   }
 

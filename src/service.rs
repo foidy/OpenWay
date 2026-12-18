@@ -1,4 +1,4 @@
-use std::path::{Component, PathBuf};
+use std::path::{Component, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,15 +8,17 @@ use serde::{Deserialize, Serialize};
 use crate::config::{AppConfig, StrategyProfile};
 use crate::diagnostics::{
     emergency_reset_network_driver, repair_stopped_windivert_service, reset_hosts_to_default,
-    save_hosts_backup_to_desktop, stop_conflicting_dpi_tools, write_default_hosts_only,
-    HostsResetResult, HostsStatus,
+    save_hosts_backup_to_desktop, stop_conflicting_dpi_tools, stop_conflicting_vpn_tools,
+    write_default_hosts_only, HostsResetResult, HostsStatus,
 };
-use crate::driver::{check_driver_status, download_and_install_driver, DriverStatus};
+use crate::driver::{
+    check_driver_status, download_and_install_driver, harden_existing_driver_dir, DriverStatus,
+};
 #[cfg(windows)]
 use crate::ecosystem::{to_wide, CREATE_NO_WINDOW};
 use crate::ecosystem::{
-    get_app_data_dir, is_english, is_process_elevated, loc, set_app_data_dir_override,
-    set_current_language,
+    get_app_data_dir, is_english, is_process_elevated, is_reparse_point, loc,
+    set_app_data_dir_override, set_current_language, set_service_mode,
 };
 use crate::engine::{EngineManager, EngineSnapshot, LogEntry, RecentDomainEntry};
 use crate::updater::CURRENT_APP_VERSION;
@@ -76,6 +78,9 @@ enum ServiceRequest {
     EmergencyResetDriver,
     ResetHostsOnly,
     StopConflictingDpiTools,
+    StopConflictingVpnTools {
+        user_proxy_active: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,9 +105,19 @@ pub fn validate_client_app_data_dir(raw: &str) -> Option<PathBuf> {
     if trimmed.is_empty() || trimmed.len() > 512 {
         return None;
     }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return None;
+    }
     let path = PathBuf::from(trimmed);
     if !path.is_absolute() {
         return None;
+    }
+    #[cfg(windows)]
+    {
+        match path.components().next()? {
+            Component::Prefix(p) if matches!(p.kind(), Prefix::Disk(_)) => {}
+            _ => return None,
+        }
     }
     for comp in path.components() {
         if matches!(comp, Component::ParentDir) {
@@ -115,11 +130,13 @@ pub fn validate_client_app_data_dir(raw: &str) -> Option<PathBuf> {
         .file_name()?
         .to_string_lossy()
         .to_ascii_lowercase();
-    if leaf == "foidyopenway" && parent == "foidytechnologies" {
-        Some(path)
-    } else {
-        None
+    if leaf != "foidyopenway" || parent != "foidytechnologies" {
+        return None;
     }
+    if is_reparse_point(&path) || path.parent().is_some_and(is_reparse_point) {
+        return None;
+    }
+    Some(path)
 }
 
 #[cfg(windows)]
@@ -183,8 +200,15 @@ fn read_framed_json<T: for<'de> Deserialize<'de>>(
     if len == 0 || len > MAX_IPC_FRAME_BYTES {
         return Err(format!("invalid IPC frame length: {len}"));
     }
-    let mut buf = vec![0u8; len];
-    read_exact_handle(handle, &mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(65_536));
+    let mut remaining = len;
+    let mut chunk = [0u8; 16_384];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        read_exact_handle(handle, &mut chunk[..to_read])?;
+        buf.extend_from_slice(&chunk[..to_read]);
+        remaining -= to_read;
+    }
     serde_json::from_slice(&buf).map_err(|e| format!("json decode: {e}"))
 }
 
@@ -195,7 +219,8 @@ fn call_service_raw(req: ServiceRequest) -> Result<ServiceResponse, String> {
         CloseHandle, GetLastError, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
+        CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
     };
     use windows::Win32::System::Pipes::WaitNamedPipeW;
 
@@ -210,7 +235,7 @@ fn call_service_raw(req: ServiceRequest) -> Result<ServiceResponse, String> {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 None,
             )
         };
@@ -428,9 +453,9 @@ pub fn install_and_start_service() -> Result<(), String> {
 
         // Secure service DACL:
         // - SYSTEM (SY) & Administrators (BA): full control
-        // - Interactive Users (IU) & Authenticated Users (AU): query status (LC) + start service (RP) only
+        // - Interactive Users (IU): query status (LC) + start service (RP) only
         //   (cannot modify binary path, delete service, or alter security)
-        let sddl = to_wide("D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;LCRP;;;AU)");
+        let sddl = to_wide("D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;LCRP;;;IU)");
         let mut sd = PSECURITY_DESCRIPTOR::default();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(sddl.as_ptr()),
@@ -488,6 +513,7 @@ pub fn install_and_start_service() -> Result<(), String> {
         }
     }
 
+    harden_existing_driver_dir();
     Ok(())
 }
 
@@ -625,7 +651,8 @@ mod win_svc_host {
     };
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -722,7 +749,7 @@ mod win_svc_host {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 None,
             ) {
                 let _ = CloseHandle(h);
@@ -834,12 +861,20 @@ mod win_svc_host {
                 Ok(stopped) => ServiceResponse::StringList(stopped),
                 Err(e) => ServiceResponse::Err(e),
             },
+            ServiceRequest::StopConflictingVpnTools { user_proxy_active } => {
+                match stop_conflicting_vpn_tools(user_proxy_active) {
+                    Ok(stopped) => ServiceResponse::StringList(stopped),
+                    Err(e) => ServiceResponse::Err(e),
+                }
+            }
         }
     }
 
-    fn create_secure_pipe_instance(pipe_w: &[u16]) -> Result<windows::Win32::Foundation::HANDLE, String> {
-        // SDDL: SYSTEM (SY) + Admins (BA) full control, Interactive Users (IU) local read/write only
-        let sddl_w = to_wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+    fn create_secure_pipe_instance(
+        pipe_w: &[u16],
+        first_instance: bool,
+    ) -> Result<windows::Win32::Foundation::HANDLE, String> {
+        let sddl_w = to_wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)");
         let mut sd = PSECURITY_DESCRIPTOR::default();
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -856,9 +891,15 @@ mod win_svc_host {
                 bInheritHandle: false.into(),
             };
 
+            let open_mode = if first_instance {
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                PIPE_ACCESS_DUPLEX
+            };
+
             let handle = CreateNamedPipeW(
                 PCWSTR(pipe_w.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
+                open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 65536,
@@ -877,11 +918,19 @@ mod win_svc_host {
     }
 
     fn run_pipe_server_loop(engine: Arc<EngineManager>) {
+        const MAX_CONCURRENT_PIPE_WORKERS: usize = 32;
+        static ACTIVE_PIPE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
         let pipe_w = to_wide(PIPE_NAME);
+        let mut first_instance = true;
         while !STOP_REQUESTED.load(Ordering::SeqCst) {
-            let handle = match create_secure_pipe_instance(&pipe_w) {
-                Ok(h) => h,
+            let handle = match create_secure_pipe_instance(&pipe_w, first_instance) {
+                Ok(h) => {
+                    first_instance = false;
+                    h
+                }
                 Err(_) => {
+                    first_instance = false;
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
                 }
@@ -905,9 +954,25 @@ mod win_svc_host {
                 continue;
             }
 
+            if ACTIVE_PIPE_WORKERS.load(Ordering::Acquire) >= MAX_CONCURRENT_PIPE_WORKERS {
+                unsafe {
+                    let _ = DisconnectNamedPipe(handle);
+                    let _ = CloseHandle(handle);
+                }
+                continue;
+            }
+            ACTIVE_PIPE_WORKERS.fetch_add(1, Ordering::AcqRel);
+
             let eng = Arc::clone(&engine);
             let raw_handle = handle.0 as usize;
             std::thread::spawn(move || {
+                struct WorkerDrop;
+                impl Drop for WorkerDrop {
+                    fn drop(&mut self) {
+                        ACTIVE_PIPE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = WorkerDrop;
                 let h = windows::Win32::Foundation::HANDLE(raw_handle as *mut std::ffi::c_void);
                 let mut client_pid: u32 = 0;
                 let _ = unsafe { GetNamedPipeClientProcessId(h, &mut client_pid) };
@@ -924,6 +989,8 @@ mod win_svc_host {
     }
 
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+        set_service_mode(true);
+        harden_existing_driver_dir();
         let name_w = to_wide(SERVICE_NAME);
         let Ok(handle) = RegisterServiceCtrlHandlerExW(
             PCWSTR(name_w.as_ptr()),
@@ -1317,6 +1384,28 @@ impl EngineBridge {
         stop_conflicting_dpi_tools()
     }
 
+    pub fn stop_conflicting_vpn_tools(
+        &self,
+        user_proxy_active: bool,
+    ) -> Result<Vec<String>, String> {
+        if self.should_use_service() {
+            match call_service_raw(ServiceRequest::StopConflictingVpnTools { user_proxy_active }) {
+                Ok(ServiceResponse::StringList(stopped)) => return Ok(stopped),
+                Ok(ServiceResponse::Err(e)) => {
+                    // Gracefully fall back if an older installed service binary doesn't know this IPC variant yet.
+                    if !e.contains("unknown variant") && !e.contains("Invalid request") {
+                        return Err(e);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.service_connected.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        stop_conflicting_vpn_tools(user_proxy_active)
+    }
+
     pub fn check_driver_with_service_state(&self) -> DriverStatus {
         let mut st = check_driver_status();
         let svc = self.service_status();
@@ -1341,6 +1430,14 @@ mod tests {
         .is_none());
         assert!(validate_client_app_data_dir(r"C:\Windows\System32").is_none());
         assert!(validate_client_app_data_dir(r"FoidyTechnologies\FoidyOpenWay").is_none());
+        assert!(validate_client_app_data_dir(
+            r"\\evil.example\share\FoidyTechnologies\FoidyOpenWay"
+        )
+        .is_none());
+        assert!(validate_client_app_data_dir(
+            r"\\?\C:\Users\Alice\AppData\Roaming\FoidyTechnologies\FoidyOpenWay"
+        )
+        .is_none());
         assert!(validate_client_app_data_dir("").is_none());
     }
 

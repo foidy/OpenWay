@@ -252,6 +252,7 @@ impl TgProxyManager {
         let total_cnt = Arc::clone(&self.total_connections);
         let ws_pool = Arc::clone(&self.ws_pool);
         let tls_connector = shared_tls_connector();
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(256));
 
         let handle = tokio::spawn(async move {
             loop {
@@ -264,12 +265,17 @@ impl TgProxyManager {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
+                                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let _ = stream.set_nodelay(true);
                                 let ac = Arc::clone(&active_cnt);
                                 let tc = Arc::clone(&total_cnt);
                                 let pool = Arc::clone(&ws_pool);
                                 let connector = tls_connector.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     tc.fetch_add(1, Ordering::Relaxed);
                                     ac.fetch_add(1, Ordering::Relaxed);
                                     let _ = handle_socks5_client(stream, connector, pool).await;
@@ -369,16 +375,9 @@ enum SocksTarget {
     Domain(String, u16),
 }
 
-async fn handle_socks5_client(
-    mut client: TcpStream,
-    connector: TlsConnector,
-    ws_pool: Arc<WsStreamPool>,
-) -> Result<(), String> {
+async fn read_socks5_handshake(client: &mut TcpStream) -> Result<SocksTarget, String> {
     let mut head = [0u8; 2];
-    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut head))
-        .await
-        .map_err(|_| "SOCKS5 greeting timeout".to_string())?
-        .map_err(|e| e.to_string())?;
+    client.read_exact(&mut head).await.map_err(|e| e.to_string())?;
     if head[0] != 0x05 {
         return Err("Not SOCKS5".to_string());
     }
@@ -398,10 +397,7 @@ async fn handle_socks5_client(
         .map_err(|e| e.to_string())?;
 
     let mut req = [0u8; 4];
-    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut req))
-        .await
-        .map_err(|_| "SOCKS5 request timeout".to_string())?
-        .map_err(|e| e.to_string())?;
+    client.read_exact(&mut req).await.map_err(|e| e.to_string())?;
     if req[0] != 0x05 || req[1] != 0x01 {
         let _ = client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -409,7 +405,7 @@ async fn handle_socks5_client(
         return Err("Only SOCKS5 CONNECT supported".to_string());
     }
 
-    let target = match req[3] {
+    match req[3] {
         0x01 => {
             let mut ip = [0u8; 4];
             let mut port = [0u8; 2];
@@ -418,7 +414,10 @@ async fn handle_socks5_client(
                 .read_exact(&mut port)
                 .await
                 .map_err(|e| e.to_string())?;
-            SocksTarget::Ip(IpAddr::V4(Ipv4Addr::from(ip)), u16::from_be_bytes(port))
+            Ok(SocksTarget::Ip(
+                IpAddr::V4(Ipv4Addr::from(ip)),
+                u16::from_be_bytes(port),
+            ))
         }
         0x03 => {
             let mut len = [0u8; 1];
@@ -437,7 +436,7 @@ async fn handle_socks5_client(
                 .await
                 .map_err(|e| e.to_string())?;
             let host = String::from_utf8_lossy(&dom).to_ascii_lowercase();
-            SocksTarget::Domain(host, u16::from_be_bytes(port))
+            Ok(SocksTarget::Domain(host, u16::from_be_bytes(port)))
         }
         0x04 => {
             let mut ip = [0u8; 16];
@@ -447,15 +446,57 @@ async fn handle_socks5_client(
                 .read_exact(&mut port)
                 .await
                 .map_err(|e| e.to_string())?;
-            SocksTarget::Ip(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes(port))
+            Ok(SocksTarget::Ip(
+                IpAddr::V6(Ipv6Addr::from(ip)),
+                u16::from_be_bytes(port),
+            ))
         }
         _ => {
             let _ = client
                 .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
-            return Err("Unsupported ATYP".to_string());
+            Err("Unsupported ATYP".to_string())
         }
-    };
+    }
+}
+
+fn is_allowed_telegram_direct_target(target: &SocksTarget) -> bool {
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        "telegram.org",
+        "t.me",
+        "telegram.me",
+        "telegra.ph",
+        "telesco.pe",
+        "tdesktop.com",
+        "cdn-telegram.org",
+        "telegram-cdn.org",
+        "fragment.com",
+        "contest.com",
+        "tx.me",
+        "tg.dev",
+    ];
+    match target {
+        SocksTarget::Domain(host, port) if matches!(*port, 80 | 443) => {
+            let h = host.trim().trim_end_matches('.');
+            ALLOWED_SUFFIXES.iter().any(|&suf| {
+                h.eq_ignore_ascii_case(suf)
+                    || (h.len() > suf.len()
+                        && h.as_bytes()[h.len() - suf.len() - 1] == b'.'
+                        && h.as_bytes()[h.len() - suf.len()..].eq_ignore_ascii_case(suf.as_bytes()))
+            })
+        }
+        _ => false,
+    }
+}
+
+async fn handle_socks5_client(
+    mut client: TcpStream,
+    connector: TlsConnector,
+    ws_pool: Arc<WsStreamPool>,
+) -> Result<(), String> {
+    let target = tokio::time::timeout(Duration::from_secs(10), read_socks5_handshake(&mut client))
+        .await
+        .map_err(|_| "SOCKS5 handshake timeout".to_string())??;
 
     if let Some(ip_dc_hint) = classify_telegram_target(&target) {
         client
@@ -518,19 +559,15 @@ async fn handle_socks5_client(
                 .await
             }
         }
-    } else {
-        let upstream = match target {
-            SocksTarget::Ip(ip, port) => {
-                tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((ip, port))).await
-            }
-            SocksTarget::Domain(ref host, port) => {
-                tokio::time::timeout(
-                    Duration::from_secs(8),
-                    TcpStream::connect((host.as_str(), port)),
-                )
-                .await
-            }
+    } else if is_allowed_telegram_direct_target(&target) {
+        let SocksTarget::Domain(ref host, port) = target else {
+            unreachable!()
         };
+        let upstream = tokio::time::timeout(
+            Duration::from_secs(8),
+            TcpStream::connect((host.as_str(), port)),
+        )
+        .await;
         let mut remote = match upstream {
             Ok(Ok(s)) => {
                 let _ = s.set_nodelay(true);
@@ -549,6 +586,11 @@ async fn handle_socks5_client(
             .map_err(|e| e.to_string())?;
         let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
         Ok(())
+    } else {
+        let _ = client
+            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        Err("Target not allowed by Telegram proxy".to_string())
     }
 }
 
@@ -1445,5 +1487,18 @@ mod tests {
         assert!(!pool.is_blacklisted(2, false));
         pool.clear();
         assert!(!pool.is_blacklisted(2, true));
+
+        assert!(is_allowed_telegram_direct_target(&SocksTarget::Domain(
+            "web.telegram.org".into(),
+            443
+        )));
+        assert!(!is_allowed_telegram_direct_target(&SocksTarget::Domain(
+            "example.com".into(),
+            443
+        )));
+        assert!(!is_allowed_telegram_direct_target(&SocksTarget::Ip(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            8080
+        )));
     }
 }

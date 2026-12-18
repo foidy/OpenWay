@@ -4,50 +4,20 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Foidy OpenWay</title>
-  <script>
-    (function () {
-      try {
-        var m = localStorage.getItem('foidy_theme_mode') || 'dark';
-        var t = localStorage.getItem('foidy_theme_preset') || 'monochrome';
-        if (t === 'foidy') t = 'purple';
-        else if (t === 'midnight') t = 'oled';
-
-        var resolved = m;
-        if (m === 'system') {
-          resolved = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
-            ? 'dark'
-            : 'light';
-        } else if (m !== 'light') {
-          resolved = 'dark';
-        }
-
-        var hc = localStorage.getItem('foidy_high_contrast') === 'true';
-        if (resolved === 'dark') {
-          document.documentElement.classList.add('dark');
-        } else {
-          document.documentElement.classList.remove('dark');
-        }
-        document.documentElement.classList.toggle('high-contrast', hc);
-        document.documentElement.setAttribute('data-mode', m);
-        document.documentElement.setAttribute('data-resolved-mode', resolved);
-        document.documentElement.setAttribute('data-theme', t);
-        document.documentElement.setAttribute('data-contrast', hc ? 'high' : 'normal');
-      } catch (e) { }
-    })();
-  </script>
+  <script src="theme-boot.js"></script>
   <link rel="stylesheet" href="themes.css" />
   <link rel="stylesheet" href="style.css" />
   <script src="theme-manager.js"></script>
   <script src="locales.js"></script>
   <script src="i18n-manager.js"></script>
 </head>
-<body style="background-color: #191919;" oncontextmenu="return false;">
+<body style="background-color: #191919;">
   <div class="app-window-frame">
     <header id="app-titlebar" class="app-titlebar" data-tauri-drag-region>
       <div class="titlebar-brand" data-tauri-drag-region>
         <img src="icon.png" alt="" class="titlebar-icon" draggable="false" data-tauri-drag-region />
         <span class="titlebar-title" data-i18n="app.name" data-tauri-drag-region>Foidy OpenWay</span>
-        <span id="titlebar-version-tag" class="titlebar-version-tag" data-i18n="app.version" data-tauri-drag-region>v1.0.3</span>
+        <span id="titlebar-version-tag" class="titlebar-version-tag" data-i18n="app.version" data-tauri-drag-region>v1.0.4</span>
       </div>
 
       <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
@@ -279,7 +249,20 @@
           <div class="banner-actions">
             <button id="btn-stop-dpi-conflict" class="btn-hosts-reset hidden" type="button" data-i18n="home.stopConflictBtn">Остановить конфликт</button>
             <button id="btn-vpn-pause-bypass" class="btn-hosts-reset" type="button" data-i18n="home.vpnPauseBtn">Приостановить обход</button>
-            <button id="btn-vpn-dismiss" class="btn-secondary btn-sm" type="button" data-i18n="home.vpnDismissBtn">Скрыть</button>
+            <button
+              id="btn-vpn-dismiss"
+              class="btn-banner-dismiss"
+              type="button"
+              data-tooltip="Скрыть"
+              data-i18n-tooltip="home.vpnDismissBtn"
+              aria-label="Скрыть"
+              data-i18n-aria="home.vpnDismissBtn"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
           </div>
         </div>
 
@@ -460,13 +443,6 @@
             <p class="page-sub" data-i18n="strategies.subtitle"></p>
           </div>
           <div class="page-actions">
-            <button id="btn-strat-refresh-ping" class="btn-secondary" type="button">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="23 4 23 10 17 10"></polyline>
-                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-              </svg>
-              <span data-i18n="strategies.refreshPing">Обновить пинг</span>
-            </button>
             <button id="btn-strat-benchmark" class="btn-primary" type="button">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
@@ -500,7 +476,40 @@
           </div>
         </div>
 
-        <div id="strategies-list" class="strategies-list"></div>
+        <div id="strategy-active-spotlight" class="strategy-spotlight"></div>
+
+        <div id="strategies-toolbar" class="strategies-toolbar">
+          <div class="segmented-tabs strat-filter-tabs" id="strat-filter-tabs" role="tablist">
+            <button class="seg-btn active" data-strat-filter="all" type="button" role="tab" aria-selected="true">
+              <span data-i18n="strategies.filterAll">Все</span>
+              <span class="seg-count" id="strat-count-all">0</span>
+            </button>
+            <button class="seg-btn" data-strat-filter="favorites" type="button" role="tab" aria-selected="false">
+              <svg class="seg-star-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+              </svg>
+              <span data-i18n="strategies.filterFavorites">Избранные</span>
+              <span class="seg-count is-zero" id="strat-count-favorites">0</span>
+            </button>
+            <button class="seg-btn" data-strat-filter="working" type="button" role="tab" aria-selected="false">
+              <span data-i18n="strategies.filterWorking">Рабочие</span>
+              <span class="seg-count is-zero" id="strat-count-working">0</span>
+            </button>
+          </div>
+
+          <div class="strat-toolbar-controls">
+            <div class="custom-dropdown custom-dropdown-compact strat-sort-dd" id="dd-strat-sort">
+              <button class="dropdown-trigger" type="button" data-i18n-tooltip="strategies.sortTooltip">
+                <span class="dropdown-label" id="dd-strat-sort-label" data-i18n="strategies.sortDefault">По умолчанию</span>
+                <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="strategies-list" class="strategies-catalog"></div>
       </section>
 
       <section id="tab-lists" class="tab-pane">
@@ -559,6 +568,17 @@
               autocomplete="off"
               spellcheck="false"
             />
+            <div class="custom-dropdown custom-dropdown-compact add-site-group-dd" id="dd-add-site-group">
+              <button class="dropdown-trigger" type="button" data-i18n-tooltip="lists.addGroupSelectTooltip">
+                <span class="dropdown-label-wrap">
+                  <span class="group-color-dot hidden" id="dd-add-site-group-dot" aria-hidden="true"></span>
+                  <span class="dropdown-label" id="dd-add-site-group-label" data-i18n="lists.noGroup">Без группы</span>
+                </span>
+                <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+            </div>
             <button id="btn-add-site" class="btn-primary" type="button">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <line x1="12" y1="5" x2="12" y2="19"></line>
@@ -1112,6 +1132,17 @@
                     <span class="toggle-slider"></span>
                   </label>
                 </div>
+
+                <div class="setting-row" id="row-appearance-rm">
+                  <div class="setting-info">
+                    <span class="setting-label" data-i18n="settings.reduceMotion">Уменьшить анимации</span>
+                    <span class="setting-subtext" data-i18n="settings.reduceMotionDesc">Отключить плавные переходы и снизить нагрузку на ЦП</span>
+                  </div>
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="set-reduce-motion" />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
               </div>
             </div>
 
@@ -1381,7 +1412,7 @@
               <div class="about-container">
                 <img src="icon.png" alt="Foidy OpenWay" class="about-logo" draggable="false" />
                 <h3 class="about-title" data-i18n="app.name">Foidy OpenWay</h3>
-                <span id="about-version-tag" class="about-ver">Версия 1.0.3</span>
+                <span id="about-version-tag" class="about-ver">Версия 1.0.4</span>
                 <p class="about-desc" data-i18n="settings.aboutDesc"></p>
 
                 <div class="about-actions-row">
@@ -1459,7 +1490,37 @@
           </button>
         </div>
 
-        <div class="help-filter-pills" id="help-filter-pills" role="tablist" aria-label="Категории помощи">
+        <div class="search-wrap help-search-wrap" data-i18n-tooltip="help.quickSearch" data-tooltip-hotkey="Ctrl + F">
+          <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input
+            type="text"
+            id="input-help-search"
+            class="text-input search-input help-search-input"
+            data-i18n-placeholder="help.searchPlaceholder"
+            placeholder="Поиск по вопросам, описаниям и шагам…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button
+            id="btn-clear-help-search"
+            class="search-clear-btn hidden"
+            type="button"
+            data-i18n-tooltip="lists.clearSearch"
+            data-tooltip-hotkey="Esc"
+            aria-label="Очистить поиск"
+            data-i18n-aria="lists.clearSearch"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+
+        <div class="help-filter-pills" id="help-filter-pills" role="tablist" aria-label="Категории помощи" data-i18n-aria="help.categoriesAria">
           <button type="button" class="tag-filter-pill active" data-help-cat="all" role="tab" aria-selected="true"><span data-i18n="help.filterAll">Все</span><span class="tag-filter-count" data-help-cat-count="all"></span></button>
           <button type="button" class="tag-filter-pill" data-help-cat="services" role="tab" aria-selected="false"><span data-i18n="help.filterServices">Сервисы</span><span class="tag-filter-count" data-help-cat-count="services"></span></button>
           <button type="button" class="tag-filter-pill" data-help-cat="network" role="tab" aria-selected="false"><span data-i18n="help.filterNetwork">Сеть и списки</span><span class="tag-filter-count" data-help-cat-count="network"></span></button>
@@ -1492,7 +1553,7 @@
   </div>
 
   <div id="modal-confirm" class="overlay-backdrop hidden" aria-hidden="true">
-    <div class="overlay-container modal-confirm-container" role="dialog" aria-modal="true">
+    <div class="overlay-container modal-confirm-container" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
       <div class="overlay-header">
         <h2 id="confirm-title" class="overlay-title" data-i18n="confirm.resetTitle">Сброс настроек</h2>
         <button
@@ -1518,6 +1579,7 @@
           </div>
           <div class="confirm-text-group">
             <p id="confirm-message" class="confirm-message" data-i18n="confirm.resetQuestion">Сбросить настройки по умолчанию?</p>
+            <p id="confirm-sub" class="confirm-sub hidden"></p>
             <div id="confirm-detail" class="confirm-detail hidden"></div>
           </div>
         </div>
@@ -1538,12 +1600,12 @@
         </div>
         <div class="update-modal-header-right">
           <div class="update-version-row">
-            <span id="update-cur-ver" class="update-ver-pill current">v1.0.3</span>
+            <span id="update-cur-ver" class="update-ver-pill current">v1.0.4</span>
             <svg class="update-ver-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
               <line x1="5" y1="12" x2="19" y2="12"></line>
               <polyline points="12 5 19 12 12 19"></polyline>
             </svg>
-            <span id="update-new-ver" class="update-ver-pill latest">v1.0.3</span>
+            <span id="update-new-ver" class="update-ver-pill latest">v1.0.4</span>
           </div>
           <button
             id="btn-close-update-modal"
@@ -1611,7 +1673,7 @@
     <div class="overlay-container modal-site-meta-container" role="dialog" aria-modal="true">
       <div class="overlay-header">
         <div class="site-meta-modal-head">
-          <h2 class="overlay-title" data-i18n="siteMeta.title">Теги и заметка</h2>
+          <h2 class="overlay-title" data-i18n="siteMeta.title">Редактировать сайт</h2>
           <span id="site-meta-domain-badge" class="badge"></span>
         </div>
         <button
@@ -1629,19 +1691,28 @@
       </div>
       <div class="overlay-body site-meta-body">
         <div class="site-meta-field">
-          <label class="site-meta-label" data-i18n="siteMeta.tagsLabel">Теги</label>
-          <div id="site-meta-preset-tags" class="site-meta-tags-row"></div>
-          <div class="site-meta-custom-tag-row">
-            <input
-              type="text"
-              id="input-site-meta-tag"
-              class="text-input flex-grow"
-              data-i18n-placeholder="siteMeta.tagPlaceholder"
-              maxlength="24"
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <button id="btn-add-custom-tag" class="btn-secondary btn-sm" type="button" data-i18n="lists.addBtn">Добавить</button>
+          <label class="site-meta-label" for="input-site-meta-label" data-i18n="siteMeta.labelField">Название</label>
+          <input
+            type="text"
+            id="input-site-meta-label"
+            class="text-input"
+            data-i18n-placeholder="siteMeta.labelPlaceholder"
+            maxlength="64"
+            autocomplete="off"
+          />
+        </div>
+        <div class="site-meta-field">
+          <label class="site-meta-label" data-i18n="siteMeta.groupLabel">Группа</label>
+          <div class="custom-dropdown" id="dd-site-meta-group">
+            <button class="dropdown-trigger" type="button">
+              <span class="dropdown-label-wrap">
+                <span class="group-color-dot hidden" id="dd-site-meta-group-dot" aria-hidden="true"></span>
+                <span class="dropdown-label" id="dd-site-meta-group-label" data-i18n="lists.noGroup">Без группы</span>
+              </span>
+              <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
           </div>
         </div>
         <div class="site-meta-field">
@@ -1655,10 +1726,102 @@
             autocomplete="off"
           />
         </div>
+        <div id="site-meta-related-wrap" class="site-meta-field hidden">
+          <label class="site-meta-label" data-i18n="siteMeta.relatedLabel">Связанные домены</label>
+          <div id="site-meta-related-list" class="domains-drawer site-meta-related-list"></div>
+        </div>
       </div>
       <div class="overlay-footer confirm-footer">
         <button id="btn-site-meta-cancel" class="btn-cancel-action" type="button" data-i18n="siteMeta.cancel">Отмена</button>
         <button id="btn-site-meta-save" class="btn-primary" type="button" data-i18n="siteMeta.save">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-user-group" class="overlay-backdrop hidden" aria-hidden="true">
+    <div class="overlay-container modal-user-group-container" role="dialog" aria-modal="true" aria-labelledby="user-group-modal-title">
+      <div class="overlay-header">
+        <h2 id="user-group-modal-title" class="overlay-title" data-i18n="userGroupModal.createTitle">Новая группа</h2>
+        <button
+          id="btn-close-user-group"
+          class="btn-close-overlay"
+          type="button"
+          data-tooltip="Закрыть"
+          data-i18n-tooltip="titlebar.close"
+          data-tooltip-hotkey="Esc"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="overlay-body user-group-modal-body">
+        <div class="site-meta-field">
+          <label class="site-meta-label" for="input-user-group-name" data-i18n="userGroupModal.nameLabel">Название группы</label>
+          <div class="user-group-name-row">
+            <div id="user-group-icon-preview" class="site-icon-box ugrp-color-blue" aria-hidden="true"></div>
+            <input
+              type="text"
+              id="input-user-group-name"
+              class="text-input flex-grow"
+              data-i18n-placeholder="userGroupModal.namePlaceholder"
+              maxlength="48"
+              autocomplete="off"
+            />
+          </div>
+        </div>
+
+        <div class="site-meta-field">
+          <label class="site-meta-label" data-i18n="userGroupModal.colorLabel">Цвет</label>
+          <div id="user-group-color-picker" class="user-group-color-picker" role="radiogroup"></div>
+        </div>
+
+        <div class="site-meta-field">
+          <label class="site-meta-label" data-i18n="userGroupModal.iconLabel">Иконка</label>
+          <div id="user-group-icon-picker" class="user-group-icon-picker" role="radiogroup"></div>
+        </div>
+
+        <div id="user-group-sites-section" class="site-meta-field">
+          <div class="user-group-sites-head">
+            <label class="site-meta-label" data-i18n="userGroupModal.sitesLabel">Сайты в группе</label>
+            <span id="user-group-sites-count" class="badge">0</span>
+          </div>
+          <div id="user-group-sites-checklist" class="user-group-sites-checklist"></div>
+        </div>
+      </div>
+      <div class="overlay-footer confirm-footer">
+        <button id="btn-user-group-cancel" class="btn-cancel-action" type="button" data-i18n="siteMeta.cancel">Отмена</button>
+        <button id="btn-user-group-save" class="btn-primary" type="button" data-i18n="userGroupModal.createBtn">Создать</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-delete-group" class="overlay-backdrop hidden" aria-hidden="true">
+    <div class="overlay-container modal-confirm-container modal-delete-group-container" role="dialog" aria-modal="true" aria-labelledby="delete-group-title">
+      <div class="overlay-header">
+        <h2 id="delete-group-title" class="overlay-title" data-i18n="userGroupModal.deleteTitle">Удалить группу?</h2>
+        <button
+          id="btn-close-delete-group"
+          class="btn-close-overlay"
+          type="button"
+          data-tooltip="Закрыть"
+          data-i18n-tooltip="titlebar.close"
+          data-tooltip-hotkey="Esc"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="overlay-body confirm-body">
+        <p id="delete-group-desc" class="confirm-desc"></p>
+      </div>
+      <div class="overlay-footer delete-group-footer">
+        <button id="btn-delete-group-cancel" class="btn-cancel-action" type="button" data-i18n="siteMeta.cancel">Отмена</button>
+        <div class="delete-group-actions">
+          <button id="btn-delete-group-all" class="btn-danger-outline" type="button" data-i18n="userGroupModal.deleteWithSites">Удалить с сайтами</button>
+          <button id="btn-delete-group-keep" class="btn-primary" type="button" data-i18n="userGroupModal.deleteKeepSites">Удалить только группу</button>
+        </div>
       </div>
     </div>
   </div>

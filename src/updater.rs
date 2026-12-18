@@ -32,8 +32,31 @@ pub struct UpdateProgressEvent {
     pub speed: Option<String>,
 }
 
+fn update_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        let allowed_host = url.host_str().is_some_and(|h| {
+            let low = h.to_ascii_lowercase();
+            low == "github.com"
+                || low == "objects.githubusercontent.com"
+                || low == "release-assets.githubusercontent.com"
+                || low == "github-releases.githubusercontent.com"
+        });
+        if url.scheme() == "https" && allowed_host {
+            attempt.follow()
+        } else {
+            attempt.error("disallowed redirect target")
+        }
+    })
+}
+
 fn build_http_client() -> Result<Client, String> {
     Client::builder()
+        .https_only(true)
+        .redirect(update_redirect_policy())
         .connect_timeout(Duration::from_secs(10))
         .user_agent(format!("FoidyOpenWay/{CURRENT_APP_VERSION}"))
         .build()
@@ -123,6 +146,8 @@ async fn build_doh_pinned_client() -> Result<Client, String> {
     ];
 
     let mut builder = Client::builder()
+        .https_only(true)
+        .redirect(update_redirect_policy())
         .connect_timeout(Duration::from_secs(12))
         .no_proxy()
         .user_agent(format!("FoidyOpenWay/{CURRENT_APP_VERSION}"));
@@ -171,13 +196,73 @@ pub fn is_newer_version(remote: &str, current: &str) -> bool {
 
 pub fn is_valid_update_url(url: &str) -> bool {
     let trimmed = url.trim();
-    let expected = format!(
-        "https://github.com/{}/releases/download/",
-        APP_GITHUB_REPO
-    )
-    .to_ascii_lowercase();
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with(&expected) && lower.ends_with(".exe")
+    let lower_raw = trimmed.to_ascii_lowercase();
+    if lower_raw.contains("..")
+        || lower_raw.contains("%2e")
+        || lower_raw.contains("%2f")
+        || lower_raw.contains("%5c")
+        || lower_raw.contains('\\')
+    {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str().map(str::to_ascii_lowercase).as_deref() != Some("github.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(segments) = parsed.path_segments() else {
+        return false;
+    };
+    let segs: Vec<&str> = segments.collect();
+    let Some((owner, repo)) = APP_GITHUB_REPO.split_once('/') else {
+        return false;
+    };
+    if segs.len() != 6 {
+        return false;
+    }
+    segs[0].eq_ignore_ascii_case(owner)
+        && segs[1].eq_ignore_ascii_case(repo)
+        && segs[2].eq_ignore_ascii_case("releases")
+        && segs[3].eq_ignore_ascii_case("download")
+        && !segs[4].is_empty()
+        && segs[4] != "."
+        && segs[4] != ".."
+        && !segs[5].is_empty()
+        && segs[5].to_ascii_lowercase().ends_with(".exe")
+}
+
+fn is_valid_release_page_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str().map(str::to_ascii_lowercase).as_deref() != Some("github.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some((owner, repo)) = APP_GITHUB_REPO.split_once('/') else {
+        return false;
+    };
+    let Some(segments) = parsed.path_segments() else {
+        return false;
+    };
+    let segs: Vec<&str> = segments.collect();
+    segs.len() >= 3
+        && segs[0].eq_ignore_ascii_case(owner)
+        && segs[1].eq_ignore_ascii_case(repo)
+        && segs[2].eq_ignore_ascii_case("releases")
 }
 
 fn format_speed(bps: f64) -> String {
@@ -335,6 +420,7 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
     let release_page_url = body
         .get("html_url")
         .and_then(|v| v.as_str())
+        .filter(|u| is_valid_release_page_url(u))
         .map(str::to_string)
         .unwrap_or(release_page_fallback);
 
@@ -679,6 +765,19 @@ mod tests {
         assert!(!is_valid_update_url(
             "https://github.com/foidy/OpenWay/releases/download/v1.0.1/payload.zip"
         ));
+        assert!(!is_valid_update_url(
+            "https://github.com/foidy/OpenWay/releases/download/../../../../other/repo/releases/download/v1/evil.exe"
+        ));
+        assert!(!is_valid_update_url(
+            "https://github.com/foidy/OpenWay/releases/download/v1.0.1/%2e%2e/evil.exe"
+        ));
+        assert!(!is_valid_update_url(
+            "https://github.com/foidy/OpenWay/releases/download/v1.0.1/FoidyOpenWay_Setup.exe?foo=bar"
+        ));
+        assert!(is_valid_release_page_url(
+            "https://github.com/foidy/OpenWay/releases/tag/v1.0.5"
+        ));
+        assert!(!is_valid_release_page_url("https://evil.example.com/releases"));
     }
 
     #[test]

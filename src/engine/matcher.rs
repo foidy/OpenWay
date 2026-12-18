@@ -321,7 +321,7 @@ impl DomainTrie {
         let count = u64::from_le_bytes(bytes[48..56].try_into().ok()?) as usize;
         let node_count = u32::from_le_bytes(bytes[56..60].try_into().ok()?) as usize;
         let edges_len = u32::from_le_bytes(bytes[60..64].try_into().ok()?) as usize;
-        if node_count == 0 {
+        if node_count == 0 || node_count > 2_000_000 || edges_len > 64 * 1024 * 1024 {
             return None;
         }
 
@@ -346,7 +346,7 @@ impl DomainTrie {
         }
 
         let mut nodes = Vec::with_capacity(node_count);
-        for _ in 0..node_count {
+        for idx in 0..node_count {
             let edge_off = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
             let edge_len = u16::from_le_bytes(bytes[pos + 4..pos + 6].try_into().ok()?);
             let first_byte = bytes[pos + 6];
@@ -359,6 +359,9 @@ impl DomainTrie {
             pos += OWTRIE_NODE_BYTES;
 
             if (first_child as usize) >= node_count || (next_sibling as usize) >= node_count {
+                return None;
+            }
+            if idx > 0 && edge_len == 0 {
                 return None;
             }
             let edge_end = (edge_off as usize).checked_add(edge_len as usize)?;
@@ -376,6 +379,49 @@ impl DomainTrie {
         }
 
         let edges = bytes[pos..pos + edges_len].to_vec();
+        for (idx, n) in nodes.iter().enumerate().skip(1) {
+            if edges[n.edge_off as usize] != n.first_byte {
+                return None;
+            }
+            if n.first_child as usize == idx || n.next_sibling as usize == idx {
+                return None;
+            }
+        }
+        let mut visited = vec![false; node_count];
+        visited[0] = true;
+        let mut root_children = vec![false; node_count];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut rc = nodes[0].first_child as usize;
+        while rc != 0 {
+            if visited[rc] {
+                return None;
+            }
+            visited[rc] = true;
+            root_children[rc] = true;
+            let fc = nodes[rc].first_child as usize;
+            if fc != 0 {
+                stack.push(fc);
+            }
+            rc = nodes[rc].next_sibling as usize;
+        }
+        for &slot_node in &root_lut {
+            if slot_node != 0 && !root_children[slot_node as usize] {
+                return None;
+            }
+        }
+        while let Some(mut cur) = stack.pop() {
+            while cur != 0 {
+                if visited[cur] {
+                    return None;
+                }
+                visited[cur] = true;
+                let fc = nodes[cur].first_child as usize;
+                if fc != 0 {
+                    stack.push(fc);
+                }
+                cur = nodes[cur].next_sibling as usize;
+            }
+        }
         Some(Self {
             nodes,
             edges,
@@ -424,7 +470,7 @@ fn compute_matcher_trie_fingerprint(cfg: &AppConfig, list_kind: SiteListKind) ->
     h.update([u8::from(user_section_enabled)]);
     if user_section_enabled {
         for site in &cfg.user_sites {
-            if !site.enabled || site.list_kind != list_kind {
+            if site.list_kind != list_kind || !cfg.is_user_site_effectively_enabled(site) {
                 continue;
             }
             hash_str_len_prefixed(&mut h, &site.domain);
@@ -461,7 +507,7 @@ fn compute_adblock_trie_fingerprint(cfg: &AppConfig) -> [u8; 32] {
     h.update([u8::from(cfg.user_include_enabled)]);
     if cfg.user_include_enabled {
         for site in &cfg.user_sites {
-            if site.enabled && site.list_kind == SiteListKind::Include {
+            if site.list_kind == SiteListKind::Include && cfg.is_user_site_effectively_enabled(site) {
                 hash_str_len_prefixed(&mut h, &site.domain);
                 for rel in &site.related_domains {
                     hash_str_len_prefixed(&mut h, rel);
@@ -506,9 +552,7 @@ fn compute_adblock_trie_fingerprint(cfg: &AppConfig) -> [u8; 32] {
 
 #[cfg(not(test))]
 fn compiled_trie_cache_path(name: &str) -> PathBuf {
-    crate::ecosystem::get_app_data_dir()
-        .join("compiled_cache")
-        .join(format!("{name}.owcache"))
+    crate::ecosystem::get_compiled_cache_dir().join(format!("{name}.owcache"))
 }
 
 #[cfg(not(test))]
@@ -809,14 +853,14 @@ impl TrafficMatcher {
         }
 
         for site in &cfg.user_sites {
-            if !site.enabled {
+            if !cfg.is_user_site_effectively_enabled(site) {
                 continue;
             }
-            let (section_enabled, fill_target) = match site.list_kind {
-                SiteListKind::Include => (cfg.user_include_enabled, need_build_include),
-                SiteListKind::Exclude => (cfg.user_exclude_enabled, need_build_exclude),
+            let fill_target = match site.list_kind {
+                SiteListKind::Include => need_build_include,
+                SiteListKind::Exclude => need_build_exclude,
             };
-            if !section_enabled || !fill_target {
+            if !fill_target {
                 continue;
             }
             let target = match site.list_kind {
@@ -1234,7 +1278,7 @@ fn build_adblock_block_domains(cfg: &AppConfig) -> DomainTrie {
     let mut protected_user_bypass = std::collections::HashSet::new();
     if cfg.user_include_enabled {
         for site in &cfg.user_sites {
-            if site.enabled && site.list_kind == SiteListKind::Include {
+            if site.list_kind == SiteListKind::Include && cfg.is_user_site_effectively_enabled(site) {
                 if let Some(norm) = normalize_domain_entry(&site.domain) {
                     protected_user_bypass.insert(norm);
                 }
@@ -1404,6 +1448,9 @@ pub fn is_valid_cidr_string(raw: &str) -> bool {
 pub fn parse_port_ranges(spec: &str) -> Vec<(u16, u16)> {
     let mut ranges = Vec::new();
     for part in spec.split([',', ';', ' ']) {
+        if ranges.len() >= 32 {
+            break;
+        }
         let p = part.trim();
         if p.is_empty() {
             continue;

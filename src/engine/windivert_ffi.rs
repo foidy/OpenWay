@@ -229,7 +229,7 @@ impl WinDivertApi {
         if ok == 0 {
             Err(std::io::Error::last_os_error())
         } else {
-            Ok(recv_len as usize)
+            Ok((recv_len as usize).min(buf.len()))
         }
     }
 
@@ -262,7 +262,7 @@ impl WinDivertApi {
                 Err(std::io::Error::last_os_error())
             } else {
                 let count = (addr_bytes as usize) / addr_stride;
-                Ok((recv_len as usize, count.min(addrs.len())))
+                Ok(((recv_len as usize).min(buf.len()), count.min(addrs.len())))
             }
         } else {
             let n = self.recv(handle, buf, &mut addrs[0])?;
@@ -320,7 +320,7 @@ impl WinDivertApi {
 
         let result = if ok != 0 {
             let count = (addr_bytes as usize) / addr_stride;
-            Ok((recv_len as usize, count.min(addrs.len())))
+            Ok(((recv_len as usize).min(buf.len()), count.min(addrs.len())))
         } else {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(ERROR_IO_PENDING.0 as i32) {
@@ -334,7 +334,7 @@ impl WinDivertApi {
                     match gor {
                         Ok(()) => {
                             let count = (addr_bytes as usize) / addr_stride;
-                            Ok((transferred as usize, count.min(addrs.len())))
+                            Ok(((transferred as usize).min(buf.len()), count.min(addrs.len())))
                         }
                         Err(e) => Err(std::io::Error::from_raw_os_error(e.code().0)),
                     }
@@ -351,7 +351,7 @@ impl WinDivertApi {
                     match gor {
                         Ok(()) if transferred > 0 => {
                             let count = (addr_bytes as usize) / addr_stride;
-                            Ok((transferred as usize, count.min(addrs.len())))
+                            Ok(((transferred as usize).min(buf.len()), count.min(addrs.len())))
                         }
                         _ => Ok((0, 0)),
                     }

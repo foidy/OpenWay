@@ -25,7 +25,9 @@ use crate::config::{AppConfig, FilterMode, FoolingMode, QuicMode, SiteListKind, 
 use crate::diagnostics::{
     ensure_windows_tcp_timestamps_enabled, repair_stopped_windivert_service,
 };
-use crate::driver::{ensure_driver_migrated, get_driver_dll_path};
+use crate::driver::{
+    ensure_driver_migrated, get_driver_dll_path, verify_installed_driver_integrity,
+};
 use crate::ecosystem::{is_english, loc};
 use crate::engine::desync::{
     apply_tcp_desync_into, apply_tcp_desync_reassembled_into, apply_tcp_syndata_into,
@@ -592,6 +594,7 @@ pub struct EngineManager {
     doh_breaker: Arc<Mutex<DohCircuitBreaker>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     api: Mutex<Option<Arc<WinDivertApi>>>,
+    lifecycle_lock: Mutex<()>,
 }
 
 impl EngineManager {
@@ -628,6 +631,7 @@ impl EngineManager {
             doh_breaker: Arc::new(Mutex::new(DohCircuitBreaker::new())),
             workers: Mutex::new(Vec::new()),
             api: Mutex::new(None),
+            lifecycle_lock: Mutex::new(()),
         }
     }
 
@@ -727,6 +731,7 @@ impl EngineManager {
     }
 
     pub fn hot_reload_config(&self, cfg: &AppConfig) {
+        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_running() {
             return;
         }
@@ -754,7 +759,7 @@ impl EngineManager {
         if next_rt.uses_tlsrec() != self.tlsrec_handles_active.load(Ordering::Relaxed)
             || filter_changed
         {
-            let _ = self.start(cfg, Some(strategy));
+            let _ = self.start_locked(cfg, Some(strategy));
             return;
         }
         let strat_name = strategy.name.clone();
@@ -780,8 +785,9 @@ impl EngineManager {
         cfg: &AppConfig,
         strategy: StrategyProfile,
     ) -> Result<(), String> {
+        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_running() {
-            self.start(cfg, Some(strategy))?;
+            self.start_locked(cfg, Some(strategy))?;
             return Ok(());
         }
         let next_rt = Arc::new(ActiveRuntime::build(cfg, strategy.clone()));
@@ -800,7 +806,7 @@ impl EngineManager {
         if next_rt.uses_tlsrec() != self.tlsrec_handles_active.load(Ordering::Relaxed)
             || filter_changed
         {
-            self.start(cfg, Some(strategy))?;
+            self.start_locked(cfg, Some(strategy))?;
             return Ok(());
         }
         if let Ok(mut guard) = self.runtime.write() {
@@ -815,8 +821,17 @@ impl EngineManager {
         cfg: &AppConfig,
         override_strategy: Option<StrategyProfile>,
     ) -> Result<EngineSnapshot, String> {
+        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.start_locked(cfg, override_strategy)
+    }
+
+    fn start_locked(
+        &self,
+        cfg: &AppConfig,
+        override_strategy: Option<StrategyProfile>,
+    ) -> Result<EngineSnapshot, String> {
         if self.is_running() {
-            self.stop();
+            self.stop_locked();
         }
 
         let strategy = override_strategy
@@ -845,6 +860,12 @@ impl EngineManager {
                 *err = Some(msg.to_string());
             }
             return Err(msg.to_string());
+        }
+        if let Err(msg) = verify_installed_driver_integrity() {
+            if let Ok(mut err) = self.last_error.lock() {
+                *err = Some(msg.clone());
+            }
+            return Err(msg);
         }
 
         repair_stopped_windivert_service(false);
@@ -1543,6 +1564,11 @@ impl EngineManager {
     }
 
     pub fn stop(&self) -> EngineSnapshot {
+        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked()
+    }
+
+    fn stop_locked(&self) -> EngineSnapshot {
         let was_running = self.running.swap(false, Ordering::SeqCst);
 
         let api_opt = self.api.lock().ok().and_then(|g| g.clone());
@@ -1829,11 +1855,11 @@ fn is_own_quic_decoy(payload: &[u8]) -> bool {
 
 #[inline]
 fn is_quic_required_domain(domain: &str) -> bool {
-    let d = domain.trim().trim_end_matches('.');
-    d.eq_ignore_ascii_case("rbxcdn.com")
-        || (d.len() > 11 && d[d.len() - 11..].eq_ignore_ascii_case(".rbxcdn.com"))
-        || d.eq_ignore_ascii_case("roblox.com")
-        || (d.len() > 11 && d[d.len() - 11..].eq_ignore_ascii_case(".roblox.com"))
+    let b = domain.trim().trim_end_matches('.').as_bytes();
+    b.eq_ignore_ascii_case(b"rbxcdn.com")
+        || (b.len() > 11 && b[b.len() - 11..].eq_ignore_ascii_case(b".rbxcdn.com"))
+        || b.eq_ignore_ascii_case(b"roblox.com")
+        || (b.len() > 11 && b[b.len() - 11..].eq_ignore_ascii_case(b".roblox.com"))
 }
 
 #[inline]
@@ -1969,7 +1995,7 @@ impl DynamicFilterPlan {
 
         if cfg.user_include_enabled {
             for site in &cfg.user_sites {
-                if !site.enabled || site.list_kind != SiteListKind::Include {
+                if site.list_kind != SiteListKind::Include || !cfg.is_user_site_effectively_enabled(site) {
                     continue;
                 }
                 if site.domain.contains("cloudflare") {
@@ -2012,8 +2038,8 @@ impl DynamicFilterPlan {
                 .any(|g| g.enabled && g.id == "grp-discord")
             || (cfg.user_include_enabled
                 && cfg.user_sites.iter().any(|s| {
-                    s.enabled
-                        && s.list_kind == SiteListKind::Include
+                    s.list_kind == SiteListKind::Include
+                        && cfg.is_user_site_effectively_enabled(s)
                         && s.domain.contains("discord")
                 }));
 
@@ -2044,8 +2070,8 @@ impl DynamicFilterPlan {
             });
             let ws_user_site = cfg.user_include_enabled
                 && cfg.user_sites.iter().any(|s| {
-                    s.enabled
-                        && s.list_kind == SiteListKind::Include
+                    s.list_kind == SiteListKind::Include
+                        && cfg.is_user_site_effectively_enabled(s)
                         && (s.domain.contains("figma")
                             || s.domain.contains("notion")
                             || s.domain.contains("cursor"))

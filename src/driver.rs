@@ -4,13 +4,23 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::ecosystem::{get_app_data_dir, is_english, is_process_elevated, loc};
+use crate::ecosystem::{
+    get_app_data_dir, get_programdata_root_dir, harden_programdata_dir, is_english,
+    is_process_elevated, is_reparse_point, is_service_mode, loc,
+};
 
 const WINDIVERT_ZIP_URLS: &[&str] = &[
     "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip",
     "https://reqrypt.org/download/WinDivert-2.2.2-A.zip",
 ];
+
+const WINDIVERT_DLL_SHA256: &str =
+    "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2";
+const WINDIVERT_SYS_SHA256: &str =
+    "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2";
+const MAX_DRIVER_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverStatus {
@@ -22,49 +32,111 @@ pub struct DriverStatus {
 }
 
 pub fn get_driver_dir() -> PathBuf {
-    // WinDivert kernel driver loading (NtLoadDriver / SCM) fails with ERROR_FILE_NOT_FOUND (os error 2)
-    // when located under a Windows user profile path containing non-ASCII characters (e.g. Cyrillic usernames).
-    // Always store WinDivert in an ASCII, space-free system directory.
-    #[cfg(windows)]
-    {
-        if let Some(pd) = std::env::var_os("ProgramData") {
-            let pd_str = pd.to_string_lossy();
-            if pd_str.is_ascii() && !pd_str.contains(' ') {
-                return PathBuf::from(pd).join("FoidyOpenWay").join("driver");
-            }
-        }
-        PathBuf::from(r"C:\ProgramData\FoidyOpenWay\driver")
-    }
-    #[cfg(not(windows))]
-    {
-        get_app_data_dir().join("driver")
-    }
+    get_programdata_root_dir().join("driver")
 }
 
 fn get_legacy_driver_dir() -> PathBuf {
     get_app_data_dir().join("driver")
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn verify_driver_file_hash(path: &Path, expected_hex: &str) -> bool {
+    if is_reparse_point(path) {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 4096 || meta.len() > MAX_DRIVER_ENTRY_BYTES {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    if file.read_to_end(&mut buf).is_err() || !buf.starts_with(b"MZ") {
+        return false;
+    }
+    sha256_hex(&buf).eq_ignore_ascii_case(expected_hex)
+}
+
+pub fn harden_existing_driver_dir() {
+    let root = get_programdata_root_dir();
+    let dst_dir = get_driver_dir();
+    if root.exists() {
+        harden_programdata_dir(&root, false);
+    }
+    if dst_dir.exists() {
+        harden_programdata_dir(&dst_dir, false);
+    }
+}
+
+fn ensure_hardened_driver_dir() -> Result<PathBuf, String> {
+    let root = get_programdata_root_dir();
+    let dst_dir = get_driver_dir();
+    fs::create_dir_all(&dst_dir).map_err(|e| {
+        if is_english() {
+            format!("Failed to create driver folder: {e}")
+        } else {
+            format!("Не удалось создать папку драйвера: {e}")
+        }
+    })?;
+    harden_programdata_dir(&root, false);
+    harden_programdata_dir(&dst_dir, false);
+    Ok(dst_dir)
+}
+
+fn write_driver_file_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = target.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    if fs::rename(&tmp, target).is_err() {
+        let _ = fs::remove_file(target);
+        if fs::rename(&tmp, target).is_err() {
+            let res = fs::write(target, bytes);
+            let _ = fs::remove_file(&tmp);
+            return res;
+        }
+    }
+    Ok(())
+}
+
 pub fn ensure_driver_migrated() {
-    let target_dir = get_driver_dir();
-    let target_dll = target_dir.join("WinDivert.dll");
-    let target_sys = target_dir.join("WinDivert64.sys");
-    if is_valid_pe_file(&target_dll) && is_valid_pe_file(&target_sys) {
+    if is_service_mode() {
+        return;
+    }
+    let target_dll = get_driver_dll_path();
+    let target_sys = get_driver_sys_path();
+    if verify_driver_file_hash(&target_dll, WINDIVERT_DLL_SHA256)
+        && verify_driver_file_hash(&target_sys, WINDIVERT_SYS_SHA256)
+    {
         return;
     }
 
     let legacy_dir = get_legacy_driver_dir();
-    if legacy_dir == target_dir {
+    if legacy_dir == get_driver_dir() {
         return;
     }
     let legacy_dll = legacy_dir.join("WinDivert.dll");
     let legacy_sys = legacy_dir.join("WinDivert64.sys");
-    if is_valid_pe_file(&legacy_dll)
-        && is_valid_pe_file(&legacy_sys)
-        && fs::create_dir_all(&target_dir).is_ok()
+    if verify_driver_file_hash(&legacy_dll, WINDIVERT_DLL_SHA256)
+        && verify_driver_file_hash(&legacy_sys, WINDIVERT_SYS_SHA256)
+        && ensure_hardened_driver_dir().is_ok()
     {
-        let _ = fs::copy(&legacy_dll, &target_dll);
-        let _ = fs::copy(&legacy_sys, &target_sys);
+        if let Ok(bytes) = fs::read(&legacy_dll) {
+            let _ = write_driver_file_atomic(&target_dll, &bytes);
+        }
+        if let Ok(bytes) = fs::read(&legacy_sys) {
+            let _ = write_driver_file_atomic(&target_sys, &bytes);
+        }
     }
 }
 
@@ -76,14 +148,29 @@ pub fn get_driver_sys_path() -> PathBuf {
     get_driver_dir().join("WinDivert64.sys")
 }
 
+pub fn verify_installed_driver_integrity() -> Result<(), String> {
+    let dll = get_driver_dll_path();
+    let sys = get_driver_sys_path();
+    if !verify_driver_file_hash(&dll, WINDIVERT_DLL_SHA256)
+        || !verify_driver_file_hash(&sys, WINDIVERT_SYS_SHA256)
+    {
+        return Err(loc(
+            "Нарушена целостность файлов сетевого драйвера. Выполните переустановку драйвера.",
+            "Network driver integrity check failed. Please reinstall the driver.",
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
 pub fn check_driver_status() -> DriverStatus {
     ensure_driver_migrated();
     let dir = get_driver_dir();
     let dll = get_driver_dll_path();
     let sys = get_driver_sys_path();
 
-    let dll_exists = is_valid_pe_file(&dll);
-    let sys_exists = is_valid_pe_file(&sys);
+    let dll_exists = verify_driver_file_hash(&dll, WINDIVERT_DLL_SHA256);
+    let sys_exists = verify_driver_file_hash(&sys, WINDIVERT_SYS_SHA256);
 
     DriverStatus {
         installed: dll_exists && sys_exists,
@@ -94,24 +181,11 @@ pub fn check_driver_status() -> DriverStatus {
     }
 }
 
-fn is_valid_pe_file(path: &Path) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    if meta.len() < 4096 {
-        return false;
-    }
-    let mut magic = [0u8; 2];
-    file.read_exact(&mut magic).is_ok() && &magic == b"MZ"
-}
-
 pub async fn download_and_install_driver() -> Result<DriverStatus, String> {
     let client = reqwest::Client::builder()
+        .https_only(true)
         .timeout(Duration::from_secs(30))
-        .user_agent("FoidyOpenWay/1.0.0")
+        .user_agent(format!("FoidyOpenWay/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| {
             if is_english() {
@@ -197,20 +271,13 @@ fn extract_windivert_zip(zip_bytes: &[u8]) -> Result<(), String> {
         }
     })?;
 
-    let dst_dir = get_driver_dir();
-    fs::create_dir_all(&dst_dir).map_err(|e| {
-        if is_english() {
-            format!("Failed to create driver folder: {e}")
-        } else {
-            format!("Не удалось создать папку драйвера: {e}")
-        }
-    })?;
+    let _dst_dir = ensure_hardened_driver_dir()?;
 
     let mut extracted_dll = false;
     let mut extracted_sys = false;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| {
+        let entry = archive.by_index(i).map_err(|e| {
             if is_english() {
                 format!("Failed to read archive entry: {e}")
             } else {
@@ -227,42 +294,64 @@ fn extract_windivert_zip(zip_bytes: &[u8]) -> Result<(), String> {
 
         if is_x64_dll {
             let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| {
-                if is_english() {
-                    format!("Failed to extract WinDivert.dll: {e}")
-                } else {
-                    format!("Ошибка распаковки WinDivert.dll: {e}")
-                }
-            })?;
-            if buf.starts_with(b"MZ") {
-                fs::write(get_driver_dll_path(), &buf).map_err(|e| {
+            entry
+                .take(MAX_DRIVER_ENTRY_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| {
                     if is_english() {
-                        format!("Failed to write WinDivert.dll: {e}")
+                        format!("Failed to extract WinDivert.dll: {e}")
                     } else {
-                        format!("Ошибка записи WinDivert.dll: {e}")
+                        format!("Ошибка распаковки WinDivert.dll: {e}")
                     }
                 })?;
-                extracted_dll = true;
+            if buf.len() as u64 > MAX_DRIVER_ENTRY_BYTES
+                || !buf.starts_with(b"MZ")
+                || !sha256_hex(&buf).eq_ignore_ascii_case(WINDIVERT_DLL_SHA256)
+            {
+                return Err(loc(
+                    "Контрольная сумма WinDivert.dll не совпадает с эталонной.",
+                    "WinDivert.dll checksum mismatch.",
+                )
+                .to_string());
             }
+            write_driver_file_atomic(&get_driver_dll_path(), &buf).map_err(|e| {
+                if is_english() {
+                    format!("Failed to write WinDivert.dll: {e}")
+                } else {
+                    format!("Ошибка записи WinDivert.dll: {e}")
+                }
+            })?;
+            extracted_dll = true;
         } else if is_x64_sys {
             let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| {
-                if is_english() {
-                    format!("Failed to extract WinDivert64.sys: {e}")
-                } else {
-                    format!("Ошибка распаковки WinDivert64.sys: {e}")
-                }
-            })?;
-            if buf.starts_with(b"MZ") {
-                fs::write(get_driver_sys_path(), &buf).map_err(|e| {
+            entry
+                .take(MAX_DRIVER_ENTRY_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| {
                     if is_english() {
-                        format!("Failed to write WinDivert64.sys: {e}")
+                        format!("Failed to extract WinDivert64.sys: {e}")
                     } else {
-                        format!("Ошибка записи WinDivert64.sys: {e}")
+                        format!("Ошибка распаковки WinDivert64.sys: {e}")
                     }
                 })?;
-                extracted_sys = true;
+            if buf.len() as u64 > MAX_DRIVER_ENTRY_BYTES
+                || !buf.starts_with(b"MZ")
+                || !sha256_hex(&buf).eq_ignore_ascii_case(WINDIVERT_SYS_SHA256)
+            {
+                return Err(loc(
+                    "Контрольная сумма WinDivert64.sys не совпадает с эталонной.",
+                    "WinDivert64.sys checksum mismatch.",
+                )
+                .to_string());
             }
+            write_driver_file_atomic(&get_driver_sys_path(), &buf).map_err(|e| {
+                if is_english() {
+                    format!("Failed to write WinDivert64.sys: {e}")
+                } else {
+                    format!("Ошибка записи WinDivert64.sys: {e}")
+                }
+            })?;
+            extracted_sys = true;
         }
     }
 

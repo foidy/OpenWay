@@ -37,8 +37,9 @@
     activeTab: 'home',
     listView: 'include',
     listSearch: '',
-    selectedSiteTag: null,
+    selectedAddGroupByKind: { include: '', exclude: '' },
     expandedGroups: new Set(),
+    expandedUserGroups: new Set(),
     expandedSites: new Set(),
     expandedSources: new Set(),
     sourcePreviewCache: new Map(),
@@ -61,20 +62,52 @@
     selectedSourceListKind: 'include',
     benchmarkRunning: false,
     benchmarkProgressPct: 0,
+    benchmarkCurrentStrategyId: null,
     benchmarkBaselineKey: null,
     probingSingleIds: new Set(),
-    stratPingRefreshing: false,
+    testingStrategyId: null,
+    stratFilter: 'all',
+    stratSort: 'default',
+    favoriteStrategies: new Set(
+      (() => {
+        try {
+          const saved = JSON.parse(localStorage.getItem('openway_favorite_strategies') || '[]');
+          return Array.isArray(saved) ? saved : [];
+        } catch (_) {
+          return [];
+        }
+      })()
+    ),
+    collapsedStratSections: new Set(
+      (() => {
+        try {
+          const saved = JSON.parse(localStorage.getItem('openway_collapsed_strat_sections') || '[]');
+          return Array.isArray(saved) ? saved : [];
+        } catch (_) {
+          return [];
+        }
+      })()
+    ),
     helpOpenIds: new Set(),
     helpCategory: 'all',
+    helpSearch: '',
+    helpSearchTimer: null,
     powerToggling: false,
     lastPowerActive: false,
     clipboardSuggestion: null,
     dismissedClipboardRaw: null,
     editingSiteMetaId: null,
-    editingSiteMetaTags: [],
+    editingSiteMetaGroupId: '',
+    editingUserGroupId: null,
+    editingUserGroupKind: 'include',
+    editingUserGroupColor: 'blue',
+    editingUserGroupIcon: 'folder',
+    editingUserGroupSiteIds: new Set(),
+    userGroupCreateCallback: null,
+    deletingUserGroupId: null,
     activeContextTriggerBtn: null,
     hubInstalled: false,
-    appVersion: '1.0.3',
+    appVersion: '1.0.4',
     settingsTab: 'appearance',
     pendingConfirmAction: null,
     updateInfo: null,
@@ -678,9 +711,9 @@
     const wasExpanded = state.expandedSites.has(siteId);
     state.expandedSites.delete(siteId);
     state.config.user_sites.splice(idx, 1);
-    await saveCurrentConfig();
-    renderListsTab();
+    renderListsTab({ flipUserSites: true });
     renderHomeTab();
+    await saveCurrentConfig();
 
     const displayName = snapshot.label || snapshot.domain;
     showUndoToast({
@@ -693,9 +726,9 @@
           const restoreIdx = Math.min(idx, state.config.user_sites.length);
           state.config.user_sites.splice(restoreIdx, 0, snapshot);
           if (wasExpanded) state.expandedSites.add(snapshot.id);
-          await saveCurrentConfig();
-          renderListsTab();
+          renderListsTab({ flipUserSites: true, flipFocusId: snapshot.id });
           renderHomeTab();
+          await saveCurrentConfig();
         }
       },
     });
@@ -1120,6 +1153,8 @@
       triggerBtn.classList.add('active');
       state.activeContextTriggerBtn = triggerBtn;
     }
+    menu.style.visibility = 'hidden';
+    menu.style.animation = 'none';
     menu.classList.remove('hidden');
     menu.setAttribute('aria-hidden', 'false');
 
@@ -1147,48 +1182,194 @@
     menu.style.transformOrigin = `${originY} ${originX}`;
     menu.style.left = `${Math.round(posX)}px`;
     menu.style.top = `${Math.round(posY)}px`;
+    void menu.offsetWidth;
+    menu.style.animation = '';
+    menu.style.visibility = '';
   }
 
-  const MAX_CUSTOM_SITE_TAGS = 10;
+  const MAX_USER_SITE_GROUPS = 20;
+
+  const USER_GROUP_COLORS = [
+    'blue', 'indigo', 'violet', 'pink', 'red', 'orange', 'amber', 'green', 'teal', 'slate',
+  ];
+
+  const USER_GROUP_ICON_KEYS = [
+    'folder', 'work', 'games', 'media', 'code', 'globe', 'star', 'study', 'music', 'shield',
+  ];
+
+  const USER_GROUP_ICON_SVGS = {
+    folder:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>',
+    work:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2" ry="2"></rect><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path></svg>',
+    games:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="12" x2="10" y2="12"></line><line x1="8" y1="10" x2="8" y2="14"></line><line x1="15" y1="13" x2="15.01" y2="13"></line><line x1="18" y1="11" x2="18.01" y2="11"></line><rect x="2" y="6" width="20" height="12" rx="4"></rect></svg>',
+    media:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><polygon points="10 7.5 15 10 10 12.5 10 7.5"></polygon><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>',
+    code:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>',
+    globe:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>',
+    star:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>',
+    study:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path></svg>',
+    music:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>',
+    shield:
+      '<svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>',
+  };
+
+  const EDIT_PEN_SVG =
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>';
+
+  const MORE_DOTS_SVG =
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>';
+
+  const ARROW_UP_SVG =
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"></polyline></svg>';
+
+  const ARROW_DOWN_SVG =
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>';
+
+  const CHECK_SMALL_SVG =
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+
   const activeSiteFlipAnims = new Set();
   const activeHelpFlipAnims = new Set();
+  const activeStratFlipAnims = new Set();
 
-  function getPresetSiteTags() {
-    const lang = window.I18nManager ? window.I18nManager.getLanguage() : 'ru';
-    const list = window.OPENWAY_LOCALES?.[lang]?.lists?.tagPresets;
-    if (Array.isArray(list) && list.length > 0) return list;
-    return lang === 'en' ? ['Work', 'Study', 'Games', 'Media'] : ['Работа', 'Учёба', 'Игры', 'Медиа'];
+  function normalizeUserGroupColorKey(raw) {
+    const c = String(raw || '').trim().toLowerCase();
+    return USER_GROUP_COLORS.includes(c) ? c : 'blue';
   }
 
-  function getAllPresetTagSet() {
-    const set = new Set();
-    ['ru', 'en'].forEach((lang) => {
-      const list = window.OPENWAY_LOCALES?.[lang]?.lists?.tagPresets;
-      if (Array.isArray(list)) list.forEach((tg) => set.add(tg));
-    });
-    return set;
+  function normalizeUserGroupIconKey(raw) {
+    const k = String(raw || '').trim().toLowerCase();
+    return USER_GROUP_ICON_KEYS.includes(k) ? k : 'folder';
   }
 
-  function getExistingCustomTags(extraTags = []) {
-    const presetSet = getAllPresetTagSet();
-    const custom = new Set();
-    (state.config?.user_sites || []).forEach((s) => {
-      (Array.isArray(s.tags) ? s.tags : []).forEach((tg) => {
-        if (!presetSet.has(tg)) custom.add(tg);
+  function getUserGroupIconSvg(iconKey) {
+    return USER_GROUP_ICON_SVGS[normalizeUserGroupIconKey(iconKey)] || USER_GROUP_ICON_SVGS.folder;
+  }
+
+  function ensureUserSiteGroupsArray() {
+    if (!state.config) return [];
+    if (!Array.isArray(state.config.user_site_groups)) {
+      state.config.user_site_groups = [];
+    }
+    return state.config.user_site_groups;
+  }
+
+  function getUserSiteGroupsByKind(kind) {
+    return ensureUserSiteGroupsArray().filter((g) => g.list_kind === kind);
+  }
+
+  function canCreateUserGroup(kind) {
+    return getUserSiteGroupsByKind(kind).length < MAX_USER_SITE_GROUPS;
+  }
+
+  function getUserGroupById(groupId, kind = null) {
+    if (!groupId || !state.config) return null;
+    return (
+      ensureUserSiteGroupsArray().find(
+        (g) => g.id === groupId && (kind === null || g.list_kind === kind)
+      ) || null
+    );
+  }
+
+  function isUserSiteGroupEnabled(site) {
+    if (!site || !site.group_id) return true;
+    const grp = getUserGroupById(site.group_id, site.list_kind);
+    return grp ? grp.enabled !== false : true;
+  }
+
+  function isUserSiteEffectivelyEnabled(site) {
+    if (!state.config || !site) return false;
+    const secEnabled =
+      site.list_kind === 'exclude'
+        ? state.config.user_exclude_enabled !== false
+        : state.config.user_include_enabled !== false;
+    return secEnabled && site.enabled !== false && isUserSiteGroupEnabled(site);
+  }
+
+  function getSiteDisplayLabel(s) {
+    if (!s) return '';
+    if (s.label && s.label.trim()) return s.label.trim();
+    const first = (s.domain || '').split('.')[0];
+    return first ? first.charAt(0).toUpperCase() + first.slice(1) : s.domain || '';
+  }
+
+  function setDropdownColorDot(dotId, colorKey) {
+    const dot = document.getElementById(dotId);
+    if (!dot) return;
+    USER_GROUP_COLORS.forEach((c) => dot.classList.remove(`ugrp-color-${c}`));
+    if (colorKey) {
+      dot.classList.add(`ugrp-color-${normalizeUserGroupColorKey(colorKey)}`);
+      dot.classList.remove('hidden');
+    } else {
+      dot.classList.add('hidden');
+    }
+  }
+
+  function buildUserGroupDropdownOptions(kind) {
+    const groups = getUserSiteGroupsByKind(kind);
+    const sites = (state.config?.user_sites || []).filter((s) => s.list_kind === kind);
+    const opts = [{ value: '', label: t('lists.noGroup') }];
+    groups.forEach((g) => {
+      const cnt = sites.filter((s) => s.group_id === g.id).length;
+      opts.push({
+        value: g.id,
+        label: g.name,
+        dotColor: normalizeUserGroupColorKey(g.color),
+        badge: cnt > 0 ? String(cnt) : '',
       });
     });
-    extraTags.forEach((tg) => {
-      if (!presetSet.has(tg)) custom.add(tg);
-    });
-    return custom;
+    if (groups.length < MAX_USER_SITE_GROUPS) {
+      opts.push({
+        value: '__create_group__',
+        label: t('lists.createGroupOption'),
+        dividerBefore: true,
+        isAction: true,
+      });
+    }
+    return opts;
   }
 
-  function canAddCustomTag(tag) {
-    const presetSet = getAllPresetTagSet();
-    if (presetSet.has(tag)) return true;
-    const existing = getExistingCustomTags(state.editingSiteMetaTags);
-    if (existing.has(tag)) return true;
-    return existing.size < MAX_CUSTOM_SITE_TAGS;
+  function syncAddSiteGroupDropdown() {
+    if (!state.config || state.listView === 'ip') return;
+    const kind = state.listView === 'exclude' ? 'exclude' : 'include';
+    let selected = state.selectedAddGroupByKind[kind] || '';
+    if (selected && !getUserGroupById(selected, kind)) {
+      selected = '';
+      state.selectedAddGroupByKind[kind] = '';
+    }
+    const opts = buildUserGroupDropdownOptions(kind);
+    const selGrp = selected ? getUserGroupById(selected, kind) : null;
+    setDropdownColorDot('dd-add-site-group-dot', selGrp ? selGrp.color : null);
+
+    registerDropdown(
+      'dd-add-site-group',
+      'dd-add-site-group-label',
+      opts,
+      selected,
+      (val) => {
+        if (val === '__create_group__') {
+          openUserGroupModal({
+            groupId: null,
+            listKind: kind,
+            onCreated: (grp) => {
+              state.selectedAddGroupByKind[kind] = grp.id;
+              syncAddSiteGroupDropdown();
+            },
+          });
+          return;
+        }
+        state.selectedAddGroupByKind[kind] = val || '';
+        const nextGrp = val ? getUserGroupById(val, kind) : null;
+        setDropdownColorDot('dd-add-site-group-dot', nextGrp ? nextGrp.color : null);
+      }
+    );
   }
 
   function domainMatchesRuleJs(candidate, rule) {
@@ -1207,7 +1388,7 @@
 
     if (userSecEnabled) {
       for (const s of state.config.user_sites || []) {
-        if (!s.enabled || s.list_kind !== kind) continue;
+        if (s.list_kind !== kind || !isUserSiteEffectivelyEnabled(s)) continue;
         if (
           domainMatchesRuleJs(domain, s.domain) ||
           (s.related_domains || []).some((d) => domainMatchesRuleJs(domain, d))
@@ -1237,16 +1418,218 @@
     return false;
   }
 
-  async function toggleSiteTag(siteId, tag) {
+  async function moveUserSiteToGroup(siteId, targetGroupId, silent = false) {
     if (!state.config) return;
     const site = state.config.user_sites.find((s) => s.id === siteId);
     if (!site) return;
-    if (!Array.isArray(site.tags)) site.tags = [];
-    const idx = site.tags.indexOf(tag);
-    if (idx >= 0) site.tags.splice(idx, 1);
-    else site.tags.push(tag);
+    const nextGroupId = targetGroupId || null;
+    if ((site.group_id || null) === nextGroupId) return;
+
+    if (nextGroupId) {
+      const grp = getUserGroupById(nextGroupId, site.list_kind);
+      if (!grp) return;
+      site.group_id = grp.id;
+      state.expandedUserGroups.add(grp.id);
+      renderListsTab({ flipUserSites: true, flipFocusId: site.id });
+      renderHomeTab();
+      await saveCurrentConfig();
+      if (!silent) {
+        showToast(
+          t('toasts.siteMovedToGroup', { name: getSiteDisplayLabel(site), group: grp.name }),
+          'success'
+        );
+      }
+    } else {
+      site.group_id = null;
+      renderListsTab({ flipUserSites: true, flipFocusId: site.id });
+      renderHomeTab();
+      await saveCurrentConfig();
+      if (!silent) {
+        showToast(t('toasts.siteUngrouped', { name: getSiteDisplayLabel(site) }), 'info');
+      }
+    }
+  }
+
+  async function moveUserGroupOrder(groupId, delta) {
+    if (!state.config || !delta) return;
+    const allGroups = ensureUserSiteGroupsArray();
+    const current = allGroups.find((g) => g.id === groupId);
+    if (!current) return;
+    const sameKindIndices = [];
+    allGroups.forEach((g, idx) => {
+      if (g.list_kind === current.list_kind) sameKindIndices.push(idx);
+    });
+    const pos = sameKindIndices.findIndex((idx) => allGroups[idx].id === groupId);
+    const targetPos = pos + delta;
+    if (pos < 0 || targetPos < 0 || targetPos >= sameKindIndices.length) return;
+
+    const idxA = sameKindIndices[pos];
+    const idxB = sameKindIndices[targetPos];
+    const tmp = allGroups[idxA];
+    allGroups[idxA] = allGroups[idxB];
+    allGroups[idxB] = tmp;
+
+    renderListsTab({ flipUserSites: true, flipFocusId: groupId });
     await saveCurrentConfig();
+  }
+
+  async function moveUserGroupKind(groupId) {
+    if (!state.config) return;
+    const grp = ensureUserSiteGroupsArray().find((g) => g.id === groupId);
+    if (!grp) return;
+    const nextKind = grp.list_kind === 'exclude' ? 'include' : 'exclude';
+    if (!canCreateUserGroup(nextKind)) {
+      showToast(t('toasts.groupLimitReached', { max: MAX_USER_SITE_GROUPS }), 'error');
+      return;
+    }
+    grp.list_kind = nextKind;
+    (state.config.user_sites || []).forEach((s) => {
+      if (s.group_id === grp.id) {
+        s.list_kind = nextKind;
+      }
+    });
+    if (state.selectedAddGroupByKind[nextKind === 'exclude' ? 'include' : 'exclude'] === grp.id) {
+      state.selectedAddGroupByKind[nextKind === 'exclude' ? 'include' : 'exclude'] = '';
+    }
+    await saveCurrentConfig();
+    showToast(
+      t(nextKind === 'exclude' ? 'toasts.groupMovedToExclude' : 'toasts.groupMovedToInclude', {
+        name: grp.name,
+      }),
+      'info'
+    );
     renderListsTab();
+    renderHomeTab();
+  }
+
+  async function deleteUserGroupWithUndo(groupId, deleteSites = false) {
+    if (!state.config) return;
+    const groups = ensureUserSiteGroupsArray();
+    const gIdx = groups.findIndex((g) => g.id === groupId);
+    if (gIdx < 0) return;
+
+    const grpSnapshot = cloneJsonSafe(groups[gIdx]);
+    const wasExpanded = state.expandedUserGroups.has(groupId);
+    state.expandedUserGroups.delete(groupId);
+    groups.splice(gIdx, 1);
+
+    if (state.selectedAddGroupByKind[grpSnapshot.list_kind] === groupId) {
+      state.selectedAddGroupByKind[grpSnapshot.list_kind] = '';
+    }
+
+    const removedSites = [];
+    const ungroupedSiteIds = [];
+    if (deleteSites) {
+      for (let i = state.config.user_sites.length - 1; i >= 0; i--) {
+        if (state.config.user_sites[i].group_id === groupId) {
+          removedSites.push({ idx: i, site: cloneJsonSafe(state.config.user_sites[i]) });
+          state.config.user_sites.splice(i, 1);
+        }
+      }
+      removedSites.reverse();
+    } else {
+      state.config.user_sites.forEach((s) => {
+        if (s.group_id === groupId) {
+          ungroupedSiteIds.push(s.id);
+          s.group_id = null;
+        }
+      });
+    }
+
+    renderListsTab({ flipUserSites: true });
+    renderHomeTab();
+    await saveCurrentConfig();
+
+    showUndoToast({
+      message: t(deleteSites ? 'toasts.groupDeletedWithSites' : 'toasts.groupDeletedKeepSites', {
+        name: grpSnapshot.name,
+      }),
+      type: 'info',
+      originTab: 'lists',
+      onUndo: async () => {
+        if (!state.config) return;
+        const curGroups = ensureUserSiteGroupsArray();
+        if (!curGroups.some((g) => g.id === grpSnapshot.id)) {
+          const restoreIdx = Math.min(gIdx, curGroups.length);
+          curGroups.splice(restoreIdx, 0, grpSnapshot);
+        }
+        if (deleteSites) {
+          removedSites.forEach(({ idx, site }) => {
+            if (!state.config.user_sites.some((s) => s.id === site.id)) {
+              const rIdx = Math.min(idx, state.config.user_sites.length);
+              state.config.user_sites.splice(rIdx, 0, site);
+            }
+          });
+        } else {
+          ungroupedSiteIds.forEach((sid) => {
+            const target = state.config.user_sites.find((s) => s.id === sid);
+            if (target && target.list_kind === grpSnapshot.list_kind) {
+              target.group_id = grpSnapshot.id;
+            }
+          });
+        }
+        if (wasExpanded) state.expandedUserGroups.add(grpSnapshot.id);
+        renderListsTab({ flipUserSites: true, flipFocusId: grpSnapshot.id });
+        renderHomeTab();
+        await saveCurrentConfig();
+      },
+    });
+  }
+
+  function requestDeleteUserGroup(groupId) {
+    if (!state.config) return;
+    const grp = getUserGroupById(groupId);
+    if (!grp) return;
+    const memberCount = (state.config.user_sites || []).filter(
+      (s) => s.group_id === grp.id && s.list_kind === grp.list_kind
+    ).length;
+    if (memberCount === 0) {
+      deleteUserGroupWithUndo(grp.id, false);
+      return;
+    }
+    state.deletingUserGroupId = grp.id;
+    const descEl = document.getElementById('delete-group-desc');
+    if (descEl) {
+      descEl.textContent = t('userGroupModal.deleteDesc', {
+        name: grp.name,
+        count: memberCount,
+      });
+    }
+    openModal('modal-delete-group');
+  }
+
+  function syncSiteMetaGroupDropdown(kind) {
+    const opts = buildUserGroupDropdownOptions(kind);
+    const selGrp = state.editingSiteMetaGroupId
+      ? getUserGroupById(state.editingSiteMetaGroupId, kind)
+      : null;
+    if (!selGrp) state.editingSiteMetaGroupId = '';
+    setDropdownColorDot('dd-site-meta-group-dot', selGrp ? selGrp.color : null);
+
+    registerDropdown(
+      'dd-site-meta-group',
+      'dd-site-meta-group-label',
+      opts,
+      state.editingSiteMetaGroupId,
+      (val) => {
+        if (val === '__create_group__') {
+          const siteId = state.editingSiteMetaId;
+          openUserGroupModal({
+            groupId: null,
+            listKind: kind,
+            preselectSiteIds: siteId ? [siteId] : [],
+            onCreated: (grp) => {
+              state.editingSiteMetaGroupId = grp.id;
+              syncSiteMetaGroupDropdown(kind);
+            },
+          });
+          return;
+        }
+        state.editingSiteMetaGroupId = val || '';
+        const nextGrp = val ? getUserGroupById(val, kind) : null;
+        setDropdownColorDot('dd-site-meta-group-dot', nextGrp ? nextGrp.color : null);
+      }
+    );
   }
 
   function openSiteMetaModal(siteId) {
@@ -1254,80 +1637,442 @@
     const site = state.config.user_sites.find((s) => s.id === siteId);
     if (!site) return;
     state.editingSiteMetaId = site.id;
-    state.editingSiteMetaTags = Array.isArray(site.tags) ? [...site.tags] : [];
+    state.editingSiteMetaGroupId =
+      site.group_id && getUserGroupById(site.group_id, site.list_kind) ? site.group_id : '';
 
     const badge = document.getElementById('site-meta-domain-badge');
     if (badge) badge.textContent = site.domain;
+    const labelInput = document.getElementById('input-site-meta-label');
+    if (labelInput) labelInput.value = site.label || '';
     const noteInput = document.getElementById('input-site-meta-note');
     if (noteInput) noteInput.value = site.note || '';
-    const customInput = document.getElementById('input-site-meta-tag');
-    if (customInput) customInput.value = '';
 
-    renderSiteMetaModalTags();
+    const relWrap = document.getElementById('site-meta-related-wrap');
+    const relList = document.getElementById('site-meta-related-list');
+    const rels = Array.isArray(site.related_domains) ? site.related_domains : [];
+    if (relWrap && relList) {
+      if (rels.length > 0) {
+        relWrap.classList.remove('hidden');
+        relList.innerHTML = rels
+          .map((d) => `<span class="domain-chip">${escapeHtml(d)}</span>`)
+          .join('');
+      } else {
+        relWrap.classList.add('hidden');
+        relList.innerHTML = '';
+      }
+    }
+
+    syncSiteMetaGroupDropdown(site.list_kind);
     openModal('modal-site-meta');
-    setTimeout(() => noteInput?.focus(), 60);
+    setTimeout(() => labelInput?.focus(), 60);
   }
 
-  function renderSiteMetaModalTags() {
-    const container = document.getElementById('site-meta-preset-tags');
-    if (!container) return;
-    const allCustom = [...getExistingCustomTags(state.editingSiteMetaTags)];
-    const merged = [...new Set([...getPresetSiteTags(), ...allCustom])];
-    container.innerHTML = merged
-      .map((tag) => {
-        const selected = state.editingSiteMetaTags.includes(tag);
-        return `<button type="button" class="site-meta-tag-chip${selected ? ' selected' : ''}" data-meta-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`;
+  function initUserGroupModalPickers() {
+    const colorWrap = document.getElementById('user-group-color-picker');
+    if (colorWrap) {
+      colorWrap.innerHTML = USER_GROUP_COLORS.map((c) => {
+        const label = t(`userGroupModal.colors.${c}`);
+        return `<button type="button" class="ugrp-swatch ugrp-color-${c}" data-ugrp-color="${c}" role="radio" aria-checked="false" data-tooltip="${escapeHtml(label)}" aria-label="${escapeHtml(label)}"></button>`;
+      }).join('');
+    }
+
+    const iconWrap = document.getElementById('user-group-icon-picker');
+    if (iconWrap) {
+      iconWrap.innerHTML = USER_GROUP_ICON_KEYS.map((k) => {
+        const label = t(`userGroupModal.icons.${k}`);
+        return `<button type="button" class="ugrp-icon-btn" data-ugrp-icon="${k}" role="radio" aria-checked="false" data-tooltip="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">${getUserGroupIconSvg(k)}</button>`;
+      }).join('');
+    }
+
+    syncUserGroupModalPickers();
+  }
+
+  function syncUserGroupModalPickers() {
+    const colorKey = normalizeUserGroupColorKey(state.editingUserGroupColor);
+    const iconKey = normalizeUserGroupIconKey(state.editingUserGroupIcon);
+
+    const previewEl = document.getElementById('user-group-icon-preview');
+    if (previewEl) {
+      USER_GROUP_COLORS.forEach((c) => previewEl.classList.remove(`ugrp-color-${c}`));
+      previewEl.classList.add(`ugrp-color-${colorKey}`);
+      if (previewEl.dataset.renderedIcon !== iconKey) {
+        previewEl.innerHTML = getUserGroupIconSvg(iconKey);
+        previewEl.dataset.renderedIcon = iconKey;
+      }
+    }
+
+    const colorWrap = document.getElementById('user-group-color-picker');
+    if (colorWrap) {
+      colorWrap.querySelectorAll('[data-ugrp-color]').forEach((btn) => {
+        const selected = btn.dataset.ugrpColor === colorKey;
+        btn.classList.toggle('selected', selected);
+        btn.setAttribute('aria-checked', String(selected));
+        if (selected && !btn.firstElementChild) {
+          btn.innerHTML = CHECK_SMALL_SVG;
+        } else if (!selected && btn.firstElementChild) {
+          btn.innerHTML = '';
+        }
+      });
+    }
+
+    const iconWrap = document.getElementById('user-group-icon-picker');
+    if (iconWrap) {
+      iconWrap.querySelectorAll('[data-ugrp-icon]').forEach((btn) => {
+        const selected = btn.dataset.ugrpIcon === iconKey;
+        USER_GROUP_COLORS.forEach((c) => btn.classList.remove(`ugrp-color-${c}`));
+        btn.classList.add(`ugrp-color-${colorKey}`);
+        btn.classList.toggle('selected', selected);
+        btn.setAttribute('aria-checked', String(selected));
+      });
+    }
+  }
+
+  function renderUserGroupModalChecklist() {
+    const listEl = document.getElementById('user-group-sites-checklist');
+    const countEl = document.getElementById('user-group-sites-count');
+    if (!listEl || !state.config) return;
+
+    const kind = state.editingUserGroupKind;
+    const kindSites = (state.config.user_sites || []).filter((s) => s.list_kind === kind);
+    if (countEl) countEl.textContent = String(state.editingUserGroupSiteIds.size);
+
+    if (kindSites.length === 0) {
+      listEl.innerHTML = `<div class="user-group-sites-empty">${escapeHtml(t('userGroupModal.noSitesYet'))}</div>`;
+      return;
+    }
+
+    const editingId = state.editingUserGroupId;
+    const sorted = [...kindSites].sort((a, b) => {
+      const aRank = a.group_id === editingId && editingId ? 0 : !a.group_id ? 1 : 2;
+      const bRank = b.group_id === editingId && editingId ? 0 : !b.group_id ? 1 : 2;
+      if (aRank !== bRank) return aRank - bRank;
+      return getSiteDisplayLabel(a).localeCompare(getSiteDisplayLabel(b));
+    });
+
+    listEl.innerHTML = sorted
+      .map((s) => {
+        const checked = state.editingUserGroupSiteIds.has(s.id);
+        const otherGrp =
+          s.group_id && s.group_id !== editingId ? getUserGroupById(s.group_id, kind) : null;
+        return `
+          <label class="ugrp-check-row">
+            <div class="ugrp-check-info">
+              <span class="ugrp-check-name">${escapeHtml(getSiteDisplayLabel(s))}</span>
+              <span class="ugrp-check-domain">${escapeHtml(s.domain)}</span>
+            </div>
+            <div class="ugrp-check-right">
+              ${
+                otherGrp
+                  ? `<span class="ugrp-check-current-grp"><span class="group-color-dot ugrp-color-${normalizeUserGroupColorKey(otherGrp.color)}"></span><span>${escapeHtml(otherGrp.name)}</span></span>`
+                  : ''
+              }
+              <span class="toggle-switch toggle-switch-sm">
+                <input type="checkbox" data-ugrp-site-check="${escapeHtml(s.id)}" ${checked ? 'checked' : ''} />
+                <span class="toggle-slider"></span>
+              </span>
+            </div>
+          </label>
+        `;
       })
       .join('');
   }
 
-  function showUserSiteContextMenu(site, x, y) {
+  function openUserGroupModal({ groupId = null, listKind = null, preselectSiteIds = [], onCreated = null } = {}) {
+    if (!state.config) return;
+    const existing = groupId ? getUserGroupById(groupId) : null;
+    const kind = existing
+      ? existing.list_kind
+      : listKind || (state.listView === 'exclude' ? 'exclude' : 'include');
+
+    if (!existing && !canCreateUserGroup(kind)) {
+      showToast(t('toasts.groupLimitReached', { max: MAX_USER_SITE_GROUPS }), 'error');
+      return;
+    }
+
+    state.editingUserGroupId = existing ? existing.id : null;
+    state.editingUserGroupKind = kind;
+    state.userGroupCreateCallback = typeof onCreated === 'function' ? onCreated : null;
+
+    if (existing) {
+      state.editingUserGroupColor = normalizeUserGroupColorKey(existing.color);
+      state.editingUserGroupIcon = normalizeUserGroupIconKey(existing.icon_key);
+      state.editingUserGroupSiteIds = new Set(
+        (state.config.user_sites || [])
+          .filter((s) => s.list_kind === kind && s.group_id === existing.id)
+          .map((s) => s.id)
+      );
+    } else {
+      const usedCount = getUserSiteGroupsByKind(kind).length;
+      state.editingUserGroupColor = USER_GROUP_COLORS[usedCount % USER_GROUP_COLORS.length];
+      state.editingUserGroupIcon = 'folder';
+      state.editingUserGroupSiteIds = new Set(preselectSiteIds);
+    }
+
+    const titleEl = document.getElementById('user-group-modal-title');
+    if (titleEl) {
+      titleEl.textContent = existing
+        ? t('userGroupModal.editTitle')
+        : t('userGroupModal.createTitle');
+    }
+    const saveBtn = document.getElementById('btn-user-group-save');
+    if (saveBtn) {
+      saveBtn.textContent = existing ? t('siteMeta.save') : t('userGroupModal.createBtn');
+    }
+    const nameInput = document.getElementById('input-user-group-name');
+    if (nameInput) nameInput.value = existing ? existing.name : '';
+
+    initUserGroupModalPickers();
+    renderUserGroupModalChecklist();
+    openModal('modal-user-group');
+    setTimeout(() => {
+      nameInput?.focus();
+      if (existing) nameInput?.select();
+    }, 60);
+  }
+
+  function showUserGroupContextMenu(group, x, y, alignRight = false, triggerBtn = null) {
+    const menu = document.getElementById('app-context-menu');
+    if (!menu || !group) return;
+
+    if (
+      triggerBtn &&
+      state.activeContextTriggerBtn === triggerBtn &&
+      !menu.classList.contains('hidden')
+    ) {
+      hideContextMenu();
+      return;
+    }
+    hideContextMenu();
+
+    const isExclude = group.list_kind === 'exclude';
+    const kindGroups = getUserSiteGroupsByKind(group.list_kind);
+    const groupIdx = kindGroups.findIndex((g) => g.id === group.id);
+    const canMoveUp = groupIdx > 0;
+    const canMoveDown = groupIdx >= 0 && groupIdx < kindGroups.length - 1;
+    const showOrderActions = kindGroups.length > 1;
+
+    const memberCount = (state.config?.user_sites || []).filter(
+      (s) => s.group_id === group.id && s.list_kind === group.list_kind
+    ).length;
+    const statusText = group.enabled ? t('ctx.statusEnabled') : t('ctx.statusDisabled');
+    const toggleLabel = group.enabled ? t('ctx.disable') : t('ctx.enable');
+    const moveLabel = isExclude ? t('ctx.moveGroupToInclude') : t('ctx.moveGroupToExclude');
+    const colorKey = normalizeUserGroupColorKey(group.color);
+
+    const orderHtml = showOrderActions
+      ? `
+        <div class="context-menu-divider"></div>
+        <button class="context-menu-item" type="button" data-action="move_group_up"${canMoveUp ? '' : ' disabled'}>
+          <div class="context-menu-item-left">
+            ${ARROW_UP_SVG}
+            <span>${escapeHtml(t('ctx.moveGroupUp'))}</span>
+          </div>
+        </button>
+        <button class="context-menu-item" type="button" data-action="move_group_down"${canMoveDown ? '' : ' disabled'}>
+          <div class="context-menu-item-left">
+            ${ARROW_DOWN_SVG}
+            <span>${escapeHtml(t('ctx.moveGroupDown'))}</span>
+          </div>
+        </button>
+      `
+      : '';
+
+    menu.innerHTML = `
+      <div class="context-menu-header">
+        <div class="context-menu-header-icon ugrp-color-${colorKey}" aria-hidden="true">${getUserGroupIconSvg(group.icon_key)}</div>
+        <div class="context-menu-header-info">
+          <span class="context-menu-header-name">${escapeHtml(group.name)}</span>
+          <div class="context-menu-header-meta">
+            <span>${escapeHtml(t('lists.sitesCount', { count: memberCount }))}</span>
+            <span class="context-menu-header-badge">${escapeHtml(statusText)}</span>
+          </div>
+        </div>
+      </div>
+      <button class="context-menu-item primary" type="button" data-action="edit_group">
+        <div class="context-menu-item-left">
+          ${EDIT_PEN_SVG}
+          <span>${escapeHtml(t('ctx.editGroup'))}</span>
+        </div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="quick_add_site">
+        <div class="context-menu-item-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          <span>${escapeHtml(t('ctx.addSiteToGroup'))}</span>
+        </div>
+      </button>
+      ${orderHtml}
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item" type="button" data-action="toggle_group">
+        <div class="context-menu-item-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+            <line x1="12" y1="2" x2="12" y2="12"></line>
+          </svg>
+          <span>${escapeHtml(toggleLabel)}</span>
+        </div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="move_group_kind">
+        <div class="context-menu-item-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="17 1 21 5 17 9"></polyline>
+            <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+            <polyline points="7 23 3 19 7 15"></polyline>
+            <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+          </svg>
+          <span>${escapeHtml(moveLabel)}</span>
+        </div>
+      </button>
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item danger" type="button" data-action="delete_group">
+        <div class="context-menu-item-left">
+          ${TRASH_SVG}
+          <span>${escapeHtml(t('ctx.deleteGroup'))}</span>
+        </div>
+      </button>
+    `;
+
+    positionAndShowContextMenu(x, y, alignRight, triggerBtn);
+
+    menu.querySelectorAll('.context-menu-item').forEach((item) => {
+      item.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (item.disabled) return;
+        const action = item.dataset.action;
+        hideContextMenu();
+        if (!state.config) return;
+        const target = getUserGroupById(group.id);
+        if (!target) return;
+
+        if (action === 'edit_group') {
+          openUserGroupModal({ groupId: target.id });
+        } else if (action === 'quick_add_site') {
+          state.expandedUserGroups.add(target.id);
+          renderListsTab();
+          requestAnimationFrame(() => {
+            const inp = document.querySelector(
+              `input[data-quick-add-group="${CSS.escape(target.id)}"]`
+            );
+            inp?.focus();
+          });
+        } else if (action === 'move_group_up') {
+          await moveUserGroupOrder(target.id, -1);
+        } else if (action === 'move_group_down') {
+          await moveUserGroupOrder(target.id, 1);
+        } else if (action === 'toggle_group') {
+          target.enabled = !target.enabled;
+          await saveCurrentConfig();
+          renderListsTab();
+          renderHomeTab();
+        } else if (action === 'move_group_kind') {
+          await moveUserGroupKind(target.id);
+        } else if (action === 'delete_group') {
+          requestDeleteUserGroup(target.id);
+        }
+      });
+    });
+  }
+
+  function showUserSiteContextMenu(site, x, y, alignRight = false, triggerBtn = null) {
     const menu = document.getElementById('app-context-menu');
     if (!menu || !site) return;
+
+    if (
+      triggerBtn &&
+      state.activeContextTriggerBtn === triggerBtn &&
+      !menu.classList.contains('hidden')
+    ) {
+      hideContextMenu();
+      return;
+    }
     hideContextMenu();
 
     const isExclude = site.list_kind === 'exclude';
-    const tags = Array.isArray(site.tags) ? site.tags : [];
-    const allCustom = [...getExistingCustomTags(tags)];
-    const availableTags = [...new Set([...getPresetSiteTags(), ...allCustom])];
+    const groups = getUserSiteGroupsByKind(site.list_kind);
+    const canAddGroup = canCreateUserGroup(site.list_kind);
     const statusText = site.enabled ? t('ctx.statusEnabled') : t('ctx.statusDisabled');
     const toggleLabel = site.enabled ? t('ctx.disable') : t('ctx.enable');
     const moveLabel = isExclude ? t('ctx.moveToInclude') : t('ctx.moveToExclude');
     const iconSvg = isExclude ? SVG_BRAND.shield : SVG_BRAND.userSite;
 
+    let groupMenuHtml = '';
+    if (groups.length > 0 || site.group_id) {
+      groupMenuHtml = `
+        <div class="context-menu-section-label">${escapeHtml(t('ctx.moveToGroupHeading'))}</div>
+        <div class="context-menu-groups-list">
+          ${groups
+            .map((g) => {
+              const active = site.group_id === g.id;
+              return `<button type="button" class="context-menu-group-btn${active ? ' is-active' : ''}" data-ctx-group="${escapeHtml(g.id)}">
+                <span class="context-menu-group-btn-left">
+                  <span class="ctx-group-icon-slot" aria-hidden="true"><span class="group-color-dot ugrp-color-${normalizeUserGroupColorKey(g.color)}"></span></span>
+                  <span>${escapeHtml(g.name)}</span>
+                </span>
+                ${active ? CHECK_SMALL_SVG : ''}
+              </button>`;
+            })
+            .join('')}
+          ${
+            site.group_id
+              ? `<button type="button" class="context-menu-group-btn" data-ctx-group="">
+                  <span class="context-menu-group-btn-left">
+                    <span class="ctx-group-icon-slot" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="18" y1="6" x2="6" y2="18"></line>
+                        <line x1="6" y1="6" x2="18" y2="18"></line>
+                      </svg>
+                    </span>
+                    <span>${escapeHtml(t('ctx.removeFromGroup'))}</span>
+                  </span>
+                </button>`
+              : ''
+          }
+        </div>
+      `;
+    }
+
+    const createGroupActionHtml = canAddGroup
+      ? `
+        <button class="context-menu-item primary" type="button" data-action="create_group_for_site">
+          <div class="context-menu-item-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+              <line x1="12" y1="11" x2="12" y2="17"></line>
+              <line x1="9" y1="14" x2="15" y2="14"></line>
+            </svg>
+            <span>${escapeHtml(t('ctx.newGroupWithSite'))}</span>
+          </div>
+        </button>
+      `
+      : '';
+
+    const hasGroupBlock = Boolean(groupMenuHtml || createGroupActionHtml);
+
     menu.innerHTML = `
       <div class="context-menu-header">
         <div class="context-menu-header-icon" aria-hidden="true">${iconSvg}</div>
         <div class="context-menu-header-info">
-          <span class="context-menu-header-name">${escapeHtml(site.label || site.domain)}</span>
+          <span class="context-menu-header-name">${escapeHtml(getSiteDisplayLabel(site))}</span>
           <div class="context-menu-header-meta">
             <span>${escapeHtml(site.domain)}</span>
             <span class="context-menu-header-badge">${escapeHtml(statusText)}</span>
           </div>
         </div>
       </div>
-      <div class="context-menu-section-label">${escapeHtml(t('ctx.tagsHeading'))}</div>
-      <div class="context-menu-tags-grid">
-        ${availableTags
-          .map((tag) => {
-            const active = tags.includes(tag);
-            return `<button type="button" class="context-menu-tag-btn${active ? ' is-active' : ''}" data-ctx-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`;
-          })
-          .join('')}
-      </div>
-      <button class="context-menu-item primary" type="button" data-action="edit_meta">
+      ${groupMenuHtml}
+      ${createGroupActionHtml}
+      ${hasGroupBlock ? '<div class="context-menu-divider"></div>' : ''}
+      <button class="context-menu-item" type="button" data-action="edit_meta">
         <div class="context-menu-item-left">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
-            <line x1="7" y1="7" x2="7.01" y2="7"></line>
-          </svg>
+          ${EDIT_PEN_SVG}
           <span>${escapeHtml(t('ctx.editMeta'))}</span>
         </div>
       </button>
-      <div class="context-menu-divider"></div>
       <button class="context-menu-item" type="button" data-action="toggle_enabled">
         <div class="context-menu-item-left">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
             <line x1="12" y1="2" x2="12" y2="12"></line>
           </svg>
@@ -1336,7 +2081,7 @@
       </button>
       <button class="context-menu-item" type="button" data-action="move_kind">
         <div class="context-menu-item-left">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="17 1 21 5 17 9"></polyline>
             <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
             <polyline points="7 23 3 19 7 15"></polyline>
@@ -1347,7 +2092,7 @@
       </button>
       <button class="context-menu-item" type="button" data-action="copy_domain">
         <div class="context-menu-item-left">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
             <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
           </svg>
@@ -1363,19 +2108,14 @@
       </button>
     `;
 
-    positionAndShowContextMenu(x, y, false, null);
+    positionAndShowContextMenu(x, y, alignRight, triggerBtn);
 
-    menu.querySelectorAll('[data-ctx-tag]').forEach((tagBtn) => {
-      tagBtn.addEventListener('click', async (e) => {
+    menu.querySelectorAll('[data-ctx-group]').forEach((grpBtn) => {
+      grpBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
-        const tag = tagBtn.dataset.ctxTag;
-        if (!tag) return;
-        await toggleSiteTag(site.id, tag);
-        const updated = state.config?.user_sites.find((s) => s.id === site.id);
-        if (updated) {
-          const isNowActive = (updated.tags || []).includes(tag);
-          tagBtn.classList.toggle('is-active', isNowActive);
-        }
+        const gid = grpBtn.dataset.ctxGroup || null;
+        hideContextMenu();
+        await moveUserSiteToGroup(site.id, gid);
       });
     });
 
@@ -1388,7 +2128,13 @@
         const target = state.config.user_sites.find((s) => s.id === site.id);
         if (!target) return;
 
-        if (action === 'edit_meta') {
+        if (action === 'create_group_for_site') {
+          openUserGroupModal({
+            groupId: null,
+            listKind: target.list_kind,
+            preselectSiteIds: [target.id],
+          });
+        } else if (action === 'edit_meta') {
           openSiteMetaModal(target.id);
         } else if (action === 'toggle_enabled') {
           target.enabled = !target.enabled;
@@ -1397,6 +2143,7 @@
           renderHomeTab();
         } else if (action === 'move_kind') {
           target.list_kind = target.list_kind === 'exclude' ? 'include' : 'exclude';
+          target.group_id = null;
           await saveCurrentConfig();
           showToast(t('toasts.siteMoved', { domain: target.domain }), 'info');
           renderListsTab();
@@ -1523,12 +2270,22 @@
       e.preventDefault();
       if (e.target.closest('#app-context-menu')) return;
 
-      const userCard = e.target.closest('.site-card[data-user-site-id]');
-      if (userCard && state.config) {
-        const siteId = userCard.dataset.userSiteId;
+      const userSiteEl = e.target.closest('[data-user-site-id]');
+      if (userSiteEl && state.config) {
+        const siteId = userSiteEl.dataset.userSiteId;
         const site = state.config.user_sites.find((s) => s.id === siteId);
         if (site) {
           showUserSiteContextMenu(site, e.clientX, e.clientY);
+          return;
+        }
+      }
+
+      const userGroupEl = e.target.closest('.site-card[data-user-group-card]');
+      if (userGroupEl && state.config) {
+        const gid = userGroupEl.dataset.userGroupCard;
+        const grp = getUserGroupById(gid);
+        if (grp) {
+          showUserGroupContextMenu(grp, e.clientX, e.clientY, false, null);
           return;
         }
       }
@@ -1543,6 +2300,16 @@
         }
       }
 
+      const stratEl = e.target.closest('[data-strategy-id]');
+      if (stratEl && state.config) {
+        const stratId = stratEl.dataset.strategyId;
+        const strat = state.config.strategies.find((s) => s.id === stratId);
+        if (strat) {
+          showStrategyContextMenu(strat, e.clientX, e.clientY, false, null);
+          return;
+        }
+      }
+
       hideContextMenu();
     });
 
@@ -1550,7 +2317,13 @@
       const menu = document.getElementById('app-context-menu');
       if (!menu || menu.classList.contains('hidden')) return;
       if (e.button === 2) return;
-      if (!e.target.closest('#app-context-menu') && !e.target.closest('.recent-domain-more-btn')) {
+      if (
+        !e.target.closest('#app-context-menu') &&
+        !e.target.closest('.recent-domain-more-btn') &&
+        !e.target.closest('[data-user-group-menu]') &&
+        !e.target.closest('[data-user-site-menu]') &&
+        !e.target.closest('[data-strat-menu]')
+      ) {
         hideContextMenu();
       }
     });
@@ -1790,9 +2563,20 @@
         return;
       }
 
-      if (e.ctrlKey && e.key.toLowerCase() === 'f') {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.code === 'KeyF' || String(e.key || '').toLowerCase() === 'f')
+      ) {
         e.preventDefault();
-        if (state.activeTab === 'lists' && !hasOpenModal()) {
+        if (isModalVisible('modal-help')) {
+          const helpSearchInput = document.getElementById('input-help-search');
+          if (helpSearchInput) {
+            helpSearchInput.focus();
+            helpSearchInput.select();
+          }
+        } else if (state.activeTab === 'lists' && !hasOpenModal()) {
           const searchInput = document.getElementById('input-lists-search');
           if (searchInput) {
             searchInput.focus();
@@ -1818,6 +2602,14 @@
           }
           return;
         }
+        if (isModalVisible('modal-delete-group')) {
+          closeModal('modal-delete-group');
+          return;
+        }
+        if (isModalVisible('modal-user-group')) {
+          closeModal('modal-user-group');
+          return;
+        }
         if (isModalVisible('modal-probe-picker')) {
           closeModal('modal-probe-picker');
           return;
@@ -1835,6 +2627,15 @@
           return;
         }
         if (isModalVisible('modal-help')) {
+          const helpSearchInput = document.getElementById('input-help-search');
+          if (helpSearchInput && (state.helpSearch.length > 0 || helpSearchInput.value.length > 0)) {
+            clearTimeout(state.helpSearchTimer);
+            helpSearchInput.value = '';
+            state.helpSearch = '';
+            updateHelpSearchClearVisibility();
+            renderHelpTab({ resetScroll: true });
+            return;
+          }
           closeModal('modal-help');
           return;
         }
@@ -1853,6 +2654,7 @@
           updateSearchClearVisibility();
           searchInput.blur();
           renderListsTab();
+          return;
         }
       }
     });
@@ -1871,6 +2673,8 @@
       isModalVisible('modal-confirm') ||
       isModalVisible('modal-app-update') ||
       isModalVisible('modal-site-meta') ||
+      isModalVisible('modal-user-group') ||
+      isModalVisible('modal-delete-group') ||
       isModalVisible('modal-probe-picker')
     );
   }
@@ -1878,6 +2682,10 @@
   function openModal(id) {
     const el = document.getElementById(id);
     if (!el) return;
+    if (el._closeTimer) {
+      clearTimeout(el._closeTimer);
+      el._closeTimer = null;
+    }
     closeAllDropdowns();
     hideContextMenu();
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -1895,20 +2703,33 @@
   function closeModal(id) {
     if (id === 'modal-app-update' && (state.updateInstalling || state.updateMandatory)) return;
     const el = document.getElementById(id);
-    if (!el || el.classList.contains('hidden')) return;
+    if (!el || el.classList.contains('hidden') || el.classList.contains('overlay-closing')) return;
+    if (el._closeTimer) {
+      clearTimeout(el._closeTimer);
+      el._closeTimer = null;
+    }
     closeAllDropdowns();
     if (document.activeElement && typeof document.activeElement.blur === 'function') {
       document.activeElement.blur();
     }
     const returnTarget = modalReturnFocus.get(id) || null;
     modalReturnFocus.delete(id);
-    el.classList.add('overlay-closing');
-    setTimeout(() => {
+    const finalizeClose = () => {
+      el._closeTimer = null;
       el.classList.add('hidden');
       el.classList.remove('overlay-closing');
       el.setAttribute('aria-hidden', 'true');
       if (id === 'modal-confirm') {
         state.pendingConfirmAction = null;
+      } else if (id === 'modal-user-group') {
+        state.editingUserGroupId = null;
+        state.userGroupCreateCallback = null;
+      } else if (id === 'modal-delete-group') {
+        state.deletingUserGroupId = null;
+      } else if (id === 'modal-help') {
+        clearTimeout(state.helpSearchTimer);
+        const helpList = document.getElementById('help-faq-list');
+        if (helpList) helpList.innerHTML = '';
       }
       if (returnTarget && returnTarget.isConnected && isModalElementFocusable(returnTarget)) {
         const top = getTopOpenModal();
@@ -1916,6 +2737,15 @@
           returnTarget.focus({ preventScroll: true });
         }
       }
+    };
+    if (prefersReducedMotion()) {
+      finalizeClose();
+      return;
+    }
+    el.classList.add('overlay-closing');
+    el._closeTimer = setTimeout(() => {
+      if (!el.classList.contains('overlay-closing')) return;
+      finalizeClose();
     }, 140);
   }
 
@@ -1929,6 +2759,71 @@
       const btn = document.getElementById(btnId);
       if (btn) btn.addEventListener('click', () => closeModal(backdropId));
     });
+  }
+
+  const CONFIRM_ICONS = {
+    reset:
+      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></svg>',
+    import:
+      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" /></svg>',
+    warning:
+      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" /><line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" /></svg>',
+    shield:
+      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>',
+  };
+
+  function openConfirmDialog({
+    title,
+    message,
+    sub = '',
+    detailHtml = '',
+    confirmText,
+    variant = 'danger',
+    icon = null,
+    wide = false,
+    onConfirm,
+  }) {
+    const container = document.querySelector('#modal-confirm .modal-confirm-container');
+    const titleEl = document.getElementById('confirm-title');
+    const msgEl = document.getElementById('confirm-message');
+    const subEl = document.getElementById('confirm-sub');
+    const detailEl = document.getElementById('confirm-detail');
+    const iconBox = document.getElementById('confirm-icon-box');
+    const okBtn = document.getElementById('btn-confirm-ok');
+
+    if (container) container.classList.toggle('is-wide', Boolean(wide));
+    if (titleEl) titleEl.textContent = title;
+    if (msgEl) msgEl.textContent = message;
+    if (subEl) {
+      if (sub) {
+        subEl.textContent = sub;
+        subEl.classList.remove('hidden');
+      } else {
+        subEl.textContent = '';
+        subEl.classList.add('hidden');
+      }
+    }
+    if (detailEl) {
+      if (detailHtml) {
+        detailEl.innerHTML = detailHtml;
+        detailEl.classList.remove('hidden');
+      } else {
+        detailEl.innerHTML = '';
+        detailEl.classList.add('hidden');
+      }
+    }
+    if (iconBox) {
+      iconBox.classList.toggle('is-primary', variant === 'primary');
+      const iconKey = icon || (variant === 'primary' ? 'import' : 'reset');
+      iconBox.innerHTML = CONFIRM_ICONS[iconKey] || CONFIRM_ICONS.reset;
+    }
+    if (okBtn) {
+      okBtn.classList.toggle('is-primary', variant === 'primary');
+      okBtn.textContent = confirmText;
+      okBtn.disabled = false;
+    }
+    state.pendingConfirmAction = onConfirm;
+    openModal('modal-confirm');
   }
 
   function closeAllDropdowns({ restoreFocus = false } = {}) {
@@ -1976,15 +2871,23 @@
     scrollWrap.className = 'portal-dropdown-scroll';
 
     cfg.options.forEach((opt) => {
-      const isSelected = opt.value === cfg.selectedValue;
+      if (opt.dividerBefore) {
+        const div = document.createElement('div');
+        div.className = 'portal-dropdown-divider';
+        scrollWrap.appendChild(div);
+      }
+      const isSelected = !opt.isAction && opt.value === cfg.selectedValue;
       const item = document.createElement('button');
       item.type = 'button';
       item.tabIndex = -1;
       item.setAttribute('role', 'option');
       item.setAttribute('aria-selected', String(isSelected));
-      item.className = `dropdown-item${isSelected ? ' selected' : ''}`;
+      item.className = `dropdown-item${isSelected ? ' selected' : ''}${opt.isAction ? ' is-action' : ''}`;
       item.innerHTML = `
-        <span>${escapeHtml(opt.label)}</span>
+        <span class="portal-dropdown-item-left">
+          ${opt.dotColor ? `<span class="group-color-dot ugrp-color-${escapeHtml(opt.dotColor)}" aria-hidden="true"></span>` : ''}
+          <span>${escapeHtml(opt.label)}</span>
+        </span>
         <span class="dropdown-item-right">
           ${opt.badge ? `<span class="badge">${escapeHtml(opt.badge)}</span>` : ''}
           ${isSelected ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12" /></svg>' : ''}
@@ -1992,9 +2895,11 @@
       `;
       item.addEventListener('click', (e) => {
         e.stopPropagation();
-        cfg.selectedValue = opt.value;
-        const lbl = document.getElementById(cfg.labelId);
-        if (lbl) lbl.textContent = opt.label;
+        if (!opt.isAction) {
+          cfg.selectedValue = opt.value;
+          const lbl = document.getElementById(cfg.labelId);
+          if (lbl) lbl.textContent = opt.label;
+        }
         closeAllDropdowns();
         cfg.onSelect(opt.value, e);
       });
@@ -2111,6 +3016,9 @@
     if (Boolean(cfg.high_contrast) !== window.ThemeManager.getHighContrast()) {
       window.ThemeManager.setHighContrast(Boolean(cfg.high_contrast), true, transitionOpts);
     }
+    if (Boolean(cfg.reduce_motion) !== window.ThemeManager.getReduceMotion()) {
+      window.ThemeManager.setReduceMotion(Boolean(cfg.reduce_motion), true);
+    }
     if (cfg.language && cfg.language !== window.I18nManager.getLanguage()) {
       window.I18nManager.setLanguage(cfg.language, true);
       state.lastProbesSig = null;
@@ -2141,6 +3049,7 @@
       const prevTheme = window.ThemeManager.getTheme();
       const prevMode = window.ThemeManager.getMode();
       const prevHighContrast = window.ThemeManager.getHighContrast();
+      const prevReduceMotion = window.ThemeManager.getReduceMotion();
       const prevLang = window.I18nManager.getLanguage();
 
       if (fresh.theme && fresh.theme !== prevTheme) {
@@ -2154,6 +3063,10 @@
       if (typeof fresh.high_contrast === 'boolean' && fresh.high_contrast !== prevHighContrast) {
         if (state.config) state.config.high_contrast = fresh.high_contrast;
         window.ThemeManager.setHighContrast(fresh.high_contrast, true);
+      }
+      if (typeof fresh.reduce_motion === 'boolean' && fresh.reduce_motion !== prevReduceMotion) {
+        if (state.config) state.config.reduce_motion = fresh.reduce_motion;
+        window.ThemeManager.setReduceMotion(fresh.reduce_motion, true);
       }
       if (fresh.language && fresh.language !== prevLang) {
         if (state.config) state.config.language = fresh.language;
@@ -2169,7 +3082,8 @@
       } else if (
         (fresh.theme && fresh.theme !== prevTheme) ||
         (fresh.theme_mode && fresh.theme_mode !== prevMode) ||
-        (typeof fresh.high_contrast === 'boolean' && fresh.high_contrast !== prevHighContrast)
+        (typeof fresh.high_contrast === 'boolean' && fresh.high_contrast !== prevHighContrast) ||
+        (typeof fresh.reduce_motion === 'boolean' && fresh.reduce_motion !== prevReduceMotion)
       ) {
         renderSettingsModal();
         if (state.welcomeOpen) {
@@ -2188,32 +3102,34 @@
   }
 
   let configSaveVersion = 0;
-  let configSaveInFlight = false;
+  let configSavePromise = null;
 
   async function saveCurrentConfig() {
     if (!invoke || !state.config) return;
     configSaveVersion += 1;
-    if (configSaveInFlight) return;
-    configSaveInFlight = true;
-    try {
-      let lastSavedVersion = 0;
-      while (lastSavedVersion < configSaveVersion) {
-        lastSavedVersion = configSaveVersion;
-        const saved = await invoke('save_config_cmd', { newConfig: state.config });
-        if (configSaveVersion === lastSavedVersion) {
-          state.config = saved;
+    if (configSavePromise) return configSavePromise;
+    configSavePromise = (async () => {
+      try {
+        let lastSavedVersion = 0;
+        while (lastSavedVersion < configSaveVersion) {
+          lastSavedVersion = configSaveVersion;
+          const saved = await invoke('save_config_cmd', { newConfig: state.config });
+          if (configSaveVersion === lastSavedVersion) {
+            state.config = saved;
+          }
+          await refreshAdblockRuleCount();
         }
-        await refreshAdblockRuleCount();
+      } catch (err) {
+        showToast(formatUserError(err), 'error');
+      } finally {
+        configSavePromise = null;
       }
-    } catch (err) {
-      showToast(formatUserError(err), 'error');
-    } finally {
-      configSaveInFlight = false;
-    }
+    })();
+    return configSavePromise;
   }
 
   function updateVersionBadges() {
-    const ver = state.appVersion || '1.0.3';
+    const ver = state.appVersion || '1.0.4';
     const tb = document.getElementById('titlebar-version-tag');
     const ab = document.getElementById('about-version-tag');
     if (tb) tb.textContent = `v${ver}`;
@@ -2776,7 +3692,7 @@
     });
     if (state.config.user_include_enabled !== false) {
       state.config.user_sites.forEach((s) => {
-        if (s.enabled && s.list_kind === 'include') {
+        if (s.list_kind === 'include' && isUserSiteEffectivelyEnabled(s)) {
           addNorm(s.domain);
           (s.related_domains || []).forEach(addNorm);
         }
@@ -2955,6 +3871,7 @@
     const hasDpi = Boolean(vpn?.has_dpi_conflict && vpn.detected_dpi_tools?.length > 0);
     const hasVpn = Boolean((vpn?.detected_vpns?.length || 0) > 0 || (vpn?.detected_adapters?.length || 0) > 0);
     const hasProxyOnly = Boolean(!hasDpi && !hasVpn && vpn?.system_proxy);
+    const canStop = Boolean(hasDpi || hasProxyOnly || vpn?.can_stop_conflict);
     const shouldShow = Boolean(
       vpn?.active && !state.vpnBannerDismissed && (hasDpi || bypassActive)
     );
@@ -2967,25 +3884,58 @@
     const stopBtn = document.getElementById('btn-stop-dpi-conflict');
     const pauseBtn = document.getElementById('btn-vpn-pause-bypass');
 
-    if (stopBtn) stopBtn.classList.toggle('hidden', !hasDpi);
-    if (pauseBtn) pauseBtn.classList.toggle('hidden', !bypassActive);
+    if (stopBtn) {
+      stopBtn.classList.toggle('hidden', !canStop);
+      if (!stopBtn.disabled) {
+        stopBtn.textContent = hasProxyOnly
+          ? t('home.disableProxyBtn')
+          : t('home.stopConflictBtn');
+      }
+    }
+    if (pauseBtn) {
+      pauseBtn.classList.toggle('hidden', !bypassActive);
+      pauseBtn.classList.toggle('btn-hosts-reset', !canStop);
+      pauseBtn.classList.toggle('btn-secondary', canStop);
+      pauseBtn.classList.toggle('btn-sm', canStop);
+    }
+
+    const formatBadgeList = (items) => (
+      items.length > 2 ? `${items.slice(0, 2).join(', ')} +${items.length - 2}` : items.join(', ')
+    );
 
     if (hasDpi) {
       const tools = vpn.detected_dpi_tools;
       if (titleEl) titleEl.textContent = t('home.dpiConflictTitle');
-      if (badgeEl) badgeEl.textContent = tools.slice(0, 2).join(', ');
-      if (descEl) descEl.textContent = t('home.dpiConflictDesc', { tools: tools.join(', ') });
+      if (badgeEl) {
+        badgeEl.textContent = formatBadgeList(tools);
+        if (tools.length > 2) badgeEl.setAttribute('data-tooltip', tools.join(', '));
+        else badgeEl.removeAttribute('data-tooltip');
+      }
+      if (descEl) descEl.textContent = t('home.dpiConflictDesc');
     } else if (hasProxyOnly) {
       if (titleEl) titleEl.textContent = t('home.proxyConflictTitle');
-      if (badgeEl) badgeEl.textContent = vpn.system_proxy;
-      if (descEl) descEl.textContent = t('home.proxyConflictDesc', { proxy: vpn.system_proxy });
+      if (badgeEl) {
+        badgeEl.textContent = vpn.system_proxy;
+        badgeEl.removeAttribute('data-tooltip');
+      }
+      if (descEl) descEl.textContent = t('home.proxyConflictDesc');
     } else {
       const names = (vpn.detected_vpns && vpn.detected_vpns.length > 0)
         ? vpn.detected_vpns
         : vpn.detected_adapters || ['VPN'];
+      const details = Array.isArray(vpn.conflict_details)
+        ? vpn.conflict_details.filter(Boolean)
+        : [];
       if (titleEl) titleEl.textContent = t('home.vpnBannerTitle');
-      if (badgeEl) badgeEl.textContent = names.slice(0, 2).join(', ');
-      if (descEl) descEl.textContent = t('home.vpnBannerDesc', { vpns: names.join(', ') });
+      if (badgeEl) {
+        badgeEl.textContent = formatBadgeList(names);
+        if (details.length > 0) badgeEl.setAttribute('data-tooltip', details.join(' · '));
+        else if (names.length > 2) badgeEl.setAttribute('data-tooltip', names.join(', '));
+        else badgeEl.removeAttribute('data-tooltip');
+      }
+      if (descEl) {
+        descEl.textContent = t('home.vpnBannerDesc');
+      }
     }
   }
 
@@ -3138,7 +4088,6 @@
       if (searchInput) searchInput.value = '';
       updateSearchClearVisibility();
     }
-    state.selectedSiteTag = null;
 
     const grpSectionKey = `${targetKind}:groups`;
     if (state.collapsedListSections.delete(grpSectionKey)) {
@@ -3559,91 +4508,938 @@
     snapshotGridFlip(grid);
   }
 
-  function renderStrategiesTab() {
-    const container = document.getElementById('strategies-list');
-    if (!container || !state.config) return;
-    container.innerHTML = '';
+  const STRATEGY_META = {
+    'ow-auto-isp': { tier: 'core' },
+    'ow-fakedsplit-ts': { tier: 'core' },
+    'ow-fakedsplit-tcp': { tier: 'core' },
+    'ow-fakeddisorder-ts': { tier: 'core' },
+    'ow-hostfakesplit': { tier: 'core' },
+    'ow-fake-seqovl-ts': { tier: 'core' },
+    'ow-seqovl': { tier: 'core', fast: true },
+    'ow-fake-tls-auto': { tier: 'core' },
+    'ow-turbo-disorder': { tier: 'core', fast: true },
+    'ow-disorder': { tier: 'core', fast: true },
+    'ow-disorder2': { tier: 'core', fast: true },
+    'ow-multisplit': { tier: 'core' },
+    'ow-fake-only-ts': { tier: 'special' },
+    'ow-fakedsplit-seq2': { tier: 'special' },
+    'ow-autottl': { tier: 'special' },
+    'ow-md5sig': { tier: 'special' },
+    'ow-tlsrec': { tier: 'special' },
+    'ow-syndata': { tier: 'special' },
+    'ow-mobile': { tier: 'special' },
+    'ow-oob': { tier: 'special' },
+  };
 
+  function getStrategyMeta(s) {
+    if (!s) return { tier: 'core' };
+    if (s.auto_generated) return { tier: 'core' };
+    if (STRATEGY_META[s.id]) return STRATEGY_META[s.id];
+    return { tier: 'special' };
+  }
+
+  function getStrategyTierLabel(tier) {
+    return tier === 'special' ? t('strategies.tierSpecial') : t('strategies.tierCore');
+  }
+
+  function getStrategyChips(s) {
+    const meta = getStrategyMeta(s);
+    const chips = [];
+    if (s.auto_generated) {
+      chips.push({ label: t('strategies.autoBadge'), cls: 'is-auto' });
+    }
+    if (s.id === 'ow-mobile') {
+      chips.push({ label: t('strategies.chipMobile'), cls: '' });
+    } else if (meta.fast) {
+      chips.push({ label: t('strategies.chipFast'), cls: '' });
+    }
+    if (s.fake_repeats === 0 && (!Array.isArray(s.fooling) || s.fooling.length === 0)) {
+      chips.push({ label: t('strategies.chipNoFake'), cls: '' });
+    }
+    if (s.quic_override === 'desync' || s.quic_override === 'crypto_split') {
+      chips.push({ label: 'QUIC + TCP', cls: '' });
+    } else if (s.quic_override === 'drop_fallback_tcp') {
+      chips.push({ label: 'TCP', cls: '' });
+    }
+    return chips;
+  }
+
+  function saveFavoriteStrategies() {
+    try {
+      localStorage.setItem(
+        'openway_favorite_strategies',
+        JSON.stringify(Array.from(state.favoriteStrategies))
+      );
+    } catch (_) {}
+  }
+
+  function saveCollapsedStratSections() {
+    try {
+      localStorage.setItem(
+        'openway_collapsed_strat_sections',
+        JSON.stringify(Array.from(state.collapsedStratSections))
+      );
+    } catch (_) {}
+  }
+
+  function isStrategyFavorite(strategyId) {
+    return Boolean(strategyId && state.favoriteStrategies.has(strategyId));
+  }
+
+  function toggleStrategyFavorite(strategyId) {
+    if (!strategyId || !state.config) return;
+    const strat = state.config.strategies.find((s) => s.id === strategyId);
+    const name = strat ? getStrategyName(strat) : strategyId;
+    if (state.favoriteStrategies.has(strategyId)) {
+      state.favoriteStrategies.delete(strategyId);
+      saveFavoriteStrategies();
+      showToast(t('strategies.favRemoved', { name }), 'info');
+    } else {
+      state.favoriteStrategies.add(strategyId);
+      saveFavoriteStrategies();
+      showToast(t('strategies.favAdded', { name }), 'success');
+    }
+    renderStrategiesTab({ flip: true, flipFocusId: strategyId });
+  }
+
+  async function selectStrategyById(strategyId) {
+    if (!strategyId || !state.config) return;
+    if (state.benchmarkRunning || state.testingStrategyId) return;
+    if (needsMandatoryRetune()) {
+      showToast(t('home.retuneRequiredToast'), 'info');
+      return;
+    }
+    if (state.config.active_strategy_id === strategyId) return;
+    state.config.active_strategy_id = strategyId;
+    await saveCurrentConfig();
+    renderHomeTab();
+    renderStrategiesTab();
+  }
+
+  function updateSpotlightRunningState() {
+    const spotlight = document.getElementById('strategy-active-spotlight');
+    if (!spotlight) return;
+    const isRunning = Boolean(state.snapshot?.running);
+    spotlight.classList.toggle('is-bypass-running', isRunning);
+    const dot = spotlight.querySelector('.strategy-live-dot');
+    if (dot) {
+      dot.classList.toggle('is-on', isRunning);
+    }
+  }
+
+  function updateBenchmarkCardHighlight(strategyId) {
+    state.benchmarkCurrentStrategyId = strategyId || null;
+    const container = document.getElementById('strategies-list');
+    if (!container) return;
+    container.querySelectorAll('.strategy-card').forEach((card) => {
+      const id = card.dataset.strategyId;
+      const isCurrent = Boolean(state.benchmarkRunning && strategyId && id === strategyId);
+      card.classList.toggle('is-bench-current', isCurrent);
+      const metric = card.querySelector('.strategy-metric');
+      if (isCurrent) {
+        if (metric) {
+          if (metric.dataset.prevClass === undefined) {
+            metric.dataset.prevClass = metric.className;
+            metric.dataset.prevHtml = metric.innerHTML;
+          }
+          metric.className = 'strategy-metric is-live';
+          metric.textContent = t('strategies.testingShort');
+        } else {
+          const top = card.querySelector('.strategy-card-top');
+          if (top) {
+            const livePill = document.createElement('span');
+            livePill.className = 'strategy-metric is-live';
+            livePill.dataset.tempBenchPill = '1';
+            livePill.textContent = t('strategies.testingShort');
+            top.appendChild(livePill);
+          }
+        }
+      } else if (metric) {
+        if (metric.dataset.tempBenchPill === '1') {
+          metric.remove();
+        } else if (metric.dataset.prevClass !== undefined) {
+          metric.className = metric.dataset.prevClass;
+          metric.innerHTML = metric.dataset.prevHtml || '';
+          delete metric.dataset.prevClass;
+          delete metric.dataset.prevHtml;
+        }
+      }
+    });
+  }
+
+  function renderRouteBadgesHtml(s, wrapClass = 'strategy-tags') {
+    if (!Array.isArray(s.route_overrides) || s.route_overrides.length === 0) return '';
+    return `<div class="${wrapClass}">${s.route_overrides
+      .map((ov) => {
+        const svc =
+          ov.service_key === 'youtube'
+            ? 'YouTube'
+            : ov.service_key === 'discord'
+              ? 'Discord'
+              : ov.service_key === 'cloudflare'
+                ? 'Cloudflare'
+                : ov.service_key;
+        const targetName = getStrategyName(
+          ov.strategy_id,
+          ov.strategy_name ||
+            state.config.strategies.find((x) => x.id === ov.strategy_id)?.name ||
+            ov.strategy_id
+        );
+        return `<span class="badge">${escapeHtml(svc)}: ${escapeHtml(targetName)}</span>`;
+      })
+      .join('')}</div>`;
+  }
+
+  function compareStrategiesByBest(a, b) {
+    const aHas = a.last_score !== null && a.last_score !== undefined;
+    const bHas = b.last_score !== null && b.last_score !== undefined;
+    if (aHas !== bHas) return aHas ? -1 : 1;
+    if (aHas && bHas) {
+      if (b.last_score !== a.last_score) return b.last_score - a.last_score;
+      const aLat = a.last_latency_ms || Number.MAX_SAFE_INTEGER;
+      const bLat = b.last_latency_ms || Number.MAX_SAFE_INTEGER;
+      if (aLat !== bLat) return aLat - bLat;
+    }
+    if (a.auto_generated !== b.auto_generated) return a.auto_generated ? -1 : 1;
+    return 0;
+  }
+
+  function compareStrategiesByPing(a, b) {
+    const aHas = typeof a.last_latency_ms === 'number' && a.last_latency_ms > 0;
+    const bHas = typeof b.last_latency_ms === 'number' && b.last_latency_ms > 0;
+    if (aHas !== bHas) return aHas ? -1 : 1;
+    if (aHas && bHas && a.last_latency_ms !== b.last_latency_ms) {
+      return a.last_latency_ms - b.last_latency_ms;
+    }
+    return compareStrategiesByBest(a, b);
+  }
+
+  function buildStrategyCardEl(s, opts) {
+    const { retuneRequired, busy, driverReady } = opts;
+    const isSelected = s.id === state.config.active_strategy_id;
+    const isFav = isStrategyFavorite(s.id);
+    const isTestingThis = state.testingStrategyId === s.id;
+    const isBenchCurrent = Boolean(state.benchmarkRunning && state.benchmarkCurrentStrategyId === s.id);
+    const hasScore = s.last_score !== null && s.last_score !== undefined;
+    const isFailed = hasScore && s.last_score === 0;
+    const selectLocked = retuneRequired || busy;
+    const testDisabled = !driverReady || busy || state.driverInstalling;
+
+    let metricHtml = '';
+    if (isTestingThis || isBenchCurrent) {
+      metricHtml = `<span class="strategy-metric is-live">${escapeHtml(t('strategies.testingShort'))}</span>`;
+    } else if (hasScore) {
+      const mClass =
+        s.last_score >= 70 ? 'is-good' : s.last_score > 0 ? 'is-warn' : 'is-bad';
+      const msPart = s.last_latency_ms
+        ? `<span class="strategy-metric-sep">·</span><span class="strategy-metric-ms">${s.last_latency_ms} ${escapeHtml(t('home.msUnit'))}</span>`
+        : '';
+      metricHtml = `<span class="strategy-metric ${mClass}">${s.last_score}%${msPart}</span>`;
+    }
+
+    const chips = getStrategyChips(s);
+    const chipsHtml = chips
+      .map((c) => `<span class="strat-chip${c.cls ? ` ${c.cls}` : ''}">${escapeHtml(c.label)}</span>`)
+      .join('');
+
+    const routeBadges = renderRouteBadgesHtml(s, 'strategy-tags');
+
+    const card = document.createElement('div');
+    const classes = ['strategy-card'];
+    if (isSelected) classes.push('is-selected');
+    if (isFailed) classes.push('is-failed');
+    if (isTestingThis) classes.push('is-testing');
+    if (isBenchCurrent) classes.push('is-bench-current');
+    if (selectLocked && !isSelected) classes.push('is-disabled');
+    card.className = classes.join(' ');
+    card.dataset.strategyId = s.id;
+    card.setAttribute('role', 'button');
+    card.setAttribute('tabindex', selectLocked && !isSelected ? '-1' : '0');
+    card.setAttribute('aria-pressed', String(isSelected));
+
+    card.innerHTML = `
+      <div>
+        <div class="strategy-card-top">
+          <div class="strategy-card-title-wrap">
+            <span class="strategy-radio" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </span>
+            <div class="strategy-title-col">
+              <div class="strategy-head-line">
+                <span class="strategy-name">${escapeHtml(getStrategyName(s))}</span>
+                ${isSelected ? `<span class="badge badge-primary">${escapeHtml(t('strategies.activeBadge'))}</span>` : ''}
+              </div>
+            </div>
+          </div>
+          ${metricHtml}
+        </div>
+        <p class="strategy-desc">${escapeHtml(getStrategyDesc(s))}</p>
+        ${routeBadges}
+      </div>
+      <div class="strategy-card-foot">
+        <div class="strategy-chips">${chipsHtml}</div>
+        <div class="strategy-card-actions">
+          <button
+            class="strat-icon-btn strat-test-btn${isTestingThis ? ' is-spinning' : ''}"
+            type="button"
+            data-strat-test="${escapeHtml(s.id)}"
+            data-tooltip="${escapeHtml(isTestingThis ? t('strategies.refreshingPing') : t('strategies.quickTestTooltip'))}"
+            aria-label="${escapeHtml(t('strategies.quickTestTooltip'))}"
+            ${testDisabled ? 'disabled' : ''}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+            </svg>
+          </button>
+          <button
+            class="strat-icon-btn strat-fav-btn${isFav ? ' is-fav' : ''}"
+            type="button"
+            data-strat-fav="${escapeHtml(s.id)}"
+            data-tooltip="${escapeHtml(isFav ? t('strategies.favRemoveTooltip') : t('strategies.favAddTooltip'))}"
+            aria-label="${escapeHtml(isFav ? t('strategies.favRemoveTooltip') : t('strategies.favAddTooltip'))}"
+            aria-pressed="${String(isFav)}"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+            </svg>
+          </button>
+          <button
+            class="strat-icon-btn strat-more-btn"
+            type="button"
+            data-strat-menu="${escapeHtml(s.id)}"
+            data-tooltip="${escapeHtml(t('strategies.moreActionsTooltip'))}"
+            aria-label="${escapeHtml(t('strategies.moreActionsTooltip'))}"
+          >
+            <svg viewBox="0 0 24 24" fill="currentColor" stroke="none">
+              <circle cx="5" cy="12" r="1.8"></circle>
+              <circle cx="12" cy="12" r="1.8"></circle>
+              <circle cx="19" cy="12" r="1.8"></circle>
+            </svg>
+          </button>
+        </div>
+      </div>
+    `;
+    return card;
+  }
+
+  function showStrategyContextMenu(strat, x, y, alignRight = false, triggerBtn = null) {
+    const menu = document.getElementById('app-context-menu');
+    if (!menu || !strat || !state.config) return;
+
+    if (
+      triggerBtn &&
+      state.activeContextTriggerBtn === triggerBtn &&
+      !menu.classList.contains('hidden')
+    ) {
+      hideContextMenu();
+      return;
+    }
+    hideContextMenu();
+
+    const isSelected = strat.id === state.config.active_strategy_id;
+    const isFav = isStrategyFavorite(strat.id);
+    const meta = getStrategyMeta(strat);
+    const name = getStrategyName(strat);
+    const hasScore = strat.last_score !== null && strat.last_score !== undefined;
+    const scoreText = hasScore
+      ? `${strat.last_score}%${strat.last_latency_ms ? ` · ${strat.last_latency_ms} ${t('home.msUnit')}` : ''}`
+      : t('strategies.untestedShort');
+    const busy = Boolean(state.benchmarkRunning || state.testingStrategyId);
+    const driverReady = Boolean(state.driverStatus?.installed);
     const retuneRequired = needsMandatoryRetune();
+
+    const selectDisabledAttr = retuneRequired || busy ? ' disabled' : '';
+    const testDisabledAttr = !driverReady || busy || state.driverInstalling ? ' disabled' : '';
+
+    const primaryActionHtml = isSelected
+      ? `
+        <button class="context-menu-item primary" type="button" data-action="test"${testDisabledAttr}>
+          <div class="context-menu-item-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+            </svg>
+            <span>${escapeHtml(t('strategies.refreshPing'))}</span>
+          </div>
+        </button>
+      `
+      : `
+        <button class="context-menu-item primary" type="button" data-action="select"${selectDisabledAttr}>
+          <div class="context-menu-item-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            <span>${escapeHtml(t('strategies.ctxSelect'))}</span>
+          </div>
+        </button>
+        <button class="context-menu-item" type="button" data-action="test"${testDisabledAttr}>
+          <div class="context-menu-item-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+            </svg>
+            <span>${escapeHtml(t('strategies.ctxQuickTest'))}</span>
+          </div>
+        </button>
+      `;
+
+    menu.innerHTML = `
+      <div class="context-menu-header">
+        <div class="context-menu-header-icon strat-ctx-icon${isSelected ? ' is-active' : ''}" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+        </div>
+        <div class="context-menu-header-info">
+          <span class="context-menu-header-name">${escapeHtml(name)}</span>
+          <div class="context-menu-header-meta">
+            <span>${escapeHtml(strat.auto_generated ? t('strategies.autoBadge') : getStrategyTierLabel(meta.tier))}</span>
+            <span class="context-menu-header-badge">${escapeHtml(scoreText)}</span>
+          </div>
+        </div>
+      </div>
+      ${primaryActionHtml}
+      <button class="context-menu-item${isFav ? ' fav-active' : ''}" type="button" data-action="favorite">
+        <div class="context-menu-item-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+          </svg>
+          <span>${escapeHtml(isFav ? t('strategies.ctxFavRemove') : t('strategies.ctxFavAdd'))}</span>
+        </div>
+      </button>
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item" type="button" data-action="copy">
+        <div class="context-menu-item-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+          <span>${escapeHtml(t('strategies.ctxCopyName'))}</span>
+        </div>
+      </button>
+    `;
+
+    positionAndShowContextMenu(x, y, alignRight, triggerBtn);
+
+    menu.querySelectorAll('.context-menu-item').forEach((item) => {
+      item.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (item.disabled) return;
+        const action = item.dataset.action;
+        hideContextMenu();
+
+        if (action === 'select') {
+          await selectStrategyById(strat.id);
+        } else if (action === 'test') {
+          await testSingleStrategy(strat.id);
+        } else if (action === 'favorite') {
+          toggleStrategyFavorite(strat.id);
+        } else if (action === 'copy') {
+          const summary = hasScore ? `${name} (${scoreText})` : name;
+          try {
+            await navigator.clipboard.writeText(summary);
+            showToast(t('strategies.copiedToast', { name }), 'success');
+          } catch (_) {}
+        }
+      });
+    });
+  }
+
+  function renderStrategiesTab(options = {}) {
+    const container = document.getElementById('strategies-list');
+    const spotlight = document.getElementById('strategy-active-spotlight');
+    if (!container || !state.config) return;
+
+    const reduceMotion = prefersReducedMotion();
+    const shouldFlip = Boolean(
+      options.flip &&
+        !reduceMotion &&
+        state.activeTab === 'strategies' &&
+        container.offsetParent !== null
+    );
+
+    const firstCardRects = new Map();
+    const firstSectionHeadTops = new Map();
+    if (shouldFlip) {
+      for (const anim of activeStratFlipAnims) {
+        try {
+          anim.cancel();
+        } catch (_) {}
+      }
+      activeStratFlipAnims.clear();
+
+      container.querySelectorAll('.strategy-card[data-strategy-id]').forEach((card) => {
+        if (card.closest('.strat-section.is-collapsed')) return;
+        const r = card.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          firstCardRects.set(card.dataset.strategyId, r);
+        }
+      });
+      container.querySelectorAll('.strat-section[data-strat-section]').forEach((sec) => {
+        const head = sec.querySelector('.strat-section-head');
+        if (head) {
+          const r = head.getBoundingClientRect();
+          if (r.height > 0) {
+            firstSectionHeadTops.set(sec.dataset.stratSection, r.top);
+          }
+        }
+      });
+    }
+
+    const allStrategies = state.config.strategies || [];
+    const retuneRequired = needsMandatoryRetune();
+    const driverReady = Boolean(state.driverStatus?.installed);
+    const busy = Boolean(state.benchmarkRunning || state.testingStrategyId);
+
     const bannerStratRetune = document.getElementById('banner-strat-retune-required');
     if (bannerStratRetune) {
       bannerStratRetune.classList.toggle('hidden', !(retuneRequired && !state.benchmarkRunning));
     }
     const btnStratRetune = document.getElementById('btn-strat-retune-required');
     if (btnStratRetune) {
-      btnStratRetune.disabled = !state.driverStatus?.installed || state.driverInstalling || state.benchmarkRunning;
+      btnStratRetune.disabled = !driverReady || state.driverInstalling || busy;
     }
-
     const btnBench = document.getElementById('btn-strat-benchmark');
     if (btnBench) {
-      btnBench.disabled = !state.driverStatus?.installed || state.driverInstalling || state.benchmarkRunning;
+      btnBench.disabled = !driverReady || state.driverInstalling || busy;
     }
 
-    const btnPing = document.getElementById('btn-strat-refresh-ping');
-    if (btnPing) {
-      btnPing.disabled =
-        state.stratPingRefreshing || state.benchmarkRunning || state.driverInstalling;
-      btnPing.classList.toggle('is-spinning', state.stratPingRefreshing);
-      const labelEl = btnPing.querySelector('span');
-      if (labelEl) {
-        labelEl.textContent = state.stratPingRefreshing
+    // 1. Active strategy spotlight card
+    const activeStrat =
+      allStrategies.find((s) => s.id === state.config.active_strategy_id) || allStrategies[0];
+    if (spotlight) {
+      if (activeStrat) {
+        const isRunning = Boolean(state.snapshot?.running);
+        const isFav = isStrategyFavorite(activeStrat.id);
+        const isTestingActive = state.testingStrategyId === activeStrat.id;
+        const hasScore = activeStrat.last_score !== null && activeStrat.last_score !== undefined;
+        const scoreCls = !hasScore
+          ? 'is-untested'
+          : activeStrat.last_score >= 70
+            ? 'is-good'
+            : activeStrat.last_score > 0
+              ? 'is-warn'
+              : 'is-bad';
+        const scoreLabel = isTestingActive
+          ? t('strategies.testingShort')
+          : hasScore
+            ? `${activeStrat.last_score}%`
+            : t('strategies.untestedShort');
+        const pingLabel = isTestingActive
           ? t('strategies.refreshingPing')
-          : t('strategies.refreshPing');
+          : hasScore && activeStrat.last_latency_ms
+            ? `${activeStrat.last_latency_ms} ${t('home.msUnit')}`
+            : hasScore
+              ? t('strategies.noPingData')
+              : t('strategies.clickToTestHint');
+        const testDisabled = !driverReady || busy || state.driverInstalling;
+        const routeHtml = renderRouteBadgesHtml(activeStrat, 'strategy-spotlight-routes');
+
+        spotlight.classList.remove('hidden');
+        spotlight.classList.toggle('is-bypass-running', isRunning);
+        spotlight.dataset.strategyId = activeStrat.id;
+        spotlight.innerHTML = `
+          <div class="strategy-spotlight-main">
+            <div class="strategy-spotlight-head">
+              <span class="strategy-live-dot${isRunning ? ' is-on' : ''}" aria-hidden="true"></span>
+              <span class="strategy-spotlight-name">${escapeHtml(getStrategyName(activeStrat))}</span>
+              <span class="badge badge-primary">${escapeHtml(t('strategies.activeBadge'))}</span>
+              ${activeStrat.auto_generated ? `<span class="badge badge-success">${escapeHtml(t('strategies.autoBadge'))}</span>` : ''}
+            </div>
+            <p class="strategy-spotlight-desc">${escapeHtml(getStrategyDesc(activeStrat))}</p>
+            ${routeHtml}
+          </div>
+          <div class="strategy-spotlight-aside">
+            <div class="strategy-spotlight-metric">
+              <span class="strategy-spotlight-score ${scoreCls}">${escapeHtml(scoreLabel)}</span>
+              <span class="strategy-spotlight-ping">${escapeHtml(pingLabel)}</span>
+            </div>
+            <div class="strategy-spotlight-actions">
+              <button
+                id="btn-strat-refresh-ping"
+                class="btn-secondary btn-sm strategy-spotlight-test-btn${isTestingActive ? ' is-spinning' : ''}"
+                type="button"
+                data-strat-test="${escapeHtml(activeStrat.id)}"
+                ${testDisabled ? 'disabled' : ''}
+              >
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="23 4 23 10 17 10"></polyline>
+                  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                </svg>
+                <span>${escapeHtml(isTestingActive ? t('strategies.refreshingPing') : t('strategies.refreshPing'))}</span>
+              </button>
+              <button
+                class="strat-icon-btn strat-fav-btn${isFav ? ' is-fav' : ''}"
+                type="button"
+                data-strat-fav="${escapeHtml(activeStrat.id)}"
+                data-tooltip="${escapeHtml(isFav ? t('strategies.favRemoveTooltip') : t('strategies.favAddTooltip'))}"
+                aria-label="${escapeHtml(isFav ? t('strategies.favRemoveTooltip') : t('strategies.favAddTooltip'))}"
+                aria-pressed="${String(isFav)}"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+                </svg>
+              </button>
+              <button
+                class="strat-icon-btn strat-more-btn"
+                type="button"
+                data-strat-menu="${escapeHtml(activeStrat.id)}"
+                data-tooltip="${escapeHtml(t('strategies.moreActionsTooltip'))}"
+                aria-label="${escapeHtml(t('strategies.moreActionsTooltip'))}"
+              >
+                <svg viewBox="0 0 24 24" fill="currentColor" stroke="none">
+                  <circle cx="5" cy="12" r="1.8"></circle>
+                  <circle cx="12" cy="12" r="1.8"></circle>
+                  <circle cx="19" cy="12" r="1.8"></circle>
+                </svg>
+              </button>
+            </div>
+          </div>
+        `;
+      } else {
+        spotlight.classList.add('hidden');
+        spotlight.innerHTML = '';
       }
     }
 
-    state.config.strategies.forEach((s) => {
-      const isSelected = s.id === state.config.active_strategy_id;
-      const originBadge = s.auto_generated
-        ? `<span class="badge badge-success">${escapeHtml(t('strategies.autoBadge'))}</span>`
-        : '';
-
-      const scoreBadge =
-        s.last_score !== null && s.last_score !== undefined
-          ? `<span class="badge ${s.last_score >= 70 ? 'badge-success' : s.last_score > 0 ? 'badge-warn' : 'badge-danger'}">${s.last_score}%${s.last_latency_ms ? ` · ${s.last_latency_ms} ${escapeHtml(t('home.msUnit'))}` : ''}</span>`
-          : '';
-
-      const routeBadges = Array.isArray(s.route_overrides) && s.route_overrides.length > 0
-        ? `<div class="strategy-tags">${s.route_overrides
-            .map((ov) => {
-              const svc =
-                ov.service_key === 'youtube'
-                  ? 'YouTube'
-                  : ov.service_key === 'discord'
-                    ? 'Discord'
-                    : ov.service_key === 'cloudflare'
-                      ? 'Cloudflare'
-                      : ov.service_key;
-              const targetName = getStrategyName(
-                ov.strategy_id,
-                ov.strategy_name ||
-                  state.config.strategies.find((x) => x.id === ov.strategy_id)?.name ||
-                  ov.strategy_id
-              );
-              return `<span class="badge">${escapeHtml(svc)}: ${escapeHtml(targetName)}</span>`;
-            })
-            .join('')}</div>`
-        : '';
-
-      const card = document.createElement('div');
-      card.className = `strategy-card${isSelected ? ' is-selected' : ''}`;
-      card.innerHTML = `
-        <div class="strategy-main">
-          <div class="strategy-head-line">
-            <span class="strategy-name">${escapeHtml(getStrategyName(s))}</span>
-            ${isSelected ? `<span class="badge badge-primary">${escapeHtml(t('strategies.activeBadge'))}</span>` : ''}
-            ${originBadge}
-            ${scoreBadge}
-          </div>
-          <p class="strategy-desc">${escapeHtml(getStrategyDesc(s))}</p>
-          ${routeBadges}
-        </div>
-        <div class="strategy-actions">
-          ${!isSelected ? `<button class="btn-primary btn-sm" data-select-strat="${escapeHtml(s.id)}" type="button"${retuneRequired || state.benchmarkRunning ? ' disabled' : ''}>${escapeHtml(t('strategies.selectBtn'))}</button>` : ''}
-        </div>
-      `;
-      container.appendChild(card);
+    // 2. Toolbar counts, filter tab active states, sort dropdown
+    let favCount = 0;
+    let workingCount = 0;
+    allStrategies.forEach((s) => {
+      if (isStrategyFavorite(s.id)) favCount += 1;
+      if (s.last_score !== null && s.last_score !== undefined && s.last_score >= 70) {
+        workingCount += 1;
+      }
     });
+
+    if (state.stratFilter !== 'all' && state.stratFilter !== 'favorites' && state.stratFilter !== 'working') {
+      state.stratFilter = 'all';
+    }
+
+    const setCountPill = (id, value) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = String(value);
+      el.classList.toggle('is-zero', value === 0);
+    };
+    setCountPill('strat-count-all', allStrategies.length);
+    setCountPill('strat-count-favorites', favCount);
+    setCountPill('strat-count-working', workingCount);
+
+    document.querySelectorAll('#strat-filter-tabs .seg-btn').forEach((btn) => {
+      const active = btn.dataset.stratFilter === state.stratFilter;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+
+    registerDropdown(
+      'dd-strat-sort',
+      'dd-strat-sort-label',
+      [
+        { value: 'default', label: t('strategies.sortDefault') },
+        { value: 'score', label: t('strategies.sortScore') },
+        { value: 'ping', label: t('strategies.sortPing') },
+      ],
+      state.stratSort,
+      (val) => {
+        state.stratSort = val;
+        renderStrategiesTab({ flip: true });
+      }
+    );
+
+    // 3. Filter
+    const filtered = allStrategies.filter((s) => {
+      if (state.stratFilter === 'favorites' && !isStrategyFavorite(s.id)) return false;
+      if (state.stratFilter === 'working') {
+        if (s.last_score === null || s.last_score === undefined || s.last_score < 70) return false;
+      }
+      return true;
+    });
+
+    container.innerHTML = '';
+
+    const runStrategiesFlip = () => {
+      if (!shouldFlip || (firstCardRects.size === 0 && firstSectionHeadTops.size === 0)) return;
+      const FLIP_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+      const FLIP_DURATION = 265;
+      const focusId = options.flipFocusId || null;
+      const viewH = window.innerHeight || 800;
+      const flipSections = Array.from(container.querySelectorAll('.strat-section'));
+      let pendingAnims = 0;
+
+      const finishFlipGuard = () => {
+        pendingAnims -= 1;
+        if (pendingAnims <= 0) {
+          container.classList.remove('is-flipping');
+          flipSections.forEach((sec) => sec.classList.remove('is-flipping'));
+        }
+      };
+
+      const trackAnim = (anim, onClean = null) => {
+        if (!anim) return;
+        if (pendingAnims === 0) {
+          container.classList.add('is-flipping');
+          flipSections.forEach((sec) => sec.classList.add('is-flipping'));
+        }
+        pendingAnims += 1;
+        activeStratFlipAnims.add(anim);
+        const done = () => {
+          activeStratFlipAnims.delete(anim);
+          if (onClean) onClean();
+          finishFlipGuard();
+        };
+        anim.onfinish = done;
+        anim.oncancel = done;
+      };
+
+      container.querySelectorAll('.strategy-card[data-strategy-id]').forEach((card) => {
+        if (typeof card.animate !== 'function') return;
+        if (card.closest('.strat-section.is-collapsed')) return;
+        const sid = card.dataset.strategyId;
+        const first = firstCardRects.get(sid);
+        const last = card.getBoundingClientRect();
+        const inViewNow = last.bottom >= -40 && last.top <= viewH + 40;
+        if (first) {
+          const inViewBefore = first.bottom >= -40 && first.top <= viewH + 40;
+          if (!inViewNow && !inViewBefore) return;
+          const dx = first.left - last.left;
+          const dy = first.top - last.top;
+          if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
+            const elevated = sid === focusId;
+            if (elevated) card.classList.add('is-flip-elevated');
+            trackAnim(
+              card.animate(
+                [
+                  { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+                  { transform: 'translate3d(0, 0, 0)' },
+                ],
+                { duration: FLIP_DURATION, easing: FLIP_EASE }
+              ),
+              elevated ? () => card.classList.remove('is-flip-elevated') : null
+            );
+          }
+        } else if (inViewNow) {
+          trackAnim(
+            card.animate(
+              [
+                { opacity: 0, transform: 'translate3d(0, 6px, 0) scale(0.988)' },
+                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+              ],
+              { duration: 200, easing: FLIP_EASE, fill: 'backwards' }
+            )
+          );
+        }
+      });
+
+      container.querySelectorAll('.strat-section[data-strat-section]').forEach((sec) => {
+        const key = sec.dataset.stratSection;
+        const head = sec.querySelector('.strat-section-head');
+        if (!head || typeof head.animate !== 'function') return;
+        const prevTop = firstSectionHeadTops.get(key);
+        const curRect = head.getBoundingClientRect();
+        if (curRect.bottom < -40 || curRect.top > viewH + 40) return;
+        if (prevTop !== undefined) {
+          const dy = prevTop - curRect.top;
+          if (Math.abs(dy) >= 1) {
+            trackAnim(
+              head.animate(
+                [
+                  { transform: `translate3d(0, ${dy}px, 0)` },
+                  { transform: 'translate3d(0, 0, 0)' },
+                ],
+                { duration: FLIP_DURATION, easing: FLIP_EASE }
+              )
+            );
+          }
+        } else {
+          trackAnim(
+            head.animate(
+              [
+                { opacity: 0, transform: 'translate3d(0, -4px, 0)' },
+                { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+              ],
+              { duration: 190, easing: FLIP_EASE, fill: 'backwards' }
+            )
+          );
+        }
+      });
+
+      const emptyCard = container.querySelector('.strategies-empty');
+      if (emptyCard && typeof emptyCard.animate === 'function') {
+        trackAnim(
+          emptyCard.animate(
+            [
+              { opacity: 0, transform: 'translate3d(0, 5px, 0) scale(0.99)' },
+              { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+            ],
+            { duration: 190, easing: FLIP_EASE, fill: 'backwards' }
+          )
+        );
+      }
+    };
+
+    // 4. Empty states
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'strategies-empty';
+      let title = t('strategies.emptyFavTitle');
+      let desc = t('strategies.emptyFavDesc');
+      let actionHtml = `<button class="btn-secondary btn-sm" type="button" data-strat-reset-filters>${escapeHtml(t('strategies.showAllBtn'))}</button>`;
+
+      if (state.stratFilter === 'working') {
+        title = t('strategies.emptyWorkingTitle');
+        desc = t('strategies.emptyWorkingDesc');
+        actionHtml = `
+          <button class="btn-primary btn-sm" type="button" data-strat-run-bench${!driverReady || busy || state.driverInstalling ? ' disabled' : ''}>${escapeHtml(t('strategies.runBenchmark'))}</button>
+          <button class="btn-secondary btn-sm" type="button" data-strat-reset-filters>${escapeHtml(t('strategies.showAllBtn'))}</button>
+        `;
+      }
+
+      empty.innerHTML = `
+        <div class="strategies-empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+        </div>
+        <div class="strategies-empty-title">${escapeHtml(title)}</div>
+        <div class="strategies-empty-desc">${escapeHtml(desc)}</div>
+        <div class="strategies-empty-actions">${actionHtml}</div>
+      `;
+      container.appendChild(empty);
+      runStrategiesFlip();
+      return;
+    }
+
+    const cardOpts = { retuneRequired, busy, driverReady };
+    const useGroupedView = state.stratFilter === 'all' && state.stratSort === 'default';
+
+    if (!useGroupedView) {
+      const sorted = filtered.slice();
+      if (state.stratSort === 'score') {
+        sorted.sort(compareStrategiesByBest);
+      } else if (state.stratSort === 'ping') {
+        sorted.sort(compareStrategiesByPing);
+      } else if (state.stratFilter === 'working') {
+        sorted.sort(compareStrategiesByBest);
+      }
+      const grid = document.createElement('div');
+      grid.className = 'strategies-grid';
+      sorted.forEach((s) => grid.appendChild(buildStrategyCardEl(s, cardOpts)));
+      container.appendChild(grid);
+      runStrategiesFlip();
+      return;
+    }
+
+    // 5. Grouped 2-column view: Favorites -> Verified Working -> Core -> Specialized (collapsible)
+    const usedIds = new Set();
+    const sections = [];
+
+    const favList = filtered.filter((s) => isStrategyFavorite(s.id));
+    if (favList.length > 0) {
+      favList.forEach((s) => usedIds.add(s.id));
+      sections.push({
+        key: 'favorites',
+        title: t('strategies.sectionFavorites'),
+        items: favList,
+        collapsible: false,
+      });
+    }
+
+    const workingList = filtered
+      .filter(
+        (s) =>
+          !usedIds.has(s.id) &&
+          (s.auto_generated ||
+            (s.last_score !== null && s.last_score !== undefined && s.last_score >= 70))
+      )
+      .sort(compareStrategiesByBest);
+    if (workingList.length > 0) {
+      workingList.forEach((s) => usedIds.add(s.id));
+      sections.push({
+        key: 'working',
+        title: t('strategies.sectionWorking'),
+        items: workingList,
+        collapsible: false,
+      });
+    }
+
+    const coreList = filtered.filter(
+      (s) => !usedIds.has(s.id) && getStrategyMeta(s).tier === 'core'
+    );
+    if (coreList.length > 0) {
+      coreList.forEach((s) => usedIds.add(s.id));
+      sections.push({
+        key: 'core',
+        title: t('strategies.sectionCore'),
+        items: coreList,
+        collapsible: false,
+      });
+    }
+
+    const specialList = filtered.filter((s) => !usedIds.has(s.id));
+    if (specialList.length > 0) {
+      sections.push({
+        key: 'special',
+        title: t('strategies.sectionSpecial'),
+        items: specialList,
+        collapsible: true,
+      });
+    }
+
+    sections.forEach((sec) => {
+      const sectionEl = document.createElement('div');
+      const isCollapsed = sec.collapsible && state.collapsedStratSections.has(sec.key);
+      sectionEl.className = `strat-section${isCollapsed ? ' is-collapsed' : ''}`;
+      sectionEl.dataset.stratSection = sec.key;
+
+      if (sec.collapsible) {
+        sectionEl.innerHTML = `
+          <div class="strat-section-head">
+            <button
+              class="strat-section-toggle"
+              type="button"
+              data-toggle-strat-section="${escapeHtml(sec.key)}"
+              aria-expanded="${String(!isCollapsed)}"
+            >
+              <span class="strat-section-title-static">
+                <span class="strat-section-title">${escapeHtml(sec.title)}</span>
+                <span class="strat-section-count">${sec.items.length}</span>
+              </span>
+              <svg class="strat-section-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </button>
+          </div>
+        `;
+      } else {
+        sectionEl.innerHTML = `
+          <div class="strat-section-head">
+            <div class="strat-section-title-static">
+              <span class="strat-section-title">${escapeHtml(sec.title)}</span>
+              <span class="strat-section-count">${sec.items.length}</span>
+            </div>
+          </div>
+        `;
+      }
+
+      const bodyWrap = document.createElement('div');
+      bodyWrap.className = 'strat-section-body';
+      const innerWrap = document.createElement('div');
+      innerWrap.className = 'strat-section-inner';
+      const grid = document.createElement('div');
+      grid.className = 'strategies-grid';
+      sec.items.forEach((s) => grid.appendChild(buildStrategyCardEl(s, cardOpts)));
+
+      innerWrap.appendChild(grid);
+      bodyWrap.appendChild(innerWrap);
+      sectionEl.appendChild(bodyWrap);
+      container.appendChild(sectionEl);
+    });
+
+    runStrategiesFlip();
   }
 
   function updateSearchClearVisibility() {
@@ -3678,7 +5474,9 @@
     const reduceMotion = prefersReducedMotion();
     const shouldFlip = Boolean(options.flipUserSites && !isIp && !reduceMotion);
 
-    const firstCardSnapshots = new Map();
+    const firstGroupRects = new Map();
+    const firstSiteRects = new Map();
+    let prevUngroupedHeadTop = null;
     let prevGroupsTop = null;
     if (shouldFlip) {
       for (const anim of activeSiteFlipAnims) {
@@ -3688,22 +5486,25 @@
       }
       activeSiteFlipAnims.clear();
 
-      const prevGrid = body.querySelector('[data-user-sites-grid]');
-      if (prevGrid) {
-        const gridRect = prevGrid.getBoundingClientRect();
-        prevGrid.querySelectorAll('.site-card[data-user-site-id]').forEach((card) => {
-          const id = card.dataset.userSiteId;
-          if (!id) return;
-          const rect = card.getBoundingClientRect();
-          firstCardSnapshots.set(id, {
-            rect,
-            relLeft: rect.left - gridRect.left,
-            relTop: rect.top - gridRect.top,
-            width: rect.width,
-            height: rect.height,
-            clone: card.cloneNode(true),
-          });
-        });
+      body.querySelectorAll('.site-card[data-user-group-card]').forEach((card) => {
+        const gid = card.dataset.userGroupCard;
+        if (!gid) return;
+        firstGroupRects.set(gid, card.getBoundingClientRect());
+      });
+
+      body.querySelectorAll('[data-user-site-id]').forEach((el) => {
+        if (el.closest('.user-group-card:not(.is-expanded)')) return;
+        const sid = el.dataset.userSiteId;
+        if (!sid) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          firstSiteRects.set(sid, rect);
+        }
+      });
+
+      const prevUngroupedHead = body.querySelector('.user-sites-ungrouped-head');
+      if (prevUngroupedHead) {
+        prevUngroupedHeadTop = prevUngroupedHead.getBoundingClientRect().top;
       }
       const prevGrpSec = body.querySelector('[data-list-section$=":groups"]');
       if (prevGrpSec) {
@@ -3924,36 +5725,44 @@
     }
 
     const kind = state.listView;
+    syncAddSiteGroupDropdown();
+
     const userSectionEnabled =
       kind === 'exclude'
         ? state.config.user_exclude_enabled !== false
         : state.config.user_include_enabled !== false;
 
+    const allKindUserGroups = getUserSiteGroupsByKind(kind);
+    const validGroupIds = new Set(allKindUserGroups.map((g) => g.id));
     const allKindUserSites = state.config.user_sites.filter((s) => s.list_kind === kind);
 
-    const tagCounts = new Map();
-    allKindUserSites.forEach((s) => {
-      (Array.isArray(s.tags) ? s.tags : []).forEach((tg) => {
-        tagCounts.set(tg, (tagCounts.get(tg) || 0) + 1);
-      });
-    });
-    if (state.selectedSiteTag && !tagCounts.has(state.selectedSiteTag)) {
-      state.selectedSiteTag = null;
-    }
-
-    const userSites = allKindUserSites.filter((s) => {
-      if (state.selectedSiteTag) {
-        if (!Array.isArray(s.tags) || !s.tags.includes(state.selectedSiteTag)) return false;
-      }
+    const siteMatchesQuery = (s) => {
       if (!q) return true;
       return (
-        s.label.toLowerCase().includes(q) ||
+        getSiteDisplayLabel(s).toLowerCase().includes(q) ||
         s.domain.toLowerCase().includes(q) ||
         (s.note || '').toLowerCase().includes(q) ||
-        (Array.isArray(s.tags) && s.tags.some((tg) => tg.toLowerCase().includes(q))) ||
         (s.related_domains || []).some((d) => d.toLowerCase().includes(q))
       );
-    });
+    };
+
+    const groupedEntries = allKindUserGroups
+      .map((g) => {
+        const allMembers = allKindUserSites.filter((s) => s.group_id === g.id);
+        const groupNameMatches = !q || g.name.toLowerCase().includes(q);
+        const matchingMembers = q ? allMembers.filter(siteMatchesQuery) : allMembers;
+        const visible = !q || groupNameMatches || matchingMembers.length > 0;
+        const shownMembers = q && !groupNameMatches ? matchingMembers : allMembers;
+        const forceExpand = Boolean(q && matchingMembers.length > 0);
+        return { group: g, allMembers, shownMembers, visible, forceExpand };
+      })
+      .filter((entry) => entry.visible);
+
+    const allUngroupedSites = allKindUserSites.filter(
+      (s) => !s.group_id || !validGroupIds.has(s.group_id)
+    );
+    const visibleUngroupedSites = q ? allUngroupedSites.filter(siteMatchesQuery) : allUngroupedSites;
+    const hasAnyUserSearchMatch = groupedEntries.length > 0 || visibleUngroupedSites.length > 0;
 
     const allKindGroups = state.config.site_groups.filter((g) => g.list_kind === kind);
     const groups = allKindGroups.filter((g) => {
@@ -3973,7 +5782,7 @@
       );
     });
 
-    if (q && userSites.length === 0 && groups.length === 0) {
+    if (q && !hasAnyUserSearchMatch && groups.length === 0) {
       body.innerHTML = `<div class="card empty-state"><div>${escapeHtml(
         t('lists.emptySearch', { query: state.listSearch.trim() })
       )}</div><button class="btn-secondary btn-sm empty-state-action" data-reset-lists-search="1" type="button">${escapeHtml(
@@ -3982,7 +5791,7 @@
       return;
     }
 
-    if (!q || userSites.length > 0) {
+    if (!q || hasAnyUserSearchMatch) {
       const userSectionKey = `${kind}:user`;
       const userCollapsed = !q && state.collapsedListSections.has(userSectionKey);
       const userSection = document.createElement('div');
@@ -3990,9 +5799,11 @@
         userSectionEnabled ? '' : ' is-section-paused'
       }`;
       userSection.dataset.listSection = userSectionKey;
-      const activeUserCount = userSectionEnabled
-        ? allKindUserSites.filter((s) => s.enabled).length
-        : 0;
+      const activeUserCount = allKindUserSites.filter((s) => isUserSiteEffectivelyEnabled(s)).length;
+      const shownSitesTotal = q
+        ? groupedEntries.reduce((acc, e) => acc + e.shownMembers.length, 0) + visibleUngroupedSites.length
+        : allKindUserSites.length;
+
       userSection.innerHTML = `
         <div class="lists-section-head">
           <button class="lists-section-toggle" type="button" data-toggle-list-section="${escapeHtml(userSectionKey)}" aria-expanded="${String(!userCollapsed)}">
@@ -4001,10 +5812,17 @@
                 <polyline points="6 9 12 15 18 9"></polyline>
               </svg>
               <h3 class="lists-section-title">${escapeHtml(t('lists.sectionUserSites'))}</h3>
-              <span class="badge">${userSites.length}</span>
+              <span class="badge">${shownSitesTotal}</span>
             </div>
           </button>
           <div class="lists-section-right">
+            <button class="btn-secondary btn-sm lists-new-group-btn" type="button" data-create-user-group="1">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="12" y1="5" x2="12" y2="19"></line>
+                <line x1="5" y1="12" x2="19" y2="12"></line>
+              </svg>
+              <span>${escapeHtml(t('lists.newGroupBtn'))}</span>
+            </button>
             ${
               allKindUserSites.length > 0
                 ? `<span class="lists-section-meta" data-section-meta="user">${escapeHtml(
@@ -4025,79 +5843,221 @@
       const userInner = document.createElement('div');
       userInner.className = 'lists-section-inner';
 
-      if (tagCounts.size > 0) {
-        const tagBar = document.createElement('div');
-        tagBar.className = 'site-tags-filter-bar';
-        let tagHtml = `<button type="button" class="tag-filter-pill${state.selectedSiteTag === null ? ' active' : ''}" data-filter-site-tag="">${escapeHtml(t('lists.tagAll'))}<span class="tag-filter-count">${allKindUserSites.length}</span></button>`;
-        tagCounts.forEach((cnt, tg) => {
-          const isAct = state.selectedSiteTag === tg;
-          tagHtml += `<button type="button" class="tag-filter-pill${isAct ? ' active' : ''}" data-filter-site-tag="${escapeHtml(tg)}">${escapeHtml(tg)}<span class="tag-filter-count">${cnt}</span></button>`;
-        });
-        tagBar.innerHTML = tagHtml;
-        userInner.appendChild(tagBar);
-      }
+      const userIconCls = kind === 'exclude' ? 'is-exclude' : 'is-user';
+      const userIconSvg = kind === 'exclude' ? SVG_BRAND.shield : SVG_BRAND.userSite;
 
-      const userWrap = document.createElement('div');
-      userWrap.className = 'sites-grid';
-      userWrap.dataset.userSitesGrid = '1';
-      if (userSites.length === 0) {
-        userWrap.innerHTML = `<div class="card empty-state">${escapeHtml(t('lists.emptyUserSites'))}</div>`;
-      } else {
-        const userIconCls = kind === 'exclude' ? 'is-exclude' : 'is-user';
-        const userIconSvg = kind === 'exclude' ? SVG_BRAND.shield : SVG_BRAND.userSite;
-        userSites.forEach((s) => {
-          const relCount = s.related_domains?.length || 0;
-          const expanded = state.expandedSites.has(s.id);
-          const displayLabel =
-            (s.label && s.label.trim()) ||
-            ((s.domain || '').split('.')[0]
-              ? s.domain.split('.')[0].charAt(0).toUpperCase() + s.domain.split('.')[0].slice(1)
-              : s.domain);
-          const tags = Array.isArray(s.tags) ? s.tags : [];
-          const noteText = (s.note || '').trim();
+      const buildStandaloneSiteCard = (s) => {
+        const relCount = s.related_domains?.length || 0;
+        const expanded = state.expandedSites.has(s.id);
+        const displayLabel = getSiteDisplayLabel(s);
+        const noteText = (s.note || '').trim();
+
+        const card = document.createElement('div');
+        card.className = `site-card${s.enabled ? '' : ' is-disabled'}${expanded ? ' is-expanded' : ''}`;
+        card.dataset.userSiteId = s.id;
+        card.innerHTML = `
+          <div class="site-card-top">
+            <div class="site-card-left${relCount > 0 ? ' is-clickable' : ''}"${relCount > 0 ? ` data-expand-site="${escapeHtml(s.id)}"` : ''}>
+              <div class="site-icon-box ${userIconCls}" aria-hidden="true">${userIconSvg}</div>
+              <div class="site-info">
+                <div class="site-title-row">
+                  <span class="site-title">${escapeHtml(displayLabel)}</span>
+                  ${relCount > 0 ? `<span class="badge badge-primary">${escapeHtml(t('lists.relatedCount', { count: relCount }))}</span>` : ''}
+                </div>
+                <div class="site-sub site-domain-code">${escapeHtml(s.domain)}</div>
+                ${noteText ? `<div class="site-note-text">${escapeHtml(noteText)}</div>` : ''}
+              </div>
+            </div>
+            <div class="site-card-controls">
+              ${
+                relCount > 0
+                  ? `<button class="btn-secondary btn-sm expand-btn${expanded ? ' is-open' : ''}" data-expand-site="${escapeHtml(s.id)}" type="button"><span data-site-expand-label="${escapeHtml(s.id)}">${escapeHtml(expanded ? t('lists.collapseDomains') : t('lists.expandDomains'))}</span>${CHEVRON_DOWN_SVG}</button>`
+                  : ''
+              }
+              <button class="btn-icon" data-edit-site="${escapeHtml(s.id)}" type="button" data-tooltip="${escapeHtml(t('lists.editSiteTooltip'))}">
+                ${EDIT_PEN_SVG}
+              </button>
+              <button class="btn-icon" data-user-site-menu="${escapeHtml(s.id)}" type="button" data-tooltip="${escapeHtml(t('lists.siteMenuTooltip'))}">
+                ${MORE_DOTS_SVG}
+              </button>
+              <label class="toggle-switch">
+                <input type="checkbox" data-toggle-site="${escapeHtml(s.id)}" ${s.enabled ? 'checked' : ''} ${userSectionEnabled ? '' : 'disabled'} />
+                <span class="toggle-slider"></span>
+              </label>
+              <button class="btn-icon danger" data-del-site="${escapeHtml(s.id)}" type="button" data-tooltip="${escapeHtml(t('lists.deleteSite'))}">
+                ${TRASH_SVG}
+              </button>
+            </div>
+          </div>
+          ${
+            relCount > 0
+              ? `<div class="card-drawer-collapse"><div class="card-drawer-inner"><div class="domains-drawer">${[s.domain, ...s.related_domains].map((d) => `<span class="domain-chip">${escapeHtml(d)}</span>`).join('')}</div></div></div>`
+              : ''
+          }
+        `;
+        return card;
+      };
+
+      if (groupedEntries.length > 0) {
+        const groupsGrid = document.createElement('div');
+        groupsGrid.className = 'sites-grid';
+        groupsGrid.dataset.userGroupsGrid = '1';
+
+        groupedEntries.forEach(({ group: g, allMembers, shownMembers, forceExpand }) => {
+          const colorKey = normalizeUserGroupColorKey(g.color);
+          const expanded = forceExpand || state.expandedUserGroups.has(g.id);
+          const activeMembersCount = allMembers.filter((s) => s.enabled).length;
+          const totalDomainsCount = allMembers.reduce(
+            (acc, s) => acc + 1 + (Array.isArray(s.related_domains) ? s.related_domains.length : 0),
+            0
+          );
+
+          let previewSub = '';
+          if (allMembers.length === 0) {
+            previewSub = t('lists.emptyUserGroupHint');
+          } else {
+            const labels = allMembers.slice(0, 4).map((s) => getSiteDisplayLabel(s));
+            const rest = allMembers.length - labels.length;
+            previewSub =
+              rest > 0
+                ? t('lists.groupPreviewMore', { items: labels.join(', '), count: rest })
+                : labels.join(', ');
+          }
+
+          const expandLabel = expanded
+            ? t('lists.collapseDomains')
+            : allMembers.length > 0
+            ? t('lists.expandUserGroupSites', { active: activeMembersCount, total: allMembers.length })
+            : t('lists.expandUserGroupEmpty');
+
+          const rowsHtml =
+            shownMembers.length > 0
+              ? shownMembers
+                  .map((s) => {
+                    const relCount = s.related_domains?.length || 0;
+                    const relOpen = state.expandedSites.has(s.id);
+                    const noteText = (s.note || '').trim();
+                    const muted = !userSectionEnabled || !g.enabled || !s.enabled;
+                    const toggleDisabled = !userSectionEnabled || !g.enabled;
+                    return `
+                      <div class="subgroup-row user-group-site-row${muted ? ' is-muted' : ''}" data-user-site-id="${escapeHtml(s.id)}">
+                        <div class="user-group-site-row-top">
+                          <div class="subgroup-left">
+                            <span class="subgroup-icon-box" aria-hidden="true">${userIconSvg}</span>
+                            <div class="subgroup-info">
+                              <div class="subgroup-name-row">
+                                <span class="subgroup-name">${escapeHtml(getSiteDisplayLabel(s))}</span>
+                                <span class="site-domain-code">${escapeHtml(s.domain)}</span>
+                                ${
+                                  relCount > 0
+                                    ? `<button type="button" class="user-site-rel-btn" data-toggle-site-rel="${escapeHtml(s.id)}" aria-expanded="${String(relOpen)}">${escapeHtml(t('lists.relatedCount', { count: relCount }))}</button>`
+                                    : ''
+                                }
+                              </div>
+                              ${noteText ? `<div class="site-note-text">${escapeHtml(noteText)}</div>` : ''}
+                            </div>
+                          </div>
+                          <div class="user-group-site-controls">
+                            <button class="site-row-icon-btn" data-edit-site="${escapeHtml(s.id)}" type="button" data-tooltip="${escapeHtml(t('lists.editSiteTooltip'))}">
+                              ${EDIT_PEN_SVG}
+                            </button>
+                            <label class="toggle-switch">
+                              <input type="checkbox" data-toggle-site="${escapeHtml(s.id)}" ${s.enabled ? 'checked' : ''} ${toggleDisabled ? 'disabled' : ''} />
+                              <span class="toggle-slider"></span>
+                            </label>
+                            <button class="site-row-icon-btn danger" data-del-site="${escapeHtml(s.id)}" type="button" data-tooltip="${escapeHtml(t('lists.deleteSite'))}">
+                              ${TRASH_SVG}
+                            </button>
+                          </div>
+                        </div>
+                        ${
+                          relCount > 0
+                            ? `<div class="user-site-rel-tray${relOpen ? '' : ' hidden'}">${[s.domain, ...s.related_domains].map((d) => `<span class="domain-chip">${escapeHtml(d)}</span>`).join('')}</div>`
+                            : ''
+                        }
+                      </div>
+                    `;
+                  })
+                  .join('')
+              : `<div class="user-group-empty-drawer">${escapeHtml(t('lists.emptyUserGroupDrawer'))}</div>`;
+
+          const quickAddHtml = !q
+            ? `<div class="user-group-quick-add">
+                 <input type="text" class="text-input flex-grow user-group-quick-add-input" data-quick-add-group="${escapeHtml(g.id)}" placeholder="${escapeHtml(t('lists.quickAddGroupPlaceholder'))}" autocomplete="off" spellcheck="false" />
+                 <button type="button" class="btn-secondary btn-sm user-group-quick-add-btn" data-quick-add-submit="${escapeHtml(g.id)}">${escapeHtml(t('lists.addBtn'))}</button>
+               </div>`
+            : '';
 
           const card = document.createElement('div');
-          card.className = `site-card${s.enabled ? '' : ' is-disabled'}${expanded ? ' is-expanded' : ''}`;
-          card.dataset.userSiteId = s.id;
+          card.className = `site-card user-group-card ugrp-color-${colorKey}${g.enabled ? '' : ' is-disabled'}${expanded ? ' is-expanded' : ''}`;
+          card.dataset.userGroupCard = g.id;
           card.innerHTML = `
             <div class="site-card-top">
-              <div class="site-card-left${relCount > 0 ? ' is-clickable' : ''}"${relCount > 0 ? ` data-expand-site="${escapeHtml(s.id)}"` : ''}>
-                <div class="site-icon-box ${userIconCls}" aria-hidden="true">${userIconSvg}</div>
+              <div class="site-card-left is-clickable" data-expand-user-group="${escapeHtml(g.id)}">
+                <div class="site-icon-box ugrp-color-${colorKey}" aria-hidden="true">${getUserGroupIconSvg(g.icon_key)}</div>
                 <div class="site-info">
                   <div class="site-title-row">
-                    <span class="site-title">${escapeHtml(displayLabel)}</span>
-                    ${relCount > 0 ? `<span class="badge badge-primary">${escapeHtml(t('lists.relatedCount', { count: relCount }))}</span>` : ''}
-                    ${tags.map((tg) => `<span class="site-tag-pill">${escapeHtml(tg)}</span>`).join('')}
+                    <span class="site-title">${escapeHtml(g.name)}</span>
+                    <span class="badge" data-user-group-count-badge="${escapeHtml(g.id)}">${escapeHtml(t('lists.sitesCount', { count: allMembers.length }))}</span>
+                    ${
+                      totalDomainsCount > allMembers.length
+                        ? `<span class="badge">${escapeHtml(t('lists.domainsCount', { count: totalDomainsCount }))}</span>`
+                        : ''
+                    }
                   </div>
-                  <div class="site-sub site-domain-code">${escapeHtml(s.domain)}</div>
-                  ${noteText ? `<div class="site-note-text">${escapeHtml(noteText)}</div>` : ''}
+                  <div class="site-sub">${escapeHtml(previewSub)}</div>
                 </div>
               </div>
               <div class="site-card-controls">
-                ${
-                  relCount > 0
-                    ? `<button class="btn-secondary btn-sm expand-btn${expanded ? ' is-open' : ''}" data-expand-site="${escapeHtml(s.id)}" type="button"><span data-site-expand-label="${escapeHtml(s.id)}">${escapeHtml(expanded ? t('lists.collapseDomains') : t('lists.expandDomains'))}</span>${CHEVRON_DOWN_SVG}</button>`
-                    : ''
-                }
+                <button class="btn-secondary btn-sm expand-btn${expanded ? ' is-open' : ''}" data-expand-user-group="${escapeHtml(g.id)}" type="button"><span data-user-group-expand-label="${escapeHtml(g.id)}">${escapeHtml(expandLabel)}</span>${CHEVRON_DOWN_SVG}</button>
+                <button class="btn-icon" data-user-group-menu="${escapeHtml(g.id)}" type="button" data-tooltip="${escapeHtml(t('lists.groupMenuTooltip'))}">
+                  ${MORE_DOTS_SVG}
+                </button>
                 <label class="toggle-switch">
-                  <input type="checkbox" data-toggle-site="${escapeHtml(s.id)}" ${s.enabled ? 'checked' : ''} ${userSectionEnabled ? '' : 'disabled'} />
+                  <input type="checkbox" data-toggle-user-group="${escapeHtml(g.id)}" ${g.enabled ? 'checked' : ''} ${userSectionEnabled ? '' : 'disabled'} />
                   <span class="toggle-slider"></span>
                 </label>
-                <button class="btn-icon danger" data-del-site="${escapeHtml(s.id)}" type="button" data-tooltip="${escapeHtml(t('lists.deleteSite'))}">
-                  ${TRASH_SVG}
-                </button>
               </div>
             </div>
-            ${
-              relCount > 0
-                ? `<div class="card-drawer-collapse"><div class="card-drawer-inner"><div class="domains-drawer">${[s.domain, ...s.related_domains].map((d) => `<span class="domain-chip">${escapeHtml(d)}</span>`).join('')}</div></div></div>`
-                : ''
-            }
+            <div class="card-drawer-collapse"><div class="card-drawer-inner"><div class="subgroups-drawer">${rowsHtml}${quickAddHtml}</div></div></div>
           `;
-          userWrap.appendChild(card);
+          groupsGrid.appendChild(card);
         });
+
+        userInner.appendChild(groupsGrid);
       }
-      userInner.appendChild(userWrap);
+
+      if (allKindUserGroups.length > 0) {
+        if (visibleUngroupedSites.length > 0) {
+          const ungroupedWrap = document.createElement('div');
+          ungroupedWrap.className = 'user-sites-ungrouped-wrap';
+          ungroupedWrap.innerHTML = `
+            <div class="user-sites-ungrouped-head">
+              <div class="user-sites-ungrouped-head-left">
+                <span>${escapeHtml(t('lists.ungroupedHeading'))}</span>
+                <span class="badge">${visibleUngroupedSites.length}</span>
+              </div>
+            </div>
+          `;
+          const ungroupedGrid = document.createElement('div');
+          ungroupedGrid.className = 'sites-grid';
+          ungroupedGrid.dataset.userSitesGrid = '1';
+          visibleUngroupedSites.forEach((s) => ungroupedGrid.appendChild(buildStandaloneSiteCard(s)));
+          ungroupedWrap.appendChild(ungroupedGrid);
+          userInner.appendChild(ungroupedWrap);
+        }
+      } else {
+        const userWrap = document.createElement('div');
+        userWrap.className = 'sites-grid';
+        userWrap.dataset.userSitesGrid = '1';
+        if (visibleUngroupedSites.length === 0) {
+          userWrap.innerHTML = `<div class="card empty-state">${escapeHtml(t('lists.emptyUserSites'))}</div>`;
+        } else {
+          visibleUngroupedSites.forEach((s) => userWrap.appendChild(buildStandaloneSiteCard(s)));
+        }
+        userInner.appendChild(userWrap);
+      }
+
       userBody.appendChild(userInner);
       userSection.appendChild(userBody);
       body.appendChild(userSection);
@@ -4208,82 +6168,145 @@
       body.appendChild(grpSection);
     }
 
-    if (shouldFlip && firstCardSnapshots.size > 0) {
-      const FLIP_EASE = 'cubic-bezier(0.23, 1, 0.32, 1)';
-      const ENTER_STAGGER_MS = [0, 20, 40, 60, 80, 100];
-      const trackAnim = (anim) => {
+    if (shouldFlip && (firstGroupRects.size > 0 || firstSiteRects.size > 0)) {
+      const FLIP_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+      const FLIP_DURATION = 265;
+      const focusId = options.flipFocusId || null;
+      const userSecEl = body.querySelector('[data-list-section$=":user"]');
+      let pendingAnims = 0;
+
+      const finishFlipGuard = () => {
+        pendingAnims -= 1;
+        if (pendingAnims <= 0 && userSecEl) {
+          userSecEl.classList.remove('is-flipping');
+        }
+      };
+
+      const trackAnim = (anim, onClean = null) => {
         if (!anim) return;
+        if (pendingAnims === 0 && userSecEl) {
+          userSecEl.classList.add('is-flipping');
+        }
+        pendingAnims += 1;
         activeSiteFlipAnims.add(anim);
-        const done = () => activeSiteFlipAnims.delete(anim);
+        const done = () => {
+          activeSiteFlipAnims.delete(anim);
+          if (onClean) onClean();
+          finishFlipGuard();
+        };
         anim.onfinish = done;
         anim.oncancel = done;
       };
 
-      const nextGrid = body.querySelector('[data-user-sites-grid]');
-      if (nextGrid) {
-        const nextCards = Array.from(nextGrid.querySelectorAll('.site-card[data-user-site-id]'));
-        const nextIds = new Set(nextCards.map((c) => c.dataset.userSiteId));
-
-        firstCardSnapshots.forEach((snap, id) => {
-          if (nextIds.has(id)) return;
-          const ghost = snap.clone;
-          ghost.classList.add('site-card-flip-ghost');
-          ghost.removeAttribute('data-user-site-id');
-          ghost.style.left = `${Math.round(snap.relLeft)}px`;
-          ghost.style.top = `${Math.round(snap.relTop)}px`;
-          ghost.style.width = `${Math.round(snap.width)}px`;
-          ghost.style.height = `${Math.round(snap.height)}px`;
-          nextGrid.appendChild(ghost);
-          if (typeof ghost.animate === 'function') {
-            const anim = ghost.animate(
-              [
-                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
-                { opacity: 0, transform: 'translate3d(0, 0, 0) scale(0.95)' },
-              ],
-              { duration: 150, easing: FLIP_EASE, fill: 'forwards' }
-            );
-            anim.onfinish = () => ghost.remove();
-            anim.oncancel = () => ghost.remove();
-            activeSiteFlipAnims.add(anim);
-          } else {
-            ghost.remove();
-          }
-        });
-
-        let enterIdx = 0;
-        nextCards.forEach((card) => {
-          if (typeof card.animate !== 'function') return;
-          const id = card.dataset.userSiteId;
-          const first = firstCardSnapshots.get(id);
-          const lastRect = card.getBoundingClientRect();
-          if (first) {
-            const dx = first.rect.left - lastRect.left;
-            const dy = first.rect.top - lastRect.top;
-            if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
-              trackAnim(
-                card.animate(
-                  [
-                    { transform: `translate3d(${dx}px, ${dy}px, 0)` },
-                    { transform: 'translate3d(0, 0, 0)' },
-                  ],
-                  { duration: 245, easing: FLIP_EASE }
-                )
-              );
-            }
-          } else {
-            const delay = ENTER_STAGGER_MS[Math.min(enterIdx, ENTER_STAGGER_MS.length - 1)];
-            enterIdx += 1;
+      const groupDeltas = new Map();
+      body.querySelectorAll('.site-card[data-user-group-card]').forEach((card) => {
+        if (typeof card.animate !== 'function') return;
+        const gid = card.dataset.userGroupCard;
+        const first = firstGroupRects.get(gid);
+        const last = card.getBoundingClientRect();
+        if (first) {
+          const dx = first.left - last.left;
+          const dy = first.top - last.top;
+          groupDeltas.set(gid, { dx, dy });
+          if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
+            const elevated = gid === focusId;
+            if (elevated) card.classList.add('is-flip-elevated');
             trackAnim(
               card.animate(
                 [
-                  { opacity: 0, transform: 'translate3d(0, 7px, 0) scale(0.975)' },
-                  { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+                  { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+                  { transform: 'translate3d(0, 0, 0)' },
                 ],
-                { duration: 190, delay, easing: FLIP_EASE, fill: 'backwards' }
+                { duration: FLIP_DURATION, easing: FLIP_EASE }
+              ),
+              elevated ? () => card.classList.remove('is-flip-elevated') : null
+            );
+          }
+        } else {
+          trackAnim(
+            card.animate(
+              [
+                { opacity: 0, transform: 'translate3d(0, -6px, 0) scale(0.985)' },
+                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+              ],
+              { duration: 200, easing: FLIP_EASE, fill: 'backwards' }
+            )
+          );
+        }
+      });
+
+      body.querySelectorAll('[data-user-site-id]').forEach((el) => {
+        if (typeof el.animate !== 'function') return;
+        if (el.closest('.user-group-card:not(.is-expanded)')) return;
+        const sid = el.dataset.userSiteId;
+        const first = firstSiteRects.get(sid);
+        const parentGroupCard = el.closest('.user-group-card[data-user-group-card]');
+        const parentDelta = parentGroupCard
+          ? groupDeltas.get(parentGroupCard.dataset.userGroupCard) || { dx: 0, dy: 0 }
+          : { dx: 0, dy: 0 };
+
+        if (first) {
+          const last = el.getBoundingClientRect();
+          const dx = first.left - last.left - parentDelta.dx;
+          const dy = first.top - last.top - parentDelta.dy;
+          if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
+            const elevated = sid === focusId;
+            if (elevated) {
+              el.classList.add('is-flip-elevated');
+              parentGroupCard?.classList.add('is-flip-elevated');
+            }
+            trackAnim(
+              el.animate(
+                [
+                  { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+                  { transform: 'translate3d(0, 0, 0)' },
+                ],
+                { duration: FLIP_DURATION, easing: FLIP_EASE }
+              ),
+              elevated
+                ? () => {
+                    el.classList.remove('is-flip-elevated');
+                    parentGroupCard?.classList.remove('is-flip-elevated');
+                  }
+                : null
+            );
+          }
+        } else if (sid === focusId) {
+          trackAnim(
+            el.animate(
+              [
+                { opacity: 0, transform: 'translate3d(0, 6px, 0) scale(0.98)' },
+                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+              ],
+              { duration: 200, easing: FLIP_EASE, fill: 'backwards' }
+            )
+          );
+        }
+      });
+
+      const nextUngroupedHead = body.querySelector('.user-sites-ungrouped-head');
+      if (nextUngroupedHead && typeof nextUngroupedHead.animate === 'function') {
+        if (prevUngroupedHeadTop !== null) {
+          const dy = prevUngroupedHeadTop - nextUngroupedHead.getBoundingClientRect().top;
+          if (Math.abs(dy) >= 1) {
+            trackAnim(
+              nextUngroupedHead.animate(
+                [
+                  { transform: `translate3d(0, ${dy}px, 0)` },
+                  { transform: 'translate3d(0, 0, 0)' },
+                ],
+                { duration: FLIP_DURATION, easing: FLIP_EASE }
               )
             );
           }
-        });
+        } else {
+          trackAnim(
+            nextUngroupedHead.animate([{ opacity: 0 }, { opacity: 1 }], {
+              duration: 180,
+              easing: FLIP_EASE,
+            })
+          );
+        }
       }
 
       const nextGrpSec = body.querySelector('[data-list-section$=":groups"]');
@@ -4296,7 +6319,7 @@
                 { transform: `translate3d(0, ${dy}px, 0)` },
                 { transform: 'translate3d(0, 0, 0)' },
               ],
-              { duration: 245, easing: FLIP_EASE }
+              { duration: FLIP_DURATION, easing: FLIP_EASE }
             )
           );
         }
@@ -4989,7 +7012,7 @@
       );
     }
 
-    ['row-appearance-lang', 'row-appearance-theme', 'row-appearance-mode', 'row-appearance-hc'].forEach(
+    ['row-appearance-lang', 'row-appearance-theme', 'row-appearance-mode', 'row-appearance-hc', 'row-appearance-rm'].forEach(
       (rowId) => {
         const row = document.getElementById(rowId);
         if (!row) return;
@@ -5012,6 +7035,9 @@
 
     const setHc = document.getElementById('set-high-contrast');
     if (setHc) setHc.checked = Boolean(state.config.high_contrast);
+
+    const setRm = document.getElementById('set-reduce-motion');
+    if (setRm) setRm.checked = Boolean(state.config.reduce_motion);
 
     registerDropdown(
       'dd-theme-preset',
@@ -5164,15 +7190,60 @@
     }
   }
 
+  function releaseInactiveTabDom(tab) {
+    if (!tab || tab === 'home') return;
+    if (tab === 'lists') {
+      const el = document.getElementById('lists-dynamic-body');
+      if (el) el.innerHTML = '';
+    } else if (tab === 'strategies') {
+      const el = document.getElementById('strategies-list');
+      if (el) el.innerHTML = '';
+    } else if (tab === 'adblock') {
+      ['adblock-groups-list', 'adblock-user-rules-body', 'adblock-sources-list'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = '';
+      });
+    } else if (tab === 'sources') {
+      const el = document.getElementById('sources-list');
+      if (el) el.innerHTML = '';
+      state.sourcePreviewCache.clear();
+    } else if (tab === 'diagnostics') {
+      ['diag-recent-domains', 'diag-logs-box'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = '';
+      });
+      state.recentDomains = [];
+      state.logs = [];
+      state.lastRecentSig = null;
+      state.lastLogsSig = null;
+    }
+  }
+
+  function renderActiveTab(options = {}) {
+    const tab = state.activeTab || 'home';
+    if (tab === 'home') {
+      renderHomeTab();
+    } else if (tab === 'strategies') {
+      renderStrategiesTab();
+    } else if (tab === 'lists') {
+      renderListsTab();
+    } else if (tab === 'adblock') {
+      renderAdblockTab();
+    } else if (tab === 'sources') {
+      renderSourcesTab();
+    } else if (tab === 'diagnostics') {
+      renderDiagnosticsTab(Boolean(options.diagForce));
+    }
+  }
+
   function renderAll() {
-    renderHomeTab();
-    renderStrategiesTab();
-    renderListsTab();
-    renderAdblockTab();
-    renderSourcesTab();
-    renderDiagnosticsTab(true);
-    renderHelpTab();
-    renderSettingsModal();
+    renderActiveTab({ diagForce: true });
+    if (isModalVisible('modal-help')) {
+      renderHelpTab();
+    }
+    if (isModalVisible('modal-settings')) {
+      renderSettingsModal();
+    }
     if (state.welcomeOpen) {
       syncWelcomeUiState();
     }
@@ -5192,6 +7263,33 @@
       icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"></path><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"></path><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"></path></svg>',
       actions: [{ key: 'strategies', labelKey: 'help.actionStrategies' }],
     },
+    'telegram-issue': {
+      cat: 'services',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>',
+      actions: [{ key: 'home', labelKey: 'help.actionHome' }],
+    },
+    'games-voice': {
+      cat: 'services',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="12" x2="10" y2="12"></line><line x1="8" y1="10" x2="8" y2="14"></line><line x1="15" y1="13" x2="15.01" y2="13"></line><line x1="18" y1="11" x2="18.01" y2="11"></line><rect x="2" y="6" width="20" height="12" rx="4"></rect></svg>',
+      actions: [
+        { key: 'home', labelKey: 'help.actionHome' },
+        { key: 'settings-network', labelKey: 'help.actionNetworkSettings' },
+        { key: 'lists-ip', labelKey: 'help.actionListsIp' },
+      ],
+    },
+    'cloudflare-issue': {
+      cat: 'services',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path></svg>',
+      actions: [
+        { key: 'strategies', labelKey: 'help.actionStrategies' },
+        { key: 'lists-include', labelKey: 'help.actionLists' },
+      ],
+    },
+    'adblock-usage': {
+      cat: 'services',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><line x1="8" y1="8" x2="16" y2="16"></line></svg>',
+      actions: [{ key: 'adblock', labelKey: 'help.actionAdblock' }],
+    },
     'mobile-tethering': {
       cat: 'network',
       icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="2" ry="2"></rect><line x1="12" y1="17.5" x2="12.01" y2="17.5"></line></svg>',
@@ -5207,10 +7305,43 @@
       icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>',
       actions: [{ key: 'lists-exclude', labelKey: 'help.actionExclusions' }],
     },
-    'telegram-issue': {
-      cat: 'services',
-      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>',
+    'filter-modes': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line></svg>',
       actions: [{ key: 'home', labelKey: 'help.actionHome' }],
+    },
+    'autopick-when': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
+      actions: [{ key: 'strategies', labelKey: 'help.actionStrategies' }],
+    },
+    'groups-and-sources': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>',
+      actions: [
+        { key: 'lists-include', labelKey: 'help.actionLists' },
+        { key: 'sources', labelKey: 'help.actionSources' },
+      ],
+    },
+    'dns-and-quic': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"></rect><rect x="2" y="14" width="20" height="7" rx="2"></rect><line x1="6" y1="6.5" x2="6.01" y2="6.5"></line><line x1="6" y1="17.5" x2="6.01" y2="17.5"></line></svg>',
+      actions: [{ key: 'settings-network', labelKey: 'help.actionNetworkSettings' }],
+    },
+    'find-domain-activity': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>',
+      actions: [{ key: 'diagnostics', labelKey: 'help.actionDiagnostics' }],
+    },
+    'background-autostart': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path><line x1="12" y1="2" x2="12" y2="12"></line></svg>',
+      actions: [{ key: 'settings-startup', labelKey: 'help.actionStartupSettings' }],
+    },
+    'profile-transfer': {
+      cat: 'network',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>',
+      actions: [{ key: 'settings-data', labelKey: 'help.actionDataSettings' }],
     },
     'start-error-conflicts': {
       cat: 'issues',
@@ -5220,9 +7351,111 @@
     'vpn-compatibility': {
       cat: 'issues',
       icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>',
+      actions: [{ key: 'settings-startup', labelKey: 'help.actionStartupSettings' }],
+    },
+    'antivirus-warning': {
+      cat: 'issues',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>',
+      actions: [{ key: 'diagnostics', labelKey: 'help.actionDiagnostics' }],
+    },
+    'hosts-warning': {
+      cat: 'issues',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="12" x2="12" y2="15"></line><line x1="12" y1="18" x2="12.01" y2="18"></line></svg>',
+      actions: [{ key: 'diagnostics', labelKey: 'help.actionDiagnostics' }],
+    },
+    'no-internet-recovery': {
+      cat: 'issues',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>',
+      actions: [
+        { key: 'diagnostics', labelKey: 'help.actionDiagnostics' },
+        { key: 'home', labelKey: 'help.actionHome' },
+      ],
+    },
+    'vpn-speed-privacy': {
+      cat: 'issues',
+      icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>',
       actions: [],
     },
   };
+
+  function normalizeHelpSearchText(text) {
+    return String(text || '')
+      .toLowerCase()
+      .replace(/ё/g, 'е');
+  }
+
+  function parseHelpSearchTerms(query) {
+    const norm = normalizeHelpSearchText(query).trim();
+    if (!norm) return [];
+    const seen = new Set();
+    const out = [];
+    norm.split(/\s+/).forEach((part) => {
+      if (part && !seen.has(part)) {
+        seen.add(part);
+        out.push(part);
+      }
+    });
+    return out;
+  }
+
+  function matchHelpItem(item, terms) {
+    if (!terms.length) {
+      return { matched: true, matchedInHeader: true, matchedInSteps: false };
+    }
+    const headerNorm = normalizeHelpSearchText(`${item.question || ''} ${item.summary || ''}`);
+    const stepsNorm = normalizeHelpSearchText((item.steps || []).join(' '));
+    const keywordsNorm = normalizeHelpSearchText(item.keywords || '');
+    const fullNorm = `${headerNorm} ${stepsNorm} ${keywordsNorm}`;
+    const matched = terms.every((term) => fullNorm.includes(term));
+    if (!matched) {
+      return { matched: false, matchedInHeader: false, matchedInSteps: false };
+    }
+    const matchedInHeader = terms.some((term) => headerNorm.includes(term));
+    const matchedInSteps = terms.some((term) => stepsNorm.includes(term));
+    return { matched: true, matchedInHeader, matchedInSteps };
+  }
+
+  function highlightHelpText(rawText, terms) {
+    const str = String(rawText || '');
+    if (!terms || !terms.length || !str) return escapeHtml(str);
+    const pattern = terms
+      .slice()
+      .sort((a, b) => b.length - a.length)
+      .map((term) =>
+        term
+          .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          .replace(/е/g, '[её]')
+      )
+      .join('|');
+    if (!pattern) return escapeHtml(str);
+    const re = new RegExp(pattern, 'gi');
+    let result = '';
+    let lastIdx = 0;
+    let match;
+    while ((match = re.exec(str)) !== null) {
+      if (match[0].length === 0) {
+        re.lastIndex += 1;
+        continue;
+      }
+      if (match.index > lastIdx) {
+        result += escapeHtml(str.slice(lastIdx, match.index));
+      }
+      result += `<mark class="help-search-mark">${escapeHtml(match[0])}</mark>`;
+      lastIdx = match.index + match[0].length;
+    }
+    if (lastIdx < str.length) {
+      result += escapeHtml(str.slice(lastIdx));
+    }
+    return result;
+  }
+
+  function updateHelpSearchClearVisibility() {
+    const input = document.getElementById('input-help-search');
+    const clearBtn = document.getElementById('btn-clear-help-search');
+    if (input && clearBtn) {
+      clearBtn.classList.toggle('hidden', input.value.length === 0);
+    }
+  }
 
   const HELP_DEFAULT_ICON =
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>';
@@ -5242,6 +7475,8 @@
       isModalVisible('modal-confirm') ||
       isModalVisible('modal-app-update') ||
       isModalVisible('modal-site-meta') ||
+      isModalVisible('modal-user-group') ||
+      isModalVisible('modal-delete-group') ||
       isModalVisible('modal-probe-picker')
     ) {
       return;
@@ -5249,6 +7484,11 @@
     if (isModalVisible('modal-settings')) {
       closeModal('modal-settings');
     }
+    const helpSearchInput = document.getElementById('input-help-search');
+    if (helpSearchInput && helpSearchInput.value !== state.helpSearch) {
+      helpSearchInput.value = state.helpSearch;
+    }
+    updateHelpSearchClearVisibility();
     renderHelpTab();
     openModal('modal-help');
   }
@@ -5268,9 +7508,22 @@
     const help = getLocalizedHelpData();
     const allItems = help.items || [];
     const activeCat = state.helpCategory || 'all';
+    const rawQuery = (state.helpSearch || '').trim();
+    const terms = parseHelpSearchTerms(rawQuery);
+    const hasSearch = terms.length > 0;
 
-    const catCounts = { all: allItems.length, services: 0, network: 0, issues: 0 };
+    const matchById = new Map();
+    const searchMatchedItems = [];
     allItems.forEach((item) => {
+      const m = matchHelpItem(item, terms);
+      if (m.matched) {
+        matchById.set(item.id, m);
+        searchMatchedItems.push(item);
+      }
+    });
+
+    const catCounts = { all: searchMatchedItems.length, services: 0, network: 0, issues: 0 };
+    searchMatchedItems.forEach((item) => {
       const cat = (HELP_ITEM_META[item.id] || { cat: 'issues' }).cat;
       if (Object.prototype.hasOwnProperty.call(catCounts, cat)) {
         catCounts[cat] += 1;
@@ -5308,22 +7561,50 @@
       });
     }
 
-    const items = allItems.filter((item) => {
+    const items = searchMatchedItems.filter((item) => {
       const meta = HELP_ITEM_META[item.id] || { cat: 'issues' };
       return activeCat === 'all' || meta.cat === activeCat;
     });
 
     listWrap.innerHTML = '';
 
+    if (items.length === 0 && hasSearch) {
+      const hasOtherCatMatches = activeCat !== 'all' && searchMatchedItems.length > 0;
+      const msg = hasOtherCatMatches
+        ? t('help.emptySearchCategory', { query: rawQuery })
+        : t('help.emptySearch', { query: rawQuery });
+      const showAllBtnHtml = hasOtherCatMatches
+        ? `<button type="button" class="btn-primary btn-sm" data-help-show-all="1">${escapeHtml(
+            t('help.showAllCategories', { count: searchMatchedItems.length })
+          )}</button>`
+        : '';
+      listWrap.innerHTML = `
+        <div class="help-empty-state">
+          <div>${escapeHtml(msg)}</div>
+          <div class="help-empty-actions">
+            ${showAllBtnHtml}
+            <button type="button" class="btn-secondary btn-sm" data-help-reset-search="1">${escapeHtml(t('help.resetSearch'))}</button>
+          </div>
+        </div>
+      `;
+      if (options.resetScroll) {
+        const modalBody = document.getElementById('help-modal-body');
+        if (modalBody) modalBody.scrollTop = 0;
+      }
+      return;
+    }
+
     items.forEach((item) => {
       const meta = HELP_ITEM_META[item.id] || { cat: 'issues', icon: HELP_DEFAULT_ICON, actions: [] };
-      const isOpen = state.helpOpenIds.has(item.id);
+      const matchInfo = matchById.get(item.id) || { matchedInHeader: true, matchedInSteps: false };
+      const autoExpandForStepMatch = hasSearch && matchInfo.matchedInSteps && !matchInfo.matchedInHeader;
+      const isOpen = state.helpOpenIds.has(item.id) || autoExpandForStepMatch;
       const card = document.createElement('div');
       card.className = `help-faq-item${isOpen ? ' is-open' : ''}`;
       card.dataset.helpId = item.id;
 
       const stepsHtml = (item.steps || [])
-        .map((step) => `<li><span>${escapeHtml(step)}</span></li>`)
+        .map((step) => `<li><span>${highlightHelpText(step, terms)}</span></li>`)
         .join('');
 
       const actionsHtml =
@@ -5341,8 +7622,8 @@
           <div class="help-faq-trigger-left">
             <span class="help-faq-icon" aria-hidden="true">${meta.icon || HELP_DEFAULT_ICON}</span>
             <div class="help-faq-head-text">
-              <span class="help-faq-question">${escapeHtml(item.question)}</span>
-              <span class="help-faq-summary">${escapeHtml(item.summary)}</span>
+              <span class="help-faq-question">${highlightHelpText(item.question, terms)}</span>
+              <span class="help-faq-summary">${highlightHelpText(item.summary, terms)}</span>
             </div>
           </div>
           ${CHEVRON_DOWN_SVG}
@@ -5450,75 +7731,89 @@
     if (!tab) return;
     closeAllDropdowns();
     hideContextMenu();
+    const prevTab = state.activeTab;
     state.activeTab = tab;
+    if (invoke) {
+      invoke('set_last_active_tab_cmd', { tab }).catch(() => {});
+    }
     document.querySelectorAll('#main-nav .nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
+    if (prevTab && prevTab !== tab) {
+      releaseInactiveTabDom(prevTab);
+    }
     if (tab === 'home') {
+      renderHomeTab();
       snapshotGridFlip(document.getElementById('services-grid'));
+    } else if (tab === 'strategies') {
+      renderStrategiesTab();
     } else if (tab === 'lists') {
+      renderListsTab();
       checkClipboardForSiteSuggestion();
     } else if (tab === 'adblock') {
       renderAdblockTab();
+    } else if (tab === 'sources') {
+      renderSourcesTab();
     } else if (tab === 'diagnostics') {
-      renderDiagnosticsTab(false);
+      renderDiagnosticsTab(true);
       snapshotGridFlip(document.getElementById('diag-checks-grid'));
       snapshotGridFlip(document.getElementById('diag-issues-grid'));
       await refreshDiagnostics(false);
     }
   }
 
-  async function refreshActiveStrategyPing() {
-    if (!invoke || !state.config || state.stratPingRefreshing || state.benchmarkRunning) return;
-    if (!state.snapshot?.running) {
-      showToast(t('strategies.refreshPingNeedBypass'), 'info');
+  async function testSingleStrategy(strategyId) {
+    if (!invoke || !state.config || !strategyId) return;
+    if (state.testingStrategyId || state.benchmarkRunning || state.driverInstalling) return;
+    if (!state.driverStatus?.installed) {
+      showToast(t('home.statusDriverMissing'), 'info');
       return;
     }
 
-    state.stratPingRefreshing = true;
+    const isActive = strategyId === state.config.active_strategy_id;
+    state.testingStrategyId = strategyId;
     renderStrategiesTab();
+
     try {
-      const results = await invoke('probe_services_cmd');
-      if (Array.isArray(results) && results.length > 0) {
-        state.serviceProbes.clear();
-        results.forEach((r) => state.serviceProbes.set(r.id, r));
-        renderServiceProbes();
-
-        const total = results.length;
-        const reachable = results.filter((r) => r.reachable).length;
-        const score = Math.round((reachable * 100) / total);
-        const lats = results
-          .filter((r) => r.reachable)
-          .map((r) => r.tcp_rtt_ms ?? r.latency_ms)
-          .filter((v) => typeof v === 'number' && v > 0);
-        const avgMs = lats.length > 0
-          ? Math.round(lats.reduce((a, b) => a + b, 0) / lats.length)
-          : null;
-
-        const activeStrat = state.config.strategies.find(
-          (s) => s.id === state.config.active_strategy_id
-        );
-        if (activeStrat) {
-          activeStrat.last_score = score;
-          activeStrat.last_latency_ms = avgMs;
-          await saveCurrentConfig();
+      const result = await invoke('test_single_strategy_cmd', { strategyId });
+      if (result) {
+        const strat = state.config.strategies.find((s) => s.id === result.strategy_id);
+        if (strat) {
+          strat.last_score = result.score;
+          strat.last_latency_ms = result.avg_latency_ms ?? null;
         }
+        if (isActive && Array.isArray(result.probes) && result.probes.length > 0) {
+          state.serviceProbes.clear();
+          result.probes.forEach((r) => state.serviceProbes.set(r.id, r));
+          renderServiceProbes();
+        }
+        const name = getStrategyName(result.strategy_id, result.strategy_name);
         showToast(
-          avgMs
-            ? t('strategies.refreshPingDone', { score, ms: avgMs })
-            : t('strategies.refreshPingDoneNoMs', { score }),
-          score >= 70 ? 'success' : 'info'
+          result.avg_latency_ms
+            ? t('strategies.quickTestDone', {
+                name,
+                score: result.score,
+                ms: result.avg_latency_ms,
+              })
+            : t('strategies.quickTestDoneNoMs', {
+                name,
+                score: result.score,
+              }),
+          result.score >= 70 ? 'success' : 'info'
         );
       }
     } catch (err) {
       showToast(formatUserError(err), 'error');
     } finally {
-      state.stratPingRefreshing = false;
-      renderStrategiesTab();
+      const testedId = state.testingStrategyId;
+      state.testingStrategyId = null;
+      renderStrategiesTab({ flip: true, flipFocusId: testedId });
       renderHomeTab();
     }
   }
 
   function prefersReducedMotion() {
+    if (window.ThemeManager?.getReduceMotion?.()) return true;
+    if (state.config?.reduce_motion) return true;
     return Boolean(
       typeof window !== 'undefined' &&
         window.matchMedia &&
@@ -6082,6 +8377,7 @@
       state.benchmarkRunning ||
       state.driverInstalling ||
       state.powerToggling ||
+      state.testingStrategyId ||
       !state.driverStatus?.installed
     ) {
       return;
@@ -6110,6 +8406,7 @@
     } finally {
       state.powerToggling = false;
       renderHomeTab();
+      updateSpotlightRunningState();
     }
   }
 
@@ -6238,6 +8535,7 @@
     } finally {
       state.benchmarkRunning = false;
       state.benchmarkProgressPct = 0;
+      state.benchmarkCurrentStrategyId = null;
       ['home-benchmark-bar', 'strat-benchmark-bar'].forEach((id) => {
         document.getElementById(id)?.classList.add('hidden');
       });
@@ -6281,28 +8579,93 @@
     }
   }
 
+  function updateHomeLiveCounters() {
+    if (!state.config || state.activeTab !== 'home') return;
+    const snap = state.snapshot || {
+      running: false,
+      uptime_secs: 0,
+      packets_desynced: 0,
+      active_include_domains: 0,
+    };
+    renderOdometerValue(document.getElementById('stat-desynced'), String(snap.packets_desynced || 0));
+    if (snap.running) {
+      renderOdometerValue(
+        document.getElementById('stat-domains'),
+        String(snap.active_include_domains || 0)
+      );
+    }
+    const uptimeEl = document.getElementById('stat-uptime');
+    if (uptimeEl) {
+      const nextUptime = formatUptime(snap.uptime_secs);
+      if (uptimeEl.textContent !== nextUptime) {
+        uptimeEl.textContent = nextUptime;
+      }
+    }
+    const tgStatusEl = document.getElementById('home-tg-proxy-status');
+    if (tgStatusEl && state.tgProxy) {
+      const tgText = state.tgProxy.running
+        ? t('home.tgProxyRunning', { port: state.tgProxy.port })
+        : t('home.tgProxyStopped');
+      if (tgStatusEl.textContent !== tgText) {
+        tgStatusEl.textContent = tgText;
+      }
+    }
+  }
+
   async function pollRuntimeTelemetry() {
-    if (!invoke || document.hidden) return;
+    if (!invoke || document.hidden || state.testingStrategyId) return;
     try {
       const prevRunning = state.wasBypassRunning;
-      state.snapshot = await invoke('get_engine_snapshot');
-      state.tgProxy = await invoke('get_tg_proxy_snapshot_cmd');
+      const prevStratId = state.snapshot?.active_strategy_id || null;
+      const prevTgRunning = Boolean(state.tgProxy?.running);
+      const onHome = state.activeTab === 'home';
+
+      const [nextSnap, nextTg] = await Promise.all([
+        invoke('get_engine_snapshot'),
+        onHome ? invoke('get_tg_proxy_snapshot_cmd') : Promise.resolve(state.tgProxy),
+      ]);
+      state.snapshot = nextSnap;
+      if (onHome) state.tgProxy = nextTg;
+
       const nowRunning = Boolean(state.snapshot?.running);
+      const nowStratId = state.snapshot?.active_strategy_id || null;
+      const nowTgRunning = Boolean(state.tgProxy?.running);
       state.wasBypassRunning = nowRunning;
-      renderHomeTab();
-      updateAdblockLiveBadges();
-      state.vpnPollTicks = (state.vpnPollTicks + 1) % 4;
-      const onVpnAwareTab = state.activeTab === 'home' || state.activeTab === 'diagnostics';
+
+      const stateChanged =
+        prevRunning !== nowRunning ||
+        prevStratId !== nowStratId ||
+        prevTgRunning !== nowTgRunning;
+
+      if (onHome) {
+        if (stateChanged) {
+          renderHomeTab();
+        } else {
+          updateHomeLiveCounters();
+        }
+      }
+      if (state.activeTab === 'adblock') {
+        updateAdblockLiveBadges();
+      }
+      state.vpnPollTicks = (state.vpnPollTicks + 1) % 6;
+      const onVpnAwareTab = onHome || state.activeTab === 'diagnostics';
       if (state.vpnPollTicks === 0 && nowRunning && onVpnAwareTab) {
         refreshVpnStatus();
       }
-      if (!prevRunning && nowRunning && !state.benchmarkRunning && !state.powerToggling) {
+      if (!prevRunning && nowRunning && !state.benchmarkRunning && !state.powerToggling && !state.testingStrategyId) {
         setTimeout(() => runServiceProbes(), 250);
         if (onVpnAwareTab) refreshVpnStatus();
       }
+      if (prevRunning !== nowRunning && !state.testingStrategyId) {
+        updateSpotlightRunningState();
+      }
       if (state.activeTab === 'diagnostics') {
-        state.recentDomains = await invoke('get_recent_domains');
-        state.logs = await invoke('get_engine_logs');
+        const [recent, logs] = await Promise.all([
+          invoke('get_recent_domains'),
+          invoke('get_engine_logs'),
+        ]);
+        state.recentDomains = recent;
+        state.logs = logs;
         renderDiagnosticsTab();
       }
     } catch (_) {}
@@ -6482,14 +8845,18 @@
     document.getElementById('btn-win-close')?.addEventListener('click', async (e) => {
       e.stopPropagation();
       armStaleHoverReset();
-      if (state.config?.close_action === 'quit' && state.pendingUndoCommits.size > 0) {
+      if (state.pendingUndoCommits.size > 0) {
         await flushPendingUndoCommits();
       }
       win?.close();
     });
     document.addEventListener('visibilitychange', () => {
+      document.body.classList.toggle('is-window-hidden', document.hidden);
       if (document.hidden) {
         armStaleHoverReset();
+        if (state.pendingUndoCommits.size > 0) {
+          flushPendingUndoCommits();
+        }
       } else {
         syncThemeAndLangFromHub();
         pollRuntimeTelemetry();
@@ -6541,7 +8908,22 @@
       }
     });
     document.getElementById('btn-home-retry-driver')?.addEventListener('click', installDriverFlow);
-    document.getElementById('btn-home-reset-hosts')?.addEventListener('click', resetHostsFlow);
+    document.getElementById('btn-home-reset-hosts')?.addEventListener('click', () => {
+      if (!invoke || state.hostsResetting || state.benchmarkRunning || state.driverInstalling) return;
+      openConfirmDialog({
+        title: t('confirm.hostsResetTitle'),
+        message: t('confirm.hostsResetQuestion'),
+        sub: t('confirm.hostsResetDesc'),
+        confirmText: t('confirm.confirmHostsReset'),
+        variant: 'danger',
+        icon: 'warning',
+        wide: false,
+        onConfirm: () => {
+          closeModal('modal-confirm');
+          void resetHostsFlow();
+        },
+      });
+    });
     document.getElementById('btn-home-retune-required')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('btn-home-autopick')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('btn-probe-services')?.addEventListener('click', runServiceProbes);
@@ -6571,20 +8953,88 @@
       }
     });
 
-    document.getElementById('btn-strat-refresh-ping')?.addEventListener('click', refreshActiveStrategyPing);
     document.getElementById('btn-strat-retune-required')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('btn-strat-benchmark')?.addEventListener('click', runAutoBenchmark);
-    document.getElementById('strategies-list')?.addEventListener('click', async (e) => {
-      const btn = e.target.closest('button[data-select-strat]');
-      if (!btn || !state.config) return;
-      if (needsMandatoryRetune()) {
-        showToast(t('home.retuneRequiredToast'), 'info');
+
+    document.querySelectorAll('#strat-filter-tabs .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        hideContextMenu();
+        const nextFilter = btn.dataset.stratFilter || 'all';
+        if (nextFilter === state.stratFilter) return;
+        state.stratFilter = nextFilter;
+        renderStrategiesTab({ flip: true });
+      });
+    });
+
+    const handleStrategySurfaceClick = async (e) => {
+      const resetBtn = e.target.closest('[data-strat-reset-filters]');
+      if (resetBtn) {
+        state.stratFilter = 'all';
+        state.stratSort = 'default';
+        renderStrategiesTab({ flip: true });
         return;
       }
-      state.config.active_strategy_id = btn.dataset.selectStrat;
-      await saveCurrentConfig();
-      renderHomeTab();
-      renderStrategiesTab();
+
+      const benchBtn = e.target.closest('[data-strat-run-bench]');
+      if (benchBtn) {
+        runAutoBenchmark();
+        return;
+      }
+
+      const secToggle = e.target.closest('[data-toggle-strat-section]');
+      if (secToggle) {
+        const key = secToggle.dataset.toggleStratSection;
+        const secEl = secToggle.closest('.strat-section');
+        if (key && secEl) {
+          const collapsed = secEl.classList.toggle('is-collapsed');
+          secToggle.setAttribute('aria-expanded', String(!collapsed));
+          if (collapsed) state.collapsedStratSections.add(key);
+          else state.collapsedStratSections.delete(key);
+          saveCollapsedStratSections();
+        }
+        return;
+      }
+
+      const testBtn = e.target.closest('button[data-strat-test]');
+      if (testBtn) {
+        e.stopPropagation();
+        await testSingleStrategy(testBtn.dataset.stratTest);
+        return;
+      }
+
+      const favBtn = e.target.closest('button[data-strat-fav]');
+      if (favBtn) {
+        e.stopPropagation();
+        toggleStrategyFavorite(favBtn.dataset.stratFav);
+        return;
+      }
+
+      const menuBtn = e.target.closest('button[data-strat-menu]');
+      if (menuBtn && state.config) {
+        e.stopPropagation();
+        const strat = state.config.strategies.find((s) => s.id === menuBtn.dataset.stratMenu);
+        if (strat) {
+          const rect = menuBtn.getBoundingClientRect();
+          showStrategyContextMenu(strat, rect.right, rect.bottom + 6, true, menuBtn);
+        }
+        return;
+      }
+
+      const card = e.target.closest('.strategy-card[data-strategy-id]');
+      if (card) {
+        await selectStrategyById(card.dataset.strategyId);
+      }
+    };
+
+    document.getElementById('strategy-active-spotlight')?.addEventListener('click', handleStrategySurfaceClick);
+    document.getElementById('strategies-list')?.addEventListener('click', handleStrategySurfaceClick);
+    document.getElementById('strategies-list')?.addEventListener('keydown', async (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (e.target.closest('button')) return;
+      const card = e.target.closest('.strategy-card[data-strategy-id]');
+      if (!card) return;
+      e.preventDefault();
+      await selectStrategyById(card.dataset.strategyId);
     });
 
     const guideBtn = document.getElementById('btn-toggle-lists-guide');
@@ -6599,7 +9049,6 @@
       btn.addEventListener('click', () => {
         hideContextMenu();
         state.listView = btn.dataset.listView || 'include';
-        state.selectedSiteTag = null;
         document.querySelectorAll('#lists-kind-tabs .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
         renderListsTab();
         updateSitePreview();
@@ -6830,13 +9279,16 @@
       if (!invoke || !state.clipboardSuggestion) return;
       const item = state.clipboardSuggestion;
       const listKind = state.listView === 'exclude' ? 'exclude' : 'include';
+      const groupId = state.selectedAddGroupByKind[listKind] || null;
       try {
         const entry = await invoke('add_user_site', {
           rawInput: item.raw,
           customLabel: null,
           listKind,
+          groupId,
         });
         state.config = await invoke('get_config');
+        if (groupId) state.expandedUserGroups.add(groupId);
         state.dismissedClipboardRaw = item.raw;
         hideClipboardSuggestion();
         showToast(t('toasts.siteAdded', { name: `${entry.label} (${entry.domain})` }), 'success');
@@ -6859,12 +9311,14 @@
       const rawInput = urlInput.value.trim();
       const customLabel = labelInput.value.trim() || null;
       const listKind = state.listView === 'exclude' ? 'exclude' : 'include';
+      const groupId = state.selectedAddGroupByKind[listKind] || null;
       if (!rawInput) return;
 
       try {
         if (isBulkSiteInput(rawInput)) {
-          const res = await invoke('add_user_sites_bulk_cmd', { rawInput, listKind });
+          const res = await invoke('add_user_sites_bulk_cmd', { rawInput, listKind, groupId });
           state.config = await invoke('get_config');
+          if (groupId) state.expandedUserGroups.add(groupId);
           urlInput.value = '';
           labelInput.value = '';
           autoResizeSiteInput();
@@ -6876,8 +9330,9 @@
           checkClipboardForSiteSuggestion();
           return;
         }
-        const entry = await invoke('add_user_site', { rawInput, customLabel, listKind });
+        const entry = await invoke('add_user_site', { rawInput, customLabel, listKind, groupId });
         state.config = await invoke('get_config');
+        if (groupId) state.expandedUserGroups.add(groupId);
         urlInput.value = '';
         labelInput.value = '';
         autoResizeSiteInput();
@@ -6947,33 +9402,83 @@
 
         const secEl = input.closest('.lists-section');
         secEl?.classList.toggle('is-section-paused', !enabled);
+        secEl?.querySelectorAll('input[data-toggle-user-group]').forEach((grpInput) => {
+          grpInput.disabled = !enabled;
+        });
         secEl?.querySelectorAll('input[data-toggle-site]').forEach((siteInput) => {
-          siteInput.disabled = !enabled;
+          const siteObj = state.config.user_sites.find((s) => s.id === siteInput.dataset.toggleSite);
+          const grpOk = siteObj ? isUserSiteGroupEnabled(siteObj) : true;
+          siteInput.disabled = !enabled || !grpOk;
+          const rowEl = siteInput.closest('.user-group-site-row');
+          if (rowEl && siteObj) {
+            rowEl.classList.toggle('is-muted', !enabled || !grpOk || !siteObj.enabled);
+          }
         });
         const allKind = state.config.user_sites.filter((s) => s.list_kind === secKind);
         const metaEl = listsBody.querySelector('[data-section-meta="user"]');
         if (metaEl) {
           metaEl.textContent = t('lists.enabledOfTotal', {
-            active: enabled ? allKind.filter((s) => s.enabled).length : 0,
+            active: allKind.filter((s) => isUserSiteEffectivelyEnabled(s)).length,
             total: allKind.length,
           });
         }
         await saveCurrentConfig();
         renderHomeTab();
+      } else if (input.dataset.toggleUserGroup) {
+        const grp = getUserGroupById(input.dataset.toggleUserGroup);
+        if (grp) {
+          grp.enabled = input.checked;
+          cardEl?.classList.toggle('is-disabled', !grp.enabled);
+          const secEnabled =
+            grp.list_kind === 'exclude'
+              ? state.config.user_exclude_enabled !== false
+              : state.config.user_include_enabled !== false;
+          cardEl?.querySelectorAll('.user-group-site-row').forEach((row) => {
+            const siteInput = row.querySelector('input[data-toggle-site]');
+            if (siteInput) {
+              siteInput.disabled = !secEnabled || !grp.enabled;
+              row.classList.toggle('is-muted', !secEnabled || !grp.enabled || !siteInput.checked);
+            }
+          });
+          const allKind = state.config.user_sites.filter((s) => s.list_kind === grp.list_kind);
+          const metaEl = listsBody.querySelector('[data-section-meta="user"]');
+          if (metaEl) {
+            metaEl.textContent = t('lists.enabledOfTotal', {
+              active: allKind.filter((s) => isUserSiteEffectivelyEnabled(s)).length,
+              total: allKind.length,
+            });
+          }
+          await saveCurrentConfig();
+          renderHomeTab();
+        }
       } else if (input.dataset.toggleSite) {
         const site = state.config.user_sites.find((s) => s.id === input.dataset.toggleSite);
         if (site) {
           site.enabled = input.checked;
-          cardEl?.classList.toggle('is-disabled', !site.enabled);
-          const secEnabled =
-            kind === 'exclude'
-              ? state.config.user_exclude_enabled !== false
-              : state.config.user_include_enabled !== false;
+          const rowEl = input.closest('.user-group-site-row');
+          if (rowEl) {
+            rowEl.classList.toggle('is-muted', !isUserSiteEffectivelyEnabled(site));
+            const grpId = site.group_id;
+            if (grpId && cardEl) {
+              const members = state.config.user_sites.filter(
+                (s) => s.list_kind === site.list_kind && s.group_id === grpId
+              );
+              const lblEl = cardEl.querySelector(`[data-user-group-expand-label="${CSS.escape(grpId)}"]`);
+              if (lblEl && !state.expandedUserGroups.has(grpId)) {
+                lblEl.textContent = t('lists.expandUserGroupSites', {
+                  active: members.filter((s) => s.enabled).length,
+                  total: members.length,
+                });
+              }
+            }
+          } else {
+            cardEl?.classList.toggle('is-disabled', !site.enabled);
+          }
           const allKind = state.config.user_sites.filter((s) => s.list_kind === kind);
           const metaEl = listsBody.querySelector('[data-section-meta="user"]');
           if (metaEl) {
             metaEl.textContent = t('lists.enabledOfTotal', {
-              active: secEnabled ? allKind.filter((s) => s.enabled).length : 0,
+              active: allKind.filter((s) => isUserSiteEffectivelyEnabled(s)).length,
               total: allKind.length,
             });
           }
@@ -7014,7 +9519,7 @@
           const totalDom =
             grp.domains.length +
             (grp.subgroups || []).reduce((acc, s) => acc + (s.enabled ? s.domains.length : 0), 0);
-          const domBadge = cardEl?.querySelector(`[data-group-domains-badge="${grp.id}"]`);
+          const domBadge = cardEl?.querySelector(`[data-group-domains-badge="${CSS.escape(grp.id)}"]`);
           if (domBadge) {
             domBadge.textContent = t('lists.domainsCount', { count: totalDom });
           }
@@ -7103,13 +9608,85 @@
         renderListsTab();
         return;
       }
-      const filterTagBtn = e.target.closest('[data-filter-site-tag]');
-      if (filterTagBtn) {
-        const val = filterTagBtn.dataset.filterSiteTag || '';
-        const nextTag = val || null;
-        if (state.selectedSiteTag === nextTag) return;
-        state.selectedSiteTag = nextTag;
-        renderListsTab({ flipUserSites: true });
+      if (e.target.closest('[data-create-user-group]')) {
+        const kind = state.listView === 'exclude' ? 'exclude' : 'include';
+        openUserGroupModal({ groupId: null, listKind: kind });
+        return;
+      }
+      const userSiteMenuBtn = e.target.closest('[data-user-site-menu]');
+      if (userSiteMenuBtn) {
+        e.stopPropagation();
+        const sid = userSiteMenuBtn.dataset.userSiteMenu;
+        const site = state.config.user_sites.find((s) => s.id === sid);
+        if (site) {
+          const rect = userSiteMenuBtn.getBoundingClientRect();
+          showUserSiteContextMenu(site, rect.right, rect.bottom + 4, true, userSiteMenuBtn);
+        }
+        return;
+      }
+      const userGrpMenuBtn = e.target.closest('[data-user-group-menu]');
+      if (userGrpMenuBtn) {
+        e.stopPropagation();
+        const gid = userGrpMenuBtn.dataset.userGroupMenu;
+        const grp = getUserGroupById(gid);
+        if (grp) {
+          const rect = userGrpMenuBtn.getBoundingClientRect();
+          showUserGroupContextMenu(grp, rect.right, rect.bottom + 4, true, userGrpMenuBtn);
+        }
+        return;
+      }
+      const expandUserGrpBtn = e.target.closest('[data-expand-user-group]');
+      if (expandUserGrpBtn) {
+        const id = expandUserGrpBtn.dataset.expandUserGroup;
+        const card = expandUserGrpBtn.closest('.site-card');
+        const nextOpen = !state.expandedUserGroups.has(id);
+        if (nextOpen) state.expandedUserGroups.add(id);
+        else state.expandedUserGroups.delete(id);
+        if (card) {
+          card.classList.toggle('is-expanded', nextOpen);
+          const btnEl = card.querySelector(`button.expand-btn[data-expand-user-group="${CSS.escape(id)}"]`);
+          btnEl?.classList.toggle('is-open', nextOpen);
+          const lblEl = card.querySelector(`[data-user-group-expand-label="${CSS.escape(id)}"]`);
+          const grp = getUserGroupById(id);
+          if (lblEl && grp) {
+            const members = (state.config.user_sites || []).filter(
+              (s) => s.list_kind === grp.list_kind && s.group_id === grp.id
+            );
+            lblEl.textContent = nextOpen
+              ? t('lists.collapseDomains')
+              : members.length > 0
+              ? t('lists.expandUserGroupSites', {
+                  active: members.filter((s) => s.enabled).length,
+                  total: members.length,
+                })
+              : t('lists.expandUserGroupEmpty');
+          }
+        }
+        return;
+      }
+      const toggleSiteRelBtn = e.target.closest('[data-toggle-site-rel]');
+      if (toggleSiteRelBtn) {
+        const sid = toggleSiteRelBtn.dataset.toggleSiteRel;
+        if (sid) {
+          const nextOpen = !state.expandedSites.has(sid);
+          if (nextOpen) state.expandedSites.add(sid);
+          else state.expandedSites.delete(sid);
+          toggleSiteRelBtn.setAttribute('aria-expanded', String(nextOpen));
+          const rowEl = toggleSiteRelBtn.closest('.user-group-site-row');
+          rowEl?.querySelector('.user-site-rel-tray')?.classList.toggle('hidden', !nextOpen);
+        }
+        return;
+      }
+      const editSiteBtn = e.target.closest('[data-edit-site]');
+      if (editSiteBtn) {
+        openSiteMetaModal(editSiteBtn.dataset.editSite);
+        return;
+      }
+      const quickAddBtn = e.target.closest('[data-quick-add-submit]');
+      if (quickAddBtn) {
+        const gid = quickAddBtn.dataset.quickAddSubmit;
+        const inp = listsBody.querySelector(`input[data-quick-add-group="${CSS.escape(gid)}"]`);
+        if (inp) await submitQuickAddToGroup(gid, inp);
         return;
       }
       const expandSiteBtn = e.target.closest('[data-expand-site]');
@@ -7186,6 +9763,54 @@
       const delIpBtn = e.target.closest('[data-del-ip]');
       if (delIpBtn) {
         await deleteIpRuleWithUndo(delIpBtn.dataset.delIp);
+      }
+    });
+
+    async function submitQuickAddToGroup(groupId, inputEl) {
+      if (!invoke || !groupId || !inputEl) return;
+      const rawInput = inputEl.value.trim();
+      if (!rawInput) return;
+      const grp = getUserGroupById(groupId);
+      if (!grp) return;
+      try {
+        if (isBulkSiteInput(rawInput)) {
+          const res = await invoke('add_user_sites_bulk_cmd', {
+            rawInput,
+            listKind: grp.list_kind,
+            groupId: grp.id,
+          });
+          state.config = await invoke('get_config');
+          state.expandedUserGroups.add(grp.id);
+          showBulkAddToast(res);
+        } else {
+          const entry = await invoke('add_user_site', {
+            rawInput,
+            customLabel: null,
+            listKind: grp.list_kind,
+            groupId: grp.id,
+          });
+          state.config = await invoke('get_config');
+          state.expandedUserGroups.add(grp.id);
+          showToast(t('toasts.siteAdded', { name: `${entry.label} (${entry.domain})` }), 'success');
+        }
+        renderListsTab();
+        renderHomeTab();
+        requestAnimationFrame(() => {
+          const nextInp = document.querySelector(
+            `input[data-quick-add-group="${CSS.escape(grp.id)}"]`
+          );
+          nextInp?.focus();
+        });
+      } catch (err) {
+        showToast(formatUserError(err), 'error');
+      }
+    }
+
+    listsBody?.addEventListener('keydown', async (e) => {
+      if (e.key === 'Enter' && e.target.matches('input[data-quick-add-group]')) {
+        e.preventDefault();
+        const gid = e.target.dataset.quickAddGroup;
+        await submitQuickAddToGroup(gid, e.target);
       }
     });
 
@@ -7308,10 +9933,10 @@
       }
     });
 
-    document.getElementById('btn-diag-refresh')?.addEventListener('click', () => refreshDiagnostics(true));
-    document.getElementById('btn-diag-emergency')?.addEventListener('click', async () => {
+    const runEmergencyReset = async () => {
       if (!invoke) return;
       const btn = document.getElementById('btn-diag-emergency');
+      if (btn?.disabled) return;
       if (btn) {
         btn.disabled = true;
         btn.textContent = t('diagnostics.resetting');
@@ -7330,6 +9955,25 @@
           btn.textContent = t('diagnostics.emergencyReset');
         }
       }
+    };
+
+    document.getElementById('btn-diag-refresh')?.addEventListener('click', () => refreshDiagnostics(true));
+    document.getElementById('btn-diag-emergency')?.addEventListener('click', () => {
+      const btn = document.getElementById('btn-diag-emergency');
+      if (!invoke || btn?.disabled) return;
+      openConfirmDialog({
+        title: t('confirm.driverResetTitle'),
+        message: t('confirm.driverResetQuestion'),
+        sub: t('confirm.driverResetDesc'),
+        confirmText: t('confirm.confirmDriverReset'),
+        variant: 'danger',
+        icon: 'reset',
+        wide: false,
+        onConfirm: () => {
+          closeModal('modal-confirm');
+          void runEmergencyReset();
+        },
+      });
     });
 
     document.getElementById('btn-recent-copy')?.addEventListener('click', async () => {
@@ -7412,21 +10056,61 @@
       openModal('modal-settings');
     });
 
+    const setHelpCategory = (nextCat, options = {}) => {
+      const targetCat = nextCat || 'all';
+      if (targetCat === state.helpCategory && !options.force) return;
+      state.helpCategory = targetCat;
+      document.querySelectorAll('#help-filter-pills .tag-filter-pill').forEach((p) => {
+        const active = (p.dataset.helpCat || 'all') === targetCat;
+        p.classList.toggle('active', active);
+        p.setAttribute('aria-selected', String(active));
+      });
+      renderHelpTab({ flip: options.flip !== false, resetScroll: options.resetScroll !== false });
+    };
+
+    const helpSearchEl = document.getElementById('input-help-search');
+    helpSearchEl?.addEventListener('input', () => {
+      state.helpSearch = helpSearchEl.value;
+      updateHelpSearchClearVisibility();
+      clearTimeout(state.helpSearchTimer);
+      state.helpSearchTimer = setTimeout(() => {
+        renderHelpTab({ resetScroll: true });
+      }, 90);
+    });
+    document.getElementById('btn-clear-help-search')?.addEventListener('click', () => {
+      if (!helpSearchEl) return;
+      clearTimeout(state.helpSearchTimer);
+      helpSearchEl.value = '';
+      state.helpSearch = '';
+      updateHelpSearchClearVisibility();
+      renderHelpTab({ resetScroll: true });
+      helpSearchEl.focus();
+    });
+
     document.querySelectorAll('#help-filter-pills .tag-filter-pill').forEach((pill) => {
       pill.addEventListener('click', () => {
-        const nextCat = pill.dataset.helpCat || 'all';
-        if (nextCat === state.helpCategory) return;
-        state.helpCategory = nextCat;
-        document.querySelectorAll('#help-filter-pills .tag-filter-pill').forEach((p) => {
-          const active = p === pill;
-          p.classList.toggle('active', active);
-          p.setAttribute('aria-selected', String(active));
-        });
-        renderHelpTab({ flip: true, resetScroll: true });
+        setHelpCategory(pill.dataset.helpCat || 'all', { flip: true, resetScroll: true });
       });
     });
 
     document.getElementById('help-faq-list')?.addEventListener('click', (e) => {
+      if (e.target.closest('[data-help-reset-search]')) {
+        if (helpSearchEl) {
+          clearTimeout(state.helpSearchTimer);
+          helpSearchEl.value = '';
+          state.helpSearch = '';
+          updateHelpSearchClearVisibility();
+          renderHelpTab({ resetScroll: true });
+          helpSearchEl.focus();
+        }
+        return;
+      }
+
+      if (e.target.closest('[data-help-show-all]')) {
+        setHelpCategory('all', { flip: true, resetScroll: true });
+        return;
+      }
+
       const actionBtn = e.target.closest('[data-help-action]');
       if (actionBtn) {
         const act = actionBtn.dataset.helpAction;
@@ -7437,15 +10121,21 @@
           navigateToTab('home');
         } else if (act === 'diagnostics') {
           navigateToTab('diagnostics');
-        } else if (act === 'lists-include' || act === 'lists-exclude') {
-          state.listView = act === 'lists-exclude' ? 'exclude' : 'include';
+        } else if (act === 'adblock') {
+          navigateToTab('adblock');
+        } else if (act === 'sources') {
+          navigateToTab('sources');
+        } else if (act === 'lists-include' || act === 'lists-exclude' || act === 'lists-ip') {
+          state.listView = act === 'lists-exclude' ? 'exclude' : act === 'lists-ip' ? 'ip' : 'include';
           document.querySelectorAll('#lists-kind-tabs .seg-btn').forEach((b) => {
             b.classList.toggle('active', b.dataset.listView === state.listView);
           });
           navigateToTab('lists');
           renderListsTab();
-        } else if (act === 'settings-network') {
-          switchSettingsTab('network');
+        } else if (act === 'settings-network' || act === 'settings-startup' || act === 'settings-data') {
+          const settingsTab =
+            act === 'settings-startup' ? 'startup' : act === 'settings-data' ? 'data' : 'network';
+          switchSettingsTab(settingsTab);
           renderSettingsModal();
           setTimeout(() => openModal('modal-settings'), 150);
         }
@@ -7565,6 +10255,14 @@
       const hc = e.target.checked;
       state.config.high_contrast = hc;
       window.ThemeManager.setHighContrast(hc, true, resolveThemeTransitionOptions(false));
+      await saveCurrentConfig();
+    });
+
+    document.getElementById('set-reduce-motion')?.addEventListener('change', async (e) => {
+      if (!state.config || (state.hubInstalled && state.config.sync_with_hub)) return;
+      const rm = e.target.checked;
+      state.config.reduce_motion = rm;
+      window.ThemeManager.setReduceMotion(rm, true);
       await saveCurrentConfig();
     });
 
@@ -7720,16 +10418,37 @@
     bindPortStepper('btn-tg-port-up', 1);
     bindPortStepper('btn-tg-port-down', -1);
 
-    document.getElementById('btn-stop-dpi-conflict')?.addEventListener('click', async () => {
+    const runStopConflictFlow = async () => {
       if (!invoke) return;
       const btn = document.getElementById('btn-stop-dpi-conflict');
+      if (btn?.disabled) return;
+      const vpn = state.vpnStatus;
+      const hasDpi = Boolean(vpn?.has_dpi_conflict && vpn.detected_dpi_tools?.length > 0);
+      const hasVpnOrProxy = Boolean(
+        (vpn?.detected_vpns?.length || 0) > 0
+          || (vpn?.detected_adapters?.length || 0) > 0
+          || vpn?.system_proxy
+      );
+      const isProxyOnly = Boolean(!hasDpi && !vpn?.detected_vpns?.length && !vpn?.detected_adapters?.length && vpn?.system_proxy);
       if (btn) {
         btn.disabled = true;
-        btn.textContent = t('home.stoppingConflict');
+        btn.textContent = isProxyOnly ? t('home.disablingProxy') : t('home.stoppingConflict');
       }
       try {
-        const stopped = await invoke('stop_conflicting_dpi_tools_cmd');
-        if (Array.isArray(stopped) && stopped.length > 0) {
+        const stopped = [];
+        if (hasDpi) {
+          const dpiStopped = await invoke('stop_conflicting_dpi_tools_cmd');
+          if (Array.isArray(dpiStopped)) stopped.push(...dpiStopped);
+        }
+        if (hasVpnOrProxy || !hasDpi) {
+          const vpnStopped = await invoke('stop_vpn_conflict_cmd');
+          if (Array.isArray(vpnStopped)) {
+            for (const item of vpnStopped) {
+              if (!stopped.includes(item)) stopped.push(item);
+            }
+          }
+        }
+        if (stopped.length > 0) {
           showToast(t('toasts.conflictStopped', { tools: stopped.join(', ') }), 'success');
         } else {
           showToast(t('toasts.conflictNoneStopped'), 'info');
@@ -7743,9 +10462,106 @@
       } finally {
         if (btn) {
           btn.disabled = false;
-          btn.textContent = t('home.stopConflictBtn');
         }
+        renderVpnBanner();
       }
+    };
+
+    document.getElementById('btn-stop-dpi-conflict')?.addEventListener('click', () => {
+      const btn = document.getElementById('btn-stop-dpi-conflict');
+      if (!invoke || btn?.disabled) return;
+      const vpn = state.vpnStatus;
+      const hasDpi = Boolean(vpn?.has_dpi_conflict && vpn.detected_dpi_tools?.length > 0);
+      const hasVpn = Boolean((vpn?.detected_vpns?.length || 0) > 0 || (vpn?.detected_adapters?.length || 0) > 0);
+      const isProxyOnly = Boolean(!hasDpi && !hasVpn && vpn?.system_proxy);
+
+      const targetItems = [];
+      const pushUnique = (label) => {
+        const clean = String(label || '').trim();
+        if (!clean) return;
+        if (!targetItems.some((item) => item.toLowerCase() === clean.toLowerCase())) {
+          targetItems.push(clean);
+        }
+      };
+      if (hasDpi) {
+        vpn.detected_dpi_tools.forEach(pushUnique);
+      }
+      if (hasVpn) {
+        const vpnNames = (vpn.detected_vpns && vpn.detected_vpns.length > 0)
+          ? vpn.detected_vpns
+          : vpn.detected_adapters || [];
+        vpnNames.forEach(pushUnique);
+      }
+      if (vpn?.system_proxy) {
+        pushUnique(
+          isProxyOnly
+            ? vpn.system_proxy
+            : t('confirm.conflictProxyItem', { proxy: vpn.system_proxy })
+        );
+      }
+
+      const techDetails = [];
+      if (!isProxyOnly && Array.isArray(vpn?.conflict_details)) {
+        vpn.conflict_details.forEach((d) => {
+          const clean = String(d || '').trim();
+          if (clean && !techDetails.includes(clean)) {
+            techDetails.push(clean);
+          }
+        });
+      }
+
+      const detailParts = [];
+      if (targetItems.length > 0) {
+        detailParts.push(
+          `<div class="confirm-meta-pills">${targetItems
+            .map((item) => `<span class="confirm-meta-pill">${escapeHtml(item)}</span>`)
+            .join('')}</div>`
+        );
+      }
+      if (techDetails.length > 0) {
+        detailParts.push(
+          `<div class="confirm-tech-details">${escapeHtml(techDetails.join(' · '))}</div>`
+        );
+      }
+      const detailHtml = detailParts.join('');
+
+      let title;
+      let message;
+      let sub;
+      let confirmText;
+      if (isProxyOnly) {
+        title = t('confirm.stopConflictProxyTitle');
+        message = t('confirm.stopConflictProxyQuestion');
+        sub = t('confirm.stopConflictProxyDesc');
+        confirmText = t('confirm.confirmDisableProxy');
+      } else if (hasDpi && !hasVpn) {
+        title = t('confirm.stopConflictTitle');
+        message = t('confirm.stopConflictDpiQuestion');
+        sub = t('confirm.stopConflictDpiDesc');
+        confirmText = t('confirm.confirmStopConflict');
+      } else {
+        title = t('confirm.stopConflictTitle');
+        message = hasDpi
+          ? t('confirm.stopConflictVpnAndDpiQuestion')
+          : t('confirm.stopConflictVpnQuestion');
+        sub = t('confirm.stopConflictVpnDesc');
+        confirmText = t('confirm.confirmStopConflict');
+      }
+
+      openConfirmDialog({
+        title,
+        message,
+        sub,
+        detailHtml,
+        confirmText,
+        variant: 'danger',
+        icon: 'shield',
+        wide: detailParts.length > 0,
+        onConfirm: () => {
+          closeModal('modal-confirm');
+          void runStopConflictFlow();
+        },
+      });
     });
     document.getElementById('btn-vpn-pause-bypass')?.addEventListener('click', async () => {
       if (state.snapshot?.running) {
@@ -7917,12 +10733,13 @@
         const willExpand = !state.adblockExpandedGroups.has(gid);
         if (willExpand) state.adblockExpandedGroups.add(gid);
         else state.adblockExpandedGroups.delete(gid);
-        const card = tabAdblockEl.querySelector(`.site-card[data-ab-group-card="${gid}"]`);
+        const escapedGid = CSS.escape(gid);
+        const card = tabAdblockEl.querySelector(`.site-card[data-ab-group-card="${escapedGid}"]`);
         if (card) {
           card.classList.toggle('is-expanded', willExpand);
           const btnEl = card.querySelector('.expand-btn');
           if (btnEl) btnEl.classList.toggle('is-open', willExpand);
-          const lblEl = card.querySelector(`[data-ab-group-expand-label="${gid}"]`);
+          const lblEl = card.querySelector(`[data-ab-group-expand-label="${escapedGid}"]`);
           if (lblEl) lblEl.textContent = willExpand ? t('lists.collapseDomains') : t('lists.expandDomains');
         }
         return;
@@ -8000,7 +10817,7 @@
         const g = (state.config.adblock_groups || []).find((x) => x.id === gid);
         if (g) {
           g.enabled = grpToggle.checked;
-          const card = tabAdblockEl.querySelector(`.site-card[data-ab-group-card="${gid}"]`);
+          const card = tabAdblockEl.querySelector(`.site-card[data-ab-group-card="${CSS.escape(gid)}"]`);
           if (card) card.classList.toggle('is-disabled', !g.enabled);
           await saveCurrentConfig();
           if (invoke && state.snapshot?.running && state.config.adblock_enabled) {
@@ -8018,7 +10835,7 @@
         const r = (state.config.adblock_user_rules || []).find((x) => x.id === rid);
         if (r) {
           r.enabled = ruleToggle.checked;
-          const card = tabAdblockEl.querySelector(`.site-card[data-ab-rule-card="${rid}"]`);
+          const card = tabAdblockEl.querySelector(`.site-card[data-ab-rule-card="${CSS.escape(rid)}"]`);
           if (card) card.classList.toggle('is-disabled', !r.enabled);
           const kindKey = r.allow ? 'allow' : 'block';
           const items = (state.config.adblock_user_rules || []).filter((x) => Boolean(x.allow) === Boolean(r.allow));
@@ -8041,7 +10858,7 @@
         const s = (state.config.adblock_sources || []).find((x) => x.id === sid);
         if (s) {
           s.enabled = srcToggle.checked;
-          const card = tabAdblockEl.querySelector(`.site-card[data-ab-src-card="${sid}"]`);
+          const card = tabAdblockEl.querySelector(`.site-card[data-ab-src-card="${CSS.escape(sid)}"]`);
           if (card) card.classList.toggle('is-disabled', !s.enabled);
           await saveCurrentConfig();
           if (invoke && state.snapshot?.running && state.config.adblock_enabled) {
@@ -8098,57 +10915,13 @@
       });
     });
 
-    const CONFIRM_ICON_RESET_SVG =
-      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></svg>';
-    const CONFIRM_ICON_IMPORT_SVG =
-      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" /></svg>';
-
-    const openConfirmDialog = ({
-      title,
-      message,
-      detailHtml = '',
-      confirmText,
-      variant = 'danger',
-      wide = false,
-      onConfirm,
-    }) => {
-      const container = document.querySelector('#modal-confirm .modal-confirm-container');
-      const titleEl = document.getElementById('confirm-title');
-      const msgEl = document.getElementById('confirm-message');
-      const detailEl = document.getElementById('confirm-detail');
-      const iconBox = document.getElementById('confirm-icon-box');
-      const okBtn = document.getElementById('btn-confirm-ok');
-
-      if (container) container.classList.toggle('is-wide', Boolean(wide));
-      if (titleEl) titleEl.textContent = title;
-      if (msgEl) msgEl.textContent = message;
-      if (detailEl) {
-        if (detailHtml) {
-          detailEl.innerHTML = detailHtml;
-          detailEl.classList.remove('hidden');
-        } else {
-          detailEl.innerHTML = '';
-          detailEl.classList.add('hidden');
-        }
-      }
-      if (iconBox) {
-        iconBox.classList.toggle('is-primary', variant === 'primary');
-        iconBox.innerHTML = variant === 'primary' ? CONFIRM_ICON_IMPORT_SVG : CONFIRM_ICON_RESET_SVG;
-      }
-      if (okBtn) {
-        okBtn.classList.toggle('is-primary', variant === 'primary');
-        okBtn.textContent = confirmText;
-      }
-      state.pendingConfirmAction = onConfirm;
-      openModal('modal-confirm');
-    };
-
     document.getElementById('btn-request-reset')?.addEventListener('click', () => {
       openConfirmDialog({
         title: t('confirm.resetTitle'),
         message: t('confirm.resetQuestion'),
         confirmText: t('confirm.confirmReset'),
         variant: 'danger',
+        icon: 'reset',
         wide: false,
         onConfirm: async () => {
           state.config = await invoke('reset_config_cmd');
@@ -8228,11 +11001,15 @@
     });
 
     document.getElementById('btn-confirm-ok')?.addEventListener('click', async () => {
-      if (!invoke || typeof state.pendingConfirmAction !== 'function') return;
+      const modal = document.getElementById('modal-confirm');
+      if (!invoke || typeof state.pendingConfirmAction !== 'function' || modal?.classList.contains('overlay-closing')) {
+        return;
+      }
+      const action = state.pendingConfirmAction;
       const okBtn = document.getElementById('btn-confirm-ok');
       if (okBtn) okBtn.disabled = true;
       try {
-        await state.pendingConfirmAction();
+        await action();
       } catch (err) {
         showToast(formatUserError(err), 'error');
       } finally {
@@ -8240,37 +11017,10 @@
       }
     });
 
-    document.getElementById('site-meta-preset-tags')?.addEventListener('click', (e) => {
-      const chip = e.target.closest('[data-meta-tag]');
-      if (!chip) return;
-      const tag = chip.dataset.metaTag;
-      if (!tag) return;
-      const idx = state.editingSiteMetaTags.indexOf(tag);
-      if (idx >= 0) state.editingSiteMetaTags.splice(idx, 1);
-      else state.editingSiteMetaTags.push(tag);
-      renderSiteMetaModalTags();
-    });
-
-    const addCustomTagFromModal = () => {
-      const input = document.getElementById('input-site-meta-tag');
-      if (!input) return;
-      const tag = input.value.trim();
-      if (!tag) return;
-      if (!canAddCustomTag(tag)) {
-        showToast(t('toasts.customTagsLimit'), 'error');
-        return;
-      }
-      if (!state.editingSiteMetaTags.includes(tag)) {
-        state.editingSiteMetaTags.push(tag);
-      }
-      input.value = '';
-      renderSiteMetaModalTags();
-    };
-    document.getElementById('btn-add-custom-tag')?.addEventListener('click', addCustomTagFromModal);
-    document.getElementById('input-site-meta-tag')?.addEventListener('keydown', (e) => {
+    document.getElementById('input-site-meta-label')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        addCustomTagFromModal();
+        document.getElementById('btn-site-meta-save')?.click();
       }
     });
     document.getElementById('input-site-meta-note')?.addEventListener('keydown', (e) => {
@@ -8283,23 +11033,139 @@
       if (!state.config || !state.editingSiteMetaId) return;
       const site = state.config.user_sites.find((s) => s.id === state.editingSiteMetaId);
       if (!site) return;
+      const labelInput = document.getElementById('input-site-meta-label');
       const noteInput = document.getElementById('input-site-meta-note');
-      const customInput = document.getElementById('input-site-meta-tag');
-      const extraTag = customInput?.value.trim();
-      if (extraTag && !state.editingSiteMetaTags.includes(extraTag)) {
-        if (!canAddCustomTag(extraTag)) {
-          showToast(t('toasts.customTagsLimit'), 'error');
-          return;
-        }
-        state.editingSiteMetaTags.push(extraTag);
+      const nextLabel = (labelInput?.value || '').trim();
+      if (nextLabel) {
+        site.label = nextLabel;
+      } else {
+        const root = (site.domain || '').split('.')[0];
+        site.label = root ? root.charAt(0).toUpperCase() + root.slice(1) : site.domain;
       }
-      site.tags = [...state.editingSiteMetaTags];
+      const nextGid =
+        state.editingSiteMetaGroupId && getUserGroupById(state.editingSiteMetaGroupId, site.list_kind)
+          ? state.editingSiteMetaGroupId
+          : null;
+      const movedSiteId = site.id;
+      const groupChanged = (site.group_id || null) !== nextGid;
+      site.group_id = nextGid;
+      if (nextGid) state.expandedUserGroups.add(nextGid);
       site.note = (noteInput?.value || '').trim();
       state.editingSiteMetaId = null;
-      await saveCurrentConfig();
       closeModal('modal-site-meta');
+      renderListsTab(groupChanged ? { flipUserSites: true, flipFocusId: movedSiteId } : {});
+      renderHomeTab();
+      await saveCurrentConfig();
       showToast(t('toasts.metaSaved'), 'success');
-      renderListsTab();
+    });
+
+    document.getElementById('user-group-color-picker')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-ugrp-color]');
+      if (!btn) return;
+      state.editingUserGroupColor = normalizeUserGroupColorKey(btn.dataset.ugrpColor);
+      syncUserGroupModalPickers();
+    });
+
+    document.getElementById('user-group-icon-picker')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-ugrp-icon]');
+      if (!btn) return;
+      state.editingUserGroupIcon = normalizeUserGroupIconKey(btn.dataset.ugrpIcon);
+      syncUserGroupModalPickers();
+    });
+
+    document.getElementById('user-group-sites-checklist')?.addEventListener('change', (e) => {
+      const cb = e.target.closest('input[data-ugrp-site-check]');
+      if (!cb) return;
+      const sid = cb.dataset.ugrpSiteCheck;
+      if (!sid) return;
+      if (cb.checked) state.editingUserGroupSiteIds.add(sid);
+      else state.editingUserGroupSiteIds.delete(sid);
+      const countEl = document.getElementById('user-group-sites-count');
+      if (countEl) countEl.textContent = String(state.editingUserGroupSiteIds.size);
+    });
+
+    document.getElementById('input-user-group-name')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('btn-user-group-save')?.click();
+      }
+    });
+
+    document.getElementById('btn-user-group-save')?.addEventListener('click', async () => {
+      if (!state.config) return;
+      const nameInput = document.getElementById('input-user-group-name');
+      const name = (nameInput?.value || '').trim();
+      if (!name) {
+        showToast(t('toasts.groupNameRequired'), 'error');
+        nameInput?.focus();
+        return;
+      }
+
+      const groups = ensureUserSiteGroupsArray();
+      const kind = state.editingUserGroupKind;
+      let savedGroup = null;
+      const isEdit = Boolean(state.editingUserGroupId);
+
+      if (isEdit) {
+        savedGroup = groups.find((g) => g.id === state.editingUserGroupId) || null;
+        if (!savedGroup) return;
+        savedGroup.name = name;
+        savedGroup.color = normalizeUserGroupColorKey(state.editingUserGroupColor);
+        savedGroup.icon_key = normalizeUserGroupIconKey(state.editingUserGroupIcon);
+      } else {
+        if (!canCreateUserGroup(kind)) {
+          showToast(t('toasts.groupLimitReached', { max: MAX_USER_SITE_GROUPS }), 'error');
+          return;
+        }
+        const newId = `ugrp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        savedGroup = {
+          id: newId,
+          name,
+          color: normalizeUserGroupColorKey(state.editingUserGroupColor),
+          icon_key: normalizeUserGroupIconKey(state.editingUserGroupIcon),
+          enabled: true,
+          list_kind: kind,
+        };
+        groups.unshift(savedGroup);
+        state.expandedUserGroups.add(savedGroup.id);
+      }
+
+      (state.config.user_sites || []).forEach((s) => {
+        if (s.list_kind !== kind) return;
+        if (state.editingUserGroupSiteIds.has(s.id)) {
+          s.group_id = savedGroup.id;
+        } else if (isEdit && s.group_id === savedGroup.id) {
+          s.group_id = null;
+        }
+      });
+
+      const cb = state.userGroupCreateCallback;
+      state.editingUserGroupId = null;
+      state.userGroupCreateCallback = null;
+
+      closeModal('modal-user-group');
+      if (typeof cb === 'function') cb(savedGroup);
+      renderListsTab({ flipUserSites: true, flipFocusId: savedGroup.id });
+      renderHomeTab();
+      await saveCurrentConfig();
+      showToast(
+        t(isEdit ? 'toasts.groupUpdated' : 'toasts.groupCreated', { name: savedGroup.name }),
+        'success'
+      );
+    });
+
+    document.getElementById('btn-delete-group-keep')?.addEventListener('click', async () => {
+      const gid = state.deletingUserGroupId;
+      state.deletingUserGroupId = null;
+      closeModal('modal-delete-group');
+      if (gid) await deleteUserGroupWithUndo(gid, false);
+    });
+
+    document.getElementById('btn-delete-group-all')?.addEventListener('click', async () => {
+      const gid = state.deletingUserGroupId;
+      state.deletingUserGroupId = null;
+      closeModal('modal-delete-group');
+      if (gid) await deleteUserGroupWithUndo(gid, true);
     });
 
     document.getElementById('btn-probe-retune')?.addEventListener('click', () => runAutoBenchmark());
@@ -8308,6 +11174,8 @@
     bindStandardModal('modal-help', ['btn-close-help']);
     bindStandardModal('modal-confirm', ['btn-close-confirm', 'btn-confirm-cancel']);
     bindStandardModal('modal-site-meta', ['btn-close-site-meta', 'btn-site-meta-cancel']);
+    bindStandardModal('modal-user-group', ['btn-close-user-group', 'btn-user-group-cancel']);
+    bindStandardModal('modal-delete-group', ['btn-close-delete-group', 'btn-delete-group-cancel']);
     bindStandardModal('modal-probe-picker', ['btn-close-probe-picker', 'btn-probe-picker-done']);
     bindStandardModal('modal-app-update', ['btn-close-update-modal', 'btn-update-later']);
     bindWelcomeEvents();
@@ -8315,10 +11183,11 @@
 
   async function init() {
     window.ThemeManager.init({ defaultTheme: 'monochrome', defaultMode: 'dark' });
-    window.ThemeManager.subscribe(({ resolvedMode, highContrast }) => {
+    window.ThemeManager.subscribe(({ resolvedMode, highContrast, theme }) => {
       invoke?.('update_window_theme', {
         isDark: resolvedMode === 'dark',
         highContrast: Boolean(highContrast),
+        theme: theme || window.ThemeManager.getTheme(),
       });
     });
 
@@ -8330,29 +11199,52 @@
     setupPortalDropdowns();
     bindEvents();
 
+    let restoredTab = 'home';
     if (invoke) {
       try {
-        const win11 = await invoke('is_win11_cmd');
+        const [
+          win11,
+          appVer,
+          hubInst,
+          cfg,
+          driverSt,
+          driverInst,
+          snap,
+          tgSnap,
+          lastTab,
+        ] = await Promise.all([
+          invoke('is_win11_cmd'),
+          invoke('get_app_version_cmd'),
+          invoke('get_hub_installed_cmd'),
+          invoke('get_config'),
+          invoke('get_driver_status'),
+          invoke('is_driver_installing'),
+          invoke('get_engine_snapshot'),
+          invoke('get_tg_proxy_snapshot_cmd'),
+          invoke('get_last_active_tab_cmd').catch(() => 'home'),
+        ]);
         document.documentElement.classList.add(win11 ? 'win11' : 'win10');
 
-        state.appVersion = await invoke('get_app_version_cmd');
-        state.hubInstalled = Boolean(await invoke('get_hub_installed_cmd'));
-        state.config = await invoke('get_config');
+        state.appVersion = appVer;
+        state.hubInstalled = Boolean(hubInst);
+        state.config = cfg;
         syncBenchmarkBaseline(state.config, true);
-        await refreshAdblockRuleCount();
         if (state.config.theme) window.ThemeManager.setTheme(state.config.theme, true);
         if (state.config.theme_mode) window.ThemeManager.setMode(state.config.theme_mode, true);
         window.ThemeManager.setHighContrast(Boolean(state.config.high_contrast), true);
+        window.ThemeManager.setReduceMotion(Boolean(state.config.reduce_motion), true);
         if (state.config.language) window.I18nManager.setLanguage(state.config.language, true);
         updateVersionBadges();
 
-        state.driverStatus = await invoke('get_driver_status');
-        state.driverInstalling = await invoke('is_driver_installing');
-        state.snapshot = await invoke('get_engine_snapshot');
-        state.tgProxy = await invoke('get_tg_proxy_snapshot_cmd');
+        state.driverStatus = driverSt;
+        state.driverInstalling = Boolean(driverInst);
+        state.snapshot = snap;
+        state.tgProxy = tgSnap;
         state.wasBypassRunning = Boolean(state.snapshot?.running);
-        state.hostsStatus = await invoke('get_hosts_status_cmd');
-        state.vpnStatus = await invoke('get_vpn_status_cmd');
+        if (typeof lastTab === 'string' && lastTab) {
+          restoredTab = lastTab;
+        }
+        refreshAdblockRuleCount().catch(() => {});
       } catch (err) {
         console.error('Bootstrap error:', err);
       }
@@ -8490,8 +11382,15 @@
             const el = document.getElementById(id);
             if (el) el.style.width = `${pct}%`;
           });
+          updateBenchmarkCardHighlight(p.strategy_id);
         });
       }
+    }
+
+    if (restoredTab && restoredTab !== 'home') {
+      state.activeTab = restoredTab;
+      document.querySelectorAll('#main-nav .nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === restoredTab));
+      document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${restoredTab}`));
     }
 
     renderAll();
@@ -8508,6 +11407,7 @@
       await invoke('update_window_theme', {
         isDark: window.ThemeManager.getResolvedMode() === 'dark',
         highContrast: window.ThemeManager.getHighContrast(),
+        theme: window.ThemeManager.getTheme(),
       });
       await invoke('window_show', { startMinimized: startMin });
 
@@ -8539,14 +11439,26 @@
       await syncThemeAndLangFromHub();
     }, 2000);
 
+    let telemetryTick = 0;
     setInterval(() => {
       if (document.hidden) return;
-      pollRuntimeTelemetry();
+      telemetryTick = (telemetryTick + 1) % 2;
+      if (telemetryTick === 0) {
+        pollRuntimeTelemetry();
+      } else if (state.activeTab === 'home' && state.snapshot?.running) {
+        state.snapshot.uptime_secs = (state.snapshot.uptime_secs || 0) + 1;
+        const uptimeEl = document.getElementById('stat-uptime');
+        if (uptimeEl) uptimeEl.textContent = formatUptime(state.snapshot.uptime_secs);
+      }
     }, 1000);
+    if (restoredTab === 'diagnostics') {
+      setTimeout(() => refreshDiagnostics(false), 150);
+    }
+    setTimeout(() => refreshHostsStatus(), 180);
     if (state.snapshot?.running && !state.benchmarkRunning) {
       setTimeout(() => runServiceProbes(), 350);
     }
-    setTimeout(() => refreshVpnStatus(), 550);
+    setTimeout(() => refreshVpnStatus(), 480);
     setTimeout(() => checkForAppUpdates(false), 750);
   }
 

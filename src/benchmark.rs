@@ -29,8 +29,10 @@ fn extract_ggc_host_from_html(html: &str) -> Option<String> {
     while let Some(pos) = search.find(".googlevideo.com") {
         let prefix = &search[..pos];
         let host_start = prefix
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         let candidate = format!("{}.googlevideo.com", &prefix[host_start..]);
         if candidate.starts_with("rr")
@@ -150,6 +152,50 @@ pub struct BenchmarkSummary {
     pub best_strategy_name: Option<String>,
     pub best_score: u8,
     pub synthesized_profile: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleStrategyTestResult {
+    pub strategy_id: String,
+    pub strategy_name: String,
+    pub score: u8,
+    pub reachable_count: usize,
+    pub total_count: usize,
+    pub avg_latency_ms: Option<u64>,
+    pub probes: Vec<ServiceProbeResult>,
+}
+
+static STRATEGY_TEST_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_strategy_test_busy() -> bool {
+    STRATEGY_TEST_BUSY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+struct StrategyTestBusyGuard;
+
+impl StrategyTestBusyGuard {
+    fn acquire() -> Option<Self> {
+        if STRATEGY_TEST_BUSY
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for StrategyTestBusyGuard {
+    fn drop(&mut self) {
+        STRATEGY_TEST_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 async fn measure_tcp_rtt(url: &str) -> Option<u64> {
@@ -1855,6 +1901,14 @@ pub async fn run_strategy_benchmark(
     engine: Arc<EngineBridge>,
     cfg: &mut AppConfig,
 ) -> Result<BenchmarkSummary, String> {
+    let _busy = StrategyTestBusyGuard::acquire().ok_or_else(|| {
+        loc(
+            "Проверка стратегии уже выполняется – дождитесь завершения",
+            "A strategy test is already in progress – please wait",
+        )
+        .to_string()
+    })?;
+
     let mut targets: Vec<ProbeTarget> = cfg
         .probe_targets
         .iter()
@@ -1893,6 +1947,7 @@ pub async fn run_strategy_benchmark(
                     related_domains: info.related_domains,
                     enabled: true,
                     list_kind: SiteListKind::Include,
+                    group_id: None,
                     tags: Vec::new(),
                     note: String::new(),
                 });
@@ -2383,19 +2438,7 @@ pub async fn run_strategy_benchmark(
     let best_after_phase3 = best_profile.as_ref().map(|b| b.score).unwrap_or(0);
     if best_after_phase3 < 100 {
         let mut sorted_parents = finalist_pool.clone();
-        sorted_parents.sort_by(|a, b| {
-            if is_better(
-                &a.strategy,
-                a.score,
-                a.priority,
-                a.avg_latency,
-                &Some(b.clone()),
-            ) {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        });
+        sorted_parents.sort_by_key(candidate_sort_key);
         let parent_strategies: Vec<StrategyProfile> = if sorted_parents.is_empty() {
             best_profile
                 .as_ref()
@@ -2521,20 +2564,7 @@ pub async fn run_strategy_benchmark(
     let ggc_discovered_late =
         has_youtube_target && !ggc_known_before_phase1 && get_cached_youtube_ggc_url().is_some();
     if let Some(best_raw_score) = best_profile.as_ref().map(|b| b.score).filter(|&s| s > 0) {
-        finalist_pool.sort_by(|a, b| {
-            let a_better = is_better(
-                &a.strategy,
-                a.score,
-                a.priority,
-                a.avg_latency,
-                &Some(b.clone()),
-            );
-            if a_better {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        });
+        finalist_pool.sort_by_key(candidate_sort_key);
         let top_finalists = select_diverse_finalists(&finalist_pool, best_raw_score, 3);
 
         if top_finalists.len() >= 2 || (top_finalists.len() == 1 && ggc_discovered_late) {
@@ -2805,6 +2835,150 @@ pub async fn run_strategy_benchmark(
         best_strategy_name: best_name,
         best_score,
         synthesized_profile,
+    })
+}
+
+pub async fn test_single_strategy(
+    engine: Arc<EngineBridge>,
+    cfg: &AppConfig,
+    strategy_id: &str,
+) -> Result<SingleStrategyTestResult, String> {
+    let _busy = StrategyTestBusyGuard::acquire().ok_or_else(|| {
+        loc(
+            "Проверка стратегии уже выполняется – дождитесь завершения",
+            "A strategy test is already in progress – please wait",
+        )
+        .to_string()
+    })?;
+
+    let target_strat = cfg
+        .strategies
+        .iter()
+        .find(|s| s.id == strategy_id)
+        .cloned()
+        .ok_or_else(|| {
+            loc("Стратегия не найдена", "Strategy not found").to_string()
+        })?;
+
+    let mut targets: Vec<ProbeTarget> = cfg
+        .probe_targets
+        .iter()
+        .filter(|t| t.enabled && cfg.is_probe_target_in_lists(t))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        targets = cfg
+            .probe_targets
+            .iter()
+            .filter(|t| t.enabled)
+            .cloned()
+            .collect();
+    }
+    if targets.is_empty() {
+        return Err(loc(
+            "Нет активных целей для проверки",
+            "No enabled probe targets to test",
+        )
+        .to_string());
+    }
+
+    let was_running = engine.is_running();
+    let is_active = cfg.active_strategy_id == target_strat.id;
+
+    let probes = if was_running && is_active {
+        probe_services_inner(&targets, true, None).await
+    } else {
+        let mut bench_cfg = cfg.clone();
+        bench_cfg.user_include_enabled = true;
+        for target in &targets {
+            for (u_idx, raw_url) in std::iter::once(&target.url)
+                .chain(target.extra_urls.iter())
+                .enumerate()
+            {
+                if let Ok(info) = parse_site_input(raw_url) {
+                    bench_cfg.user_sites.push(UserSiteEntry {
+                        id: format!("single-test-{}-{u_idx}", target.id),
+                        label: info.label,
+                        domain: info.domain,
+                        original_url: None,
+                        related_domains: info.related_domains,
+                        enabled: true,
+                        list_kind: SiteListKind::Include,
+                        group_id: None,
+                        tags: Vec::new(),
+                        note: String::new(),
+                    });
+                }
+            }
+        }
+
+        engine.hot_swap_strategy(&bench_cfg, target_strat.clone())?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let res = probe_services_inner(&targets, true, None).await;
+
+        if was_running {
+            if let Some(orig) = cfg
+                .strategies
+                .iter()
+                .find(|s| s.id == cfg.active_strategy_id)
+                .cloned()
+            {
+                if engine.hot_swap_strategy(cfg, orig).is_err() {
+                    let _ = engine.start(cfg, None);
+                }
+            } else {
+                let _ = engine.start(cfg, None);
+            }
+        } else {
+            let _ = engine.stop();
+        }
+        res
+    };
+
+    let total_count = probes.len().max(1);
+    let reachable_count = probes.iter().filter(|p| p.reachable).count();
+    let score = ((reachable_count * 100) / total_count) as u8;
+
+    let mut ttfb_vals: Vec<u64> = probes.iter().filter_map(|p| p.latency_ms).collect();
+    let avg_ttfb = trimmed_mean(&mut ttfb_vals);
+    let mut tcp_vals: Vec<u64> = probes.iter().filter_map(|p| p.tcp_rtt_ms).collect();
+    let avg_latency_ms = trimmed_mean(&mut tcp_vals).or(avg_ttfb);
+
+    engine.push_log(
+        if score >= 70 { "success" } else { "info" },
+        if is_english() {
+            format!(
+                "Quick test \"{}\": {}% ({}/{}){}",
+                target_strat.name,
+                score,
+                reachable_count,
+                total_count,
+                avg_latency_ms
+                    .map(|ms| format!(", {} ms", ms))
+                    .unwrap_or_default()
+            )
+        } else {
+            format!(
+                "Быстрый тест «{}»: {}% ({}/{}){}",
+                target_strat.name,
+                score,
+                reachable_count,
+                total_count,
+                avg_latency_ms
+                    .map(|ms| format!(", {} мс", ms))
+                    .unwrap_or_default()
+            )
+        },
+    );
+
+    Ok(SingleStrategyTestResult {
+        strategy_id: target_strat.id,
+        strategy_name: target_strat.name,
+        score,
+        reachable_count,
+        total_count,
+        avg_latency_ms,
+        probes,
     })
 }
 
@@ -3122,6 +3296,28 @@ fn strategy_stability_tier(strategy: &StrategyProfile) -> u8 {
 }
 
 const STABILITY_LATENCY_MARGIN_MS: u64 = 60;
+
+fn candidate_sort_key(
+    c: &BestCandidate,
+) -> (
+    std::cmp::Reverse<u16>,
+    std::cmp::Reverse<u8>,
+    std::cmp::Reverse<u8>,
+    u64,
+    u64,
+    u64,
+) {
+    let tier = strategy_stability_tier(&c.strategy);
+    let tier_penalty = u64::from(5u8.saturating_sub(tier)) * (STABILITY_LATENCY_MARGIN_MS / 2);
+    (
+        std::cmp::Reverse(c.priority.weighted_score),
+        std::cmp::Reverse(c.score),
+        std::cmp::Reverse(c.priority.core_ok_count),
+        c.priority.core_latency_ms.saturating_add(tier_penalty),
+        c.priority.core_latency_ms,
+        c.avg_latency.unwrap_or(u64::MAX),
+    )
+}
 
 fn is_better(
     candidate: &StrategyProfile,
@@ -3521,5 +3717,15 @@ mod tests {
         fo_tested.insert(strategy_structural_key(&fake_only));
         let fo_muts = build_targeted_mutations(&[fake_only.clone()], &fo_tested, 8);
         assert!(fo_muts.iter().all(|m| m.split_positions == fake_only.split_positions));
+    }
+
+    #[test]
+    fn extract_ggc_host_handles_multibyte_utf8_prefix() {
+        let html = "Привет — «rr3---sn-4g5e6nze.googlevideo.com» тест";
+        assert_eq!(
+            extract_ggc_host_from_html(html).as_deref(),
+            Some("rr3---sn-4g5e6nze.googlevideo.com")
+        );
+        assert_eq!(extract_ggc_host_from_html("Доступ ограничен — .googlevideo.com"), None);
     }
 }
