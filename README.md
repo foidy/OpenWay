@@ -29,10 +29,12 @@
 ### ✨ Возможности
 
 - **Автоподбор под провайдера** – в один клик тестирует профили и выбирает оптимальный вариант под вашу сеть без ручной настройки.
-- **Списки сервисов и исключений** – готовые категории (**YouTube / Google**, **Discord**, **Telegram Web**, соцсети, стриминг, разработка, **игры**: Photon, Steam, Riot, Roblox, Epic, EA, Blizzard и др.) + удобное добавление своих ссылок, внешних списков и локальных файлов (`.json`, `.txt`, `.list`, `hosts`). Российские банки, Госуслуги и локальные сети всегда работают напрямую.
+- **Списки сервисов и исключений** – готовые категории (**YouTube / Google**, **Discord**, **Telegram Web**, соцсети, стриминг, разработка, **игры**: Photon, Steam, Riot, Roblox, Epic, EA, Blizzard и др.) + удобное добавление своих ссылок, внешних списков и локальных файлов (`.json`, `.txt`, `.list`). Российские банки, Госуслуги и локальные сети всегда работают напрямую.
 - **Антиреклама и защита DNS** – локально фильтрует рекламу и трекеры без изменения системных настроек DNS Windows. Поддерживает защищённый DNS (DoH) для зарубежных доменов.
+- **Управление файлом `hosts`** – подключение и обновление внешних списков `hosts` по ссылке (включая GitHub / raw) с группировкой по `#`-секциям, добавление своих записей, управление системными строками и пакетное сохранение одной кнопкой. Управляемый блок помечается маркерами OpenWay и автоматически исключается из DPI-обхода во избежание конфликтов.
 - **Прокси для Telegram Desktop** – встроенный локальный прокси с автоподбором порта и подключением в один клик.
-- **Диагностика сети** – проверяет службу OpenWay, сетевой драйвер, DNS, конфликтующие записи в `hosts` (с резервной копией на Рабочий стол) и активные VPN. Есть кнопка быстрого сброса драйвера.
+- **Опциональная поддержка Cloudflare WARP** – быстрое управление официальным сторонним клиентом Cloudflare WARP прямо из OpenWay и трея (установка в один клик, автоматическая пауза основного обхода на время работы WARP и учёт исключений OpenWay).
+- **Диагностика сети** – проверяет службу OpenWay, сетевой драйвер, DNS, сторонние конфликтующие записи в `hosts` (с резервной копией на Рабочий стол) и активные VPN. Есть кнопка быстрого сброса драйвера.
 - **Автономное оформление и связь с FoidyHub** – 3 темы (**Монохром**, **Фиолетовая**, **Контрастная OLED**), тёмный / светлый / системный режим, высокий контраст и язык (**Русский / English**). Если установлен [FoidyHub](https://github.com/foidy/FoidyHub), можно включить синхронизацию оформления.
 - **Без телеметрии** – настройки и списки сайтов хранятся только локально на вашем ПК.
 
@@ -58,7 +60,7 @@
 
 ### 🛡️ Фоновая служба Foidy OpenWay
 
-Для запуска сетевого драйвера **WinDivert** Windows требует системных прав, поэтому OpenWay разделён на **фоновую службу (`FoidyOpenWayService`)** и **обычное приложение**:
+Для запуска сетевого драйвера **WinDivert** и безопасного изменения системного файла `hosts` Windows требует системных прав, поэтому OpenWay разделён на **фоновую службу (`FoidyOpenWayService`)** и **обычное приложение**:
 
 - Права Администратора запрашиваются только один раз при установке (или при первом запуске, если служба ещё не установлена).
 - Состояние службы отображается во вкладке **Диагностика**.
@@ -91,6 +93,8 @@
 
 - Лицензия: **GNU Affero General Public License v3.0 (AGPL-3.0)** – см. [LICENSE](LICENSE) и [NOTICE](NOTICE) (условия разделов 7(b) и 7(e) по сохранению авторства **Foidy Technologies / foidy** и товарным знакам).
 - Сетевой драйвер: **WinDivert v2.2.2** (Copyright © basil00, [reqrypt.org/windivert.html](https://reqrypt.org/windivert.html), LGPLv3 / GPLv2+).
+- Опциональная интеграция с **Cloudflare WARP**: **Cloudflare** и **Cloudflare WARP** являются товарными знаками Cloudflare, Inc. Foidy OpenWay не связан с Cloudflare и не содержит в своём составе бинарников или установщика WARP – при желании официальный клиент загружается пользователем напрямую из официальных источников Cloudflare / Winget и регулируется [условиями использования Cloudflare](https://www.cloudflare.com/application/terms/).
+- Внешние списки `hosts`: Foidy OpenWay не включает и не предустанавливает сторонние списки `hosts`. Любые внешние ссылки и пользовательские записи добавляются пользователем вручную и записываются в системный файл `hosts` только после явного подтверждения. Foidy OpenWay не контролирует сторонние источники и не несёт ответственности за их доступность, достоверность или безопасность указанных в них IP-адресов.
 - Все сторонние товарные знаки, логотипы, названия продуктов и домены, упоминаемые для совместимости, определения конфликтов или маршрутизации, принадлежат их правообладателям. Пользователь самостоятельно несёт ответственность за соблюдение применимого законодательства и условий использования сторонних сервисов.
 
 ---
@@ -99,15 +103,17 @@
 
 **Foidy OpenWay** is a standalone Windows app that restores stable connections to web services and online games affected by packet-level filtering (DPI) without reducing speed or changing your IP address.
 
-No FoidyHub installation is required. Includes one-click ISP auto-tuning, flexible site and exclusion lists, local AdBlocker, DNS protection, Telegram Desktop proxy, diagnostics, and automatic updates.
+No FoidyHub installation is required. Includes one-click ISP auto-tuning, flexible site and exclusion lists, `hosts` file management, local AdBlocker, DNS protection, Telegram Desktop proxy, diagnostics, and automatic updates.
 
 ### ✨ Features
 
 - **ISP Auto-Tuning** – benchmarks profiles and selects the best setup for your connection in one click.
-- **Site & Exclusion Lists** – built-in categories (**YouTube / Google**, **Discord**, **Telegram Web**, Social, Streaming, Dev, **Games**: Photon, Steam, Riot, Roblox, Epic, EA, Blizzard, etc.) plus custom domains, external lists, and local files (`.json`, `.txt`, `.list`, `hosts`). Banking and local networks always stay direct.
+- **Site & Exclusion Lists** – built-in categories (**YouTube / Google**, **Discord**, **Telegram Web**, Social, Streaming, Dev, **Games**: Photon, Steam, Riot, Roblox, Epic, EA, Blizzard, etc.) plus custom domains, external lists, and local files (`.json`, `.txt`, `.list`). Banking and local networks always stay direct.
 - **AdBlocker & DNS Protection** – filters ads and trackers locally without changing Windows DNS settings, with optional DNS-over-HTTPS (DoH) for international domains.
+- **`hosts` File Manager** – subscribe to and refresh external `hosts` lists by URL (including GitHub / raw) grouped by `#` sections, add custom entries, toggle existing system lines, and save changes in one batch. Managed entries are isolated with OpenWay markers and automatically excluded from DPI desync to avoid conflicts.
 - **Telegram Desktop Proxy** – built-in local proxy with automatic port selection and one-click setup.
-- **Diagnostics** – checks the OpenWay background service, network driver, DNS, `hosts` overrides (with Desktop backup), and active VPNs, plus one-click driver reset.
+- **Optional Cloudflare WARP Support** – quick control of the official third-party Cloudflare WARP client from OpenWay and the system tray (one-click install, automatic pause of the main bypass while WARP is active, and OpenWay exclusion routing).
+- **Diagnostics** – checks the OpenWay background service, network driver, DNS, third-party `hosts` overrides (with Desktop backup), and active VPNs, plus one-click driver reset.
 - **Standalone Appearance & Optional FoidyHub Sync** – 3 themes (**Monochrome**, **Purple**, **High Contrast OLED**), Dark / Light / System modes, High Contrast, and RU / EN interface. Optional FoidyHub sync is available if FoidyHub is installed (off by default).
 - **Zero Telemetry** – all settings and lists remain strictly local on your PC.
 
@@ -129,7 +135,7 @@ Updates are checked automatically (or manually under **Settings → About → Ch
 
 ### 🛡️ Foidy OpenWay Background Service
 
-Windows requires system privileges to run the **WinDivert** driver and recover the `hosts` file. OpenWay separates this into a **background service (`FoidyOpenWayService`)** and a **standard desktop app**:
+Windows requires system privileges to run the **WinDivert** driver and safely manage or recover the `hosts` file. OpenWay separates this into a **background service (`FoidyOpenWayService`)** and a **standard desktop app**:
 
 - Administrator permission is only needed once during installation (or first launch if the service is not yet installed).
 - Service health is shown on the **Diagnostics** tab.
@@ -150,5 +156,9 @@ Windows requires system privileges to run the **WinDivert** driver and recover t
 ### 📄 License
 
 Licensed under **GNU Affero General Public License v3.0 (AGPL-3.0)** – see [LICENSE](LICENSE) and [NOTICE](NOTICE) (including Section 7(b) attribution and Section 7(e) trademark terms for **Foidy Technologies**). Uses **WinDivert v2.2.2** (LGPLv3 / GPLv2+).
+
+Optional **Cloudflare WARP** integration: **Cloudflare** and **Cloudflare WARP** are trademarks of Cloudflare, Inc. Foidy OpenWay is not affiliated with or endorsed by Cloudflare, Inc., and does not bundle or redistribute any Cloudflare binaries or installers. When enabled by the user, the official client is obtained directly from official Cloudflare / Winget sources and is governed by the [Cloudflare Application Terms of Service](https://www.cloudflare.com/application/terms/).
+
+External `hosts` lists: Foidy OpenWay does not bundle or pre-configure any third-party `hosts` lists. Any external URLs or custom entries are added by the user and written to the system `hosts` file only upon explicit confirmation. Foidy OpenWay does not control third-party sources and is not responsible for their availability, accuracy, or the security of any IP addresses they specify.
 
 All third-party trademarks, logos, product names, and domain names referenced for compatibility, conflict detection, or routing belong to their respective owners. Users are solely responsible for ensuring their use complies with applicable local laws and the terms of third-party services.

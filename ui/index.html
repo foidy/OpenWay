@@ -17,7 +17,7 @@
       <div class="titlebar-brand" data-tauri-drag-region>
         <img src="icon.png" alt="" class="titlebar-icon" draggable="false" data-tauri-drag-region />
         <span class="titlebar-title" data-i18n="app.name" data-tauri-drag-region>Foidy OpenWay</span>
-        <span id="titlebar-version-tag" class="titlebar-version-tag" data-i18n="app.version" data-tauri-drag-region>v1.0.4</span>
+        <span id="titlebar-version-tag" class="titlebar-version-tag" data-i18n="app.version" data-tauri-drag-region>v1.0.5</span>
       </div>
 
       <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
@@ -137,6 +137,15 @@
           <line x1="8" y1="8" x2="16" y2="16"></line>
         </svg>
         <span data-i18n="tabs.adblock">Антиреклама</span>
+      </button>
+      <button class="nav-tab" data-tab="hosts" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="3" width="20" height="7" rx="2"></rect>
+          <rect x="2" y="14" width="20" height="7" rx="2"></rect>
+          <line x1="6" y1="6.5" x2="6.01" y2="6.5"></line>
+          <line x1="6" y1="17.5" x2="6.01" y2="17.5"></line>
+        </svg>
+        <span data-i18n="tabs.hosts">Hosts</span>
       </button>
       <button class="nav-tab" data-tab="sources" type="button">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -356,7 +365,6 @@
                   </svg>
                 </button>
               </div>
-              <p class="strategy-quick-desc" id="home-strategy-desc"></p>
             </div>
 
             <div class="card panel-card">
@@ -367,7 +375,7 @@
               <div class="compact-row">
                 <div class="compact-row-info">
                   <span class="compact-label" data-i18n="home.gameFilter">Игровой фильтр</span>
-                  <span class="compact-sub" data-i18n="home.gameFilterDesc">Включить обход для игровых и голосовых серверов</span>
+                  <span class="compact-sub" data-i18n="home.gameFilterDesc">Игровые и голосовые серверы</span>
                 </div>
                 <label class="toggle-switch">
                   <input type="checkbox" id="toggle-home-game-filter" />
@@ -408,6 +416,25 @@
                   </label>
                 </div>
               </div>
+
+              <div class="compact-row" id="row-home-warp">
+                <div class="compact-row-info">
+                  <span class="compact-label" data-i18n="home.warpTitle">Cloudflare WARP</span>
+                  <span class="compact-sub" id="home-warp-status" data-i18n="home.warpDisconnected">Выключен</span>
+                </div>
+                <div class="compact-row-actions">
+                  <button
+                    id="btn-home-warp-install"
+                    class="btn-secondary btn-sm hidden"
+                    type="button"
+                    data-i18n="home.warpInstall"
+                  >Установить</button>
+                  <label class="toggle-switch" id="wrap-home-warp-toggle">
+                    <input type="checkbox" id="toggle-home-warp" />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -438,10 +465,7 @@
 
       <section id="tab-strategies" class="tab-pane">
         <div class="page-head">
-          <div>
-            <h2 class="page-title" data-i18n="strategies.title">Стратегии обхода</h2>
-            <p class="page-sub" data-i18n="strategies.subtitle"></p>
-          </div>
+          <h2 class="page-title" data-i18n="strategies.title">Стратегии</h2>
           <div class="page-actions">
             <button id="btn-strat-benchmark" class="btn-primary" type="button">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -514,10 +538,7 @@
 
       <section id="tab-lists" class="tab-pane">
         <div class="page-head">
-          <div>
-            <h2 class="page-title" data-i18n="lists.title">Сайты и списки обхода</h2>
-            <p class="page-sub" data-i18n="lists.subtitle"></p>
-          </div>
+          <h2 class="page-title" data-i18n="lists.title">Списки</h2>
           <div class="segmented-tabs" id="lists-kind-tabs">
             <button class="seg-btn active" data-list-view="include" type="button" data-i18n="lists.tabInclude">Обход</button>
             <button class="seg-btn" data-list-view="exclude" type="button" data-i18n="lists.tabExclude">Исключения</button>
@@ -667,10 +688,7 @@
 
       <section id="tab-adblock" class="tab-pane">
         <div class="page-head">
-          <div>
-            <h2 class="page-title" data-i18n="adblock.title">Антиреклама и приватность</h2>
-            <p class="page-sub" data-i18n="adblock.subtitle"></p>
-          </div>
+          <h2 class="page-title" data-i18n="adblock.title">Антиреклама</h2>
           <div class="segmented-tabs" id="adblock-view-tabs">
             <button class="seg-btn active" data-ab-view="categories" type="button" data-i18n="adblock.tabCategories">Категории</button>
             <button class="seg-btn" data-ab-view="rules" type="button" data-i18n="adblock.tabRules">Мои правила</button>
@@ -785,12 +803,178 @@
         </div>
       </section>
 
+      <section id="tab-hosts" class="tab-pane">
+        <div class="page-head">
+          <h2 class="page-title" data-i18n="hosts.title">Hosts</h2>
+          <div class="segmented-tabs" id="hosts-view-tabs">
+            <button class="seg-btn active" data-hosts-view="sources" type="button" data-i18n="hosts.tabSources">Списки</button>
+            <button class="seg-btn" data-hosts-view="custom" type="button" data-i18n="hosts.tabCustom">Мои записи</button>
+            <button class="seg-btn" data-hosts-view="system" type="button" data-i18n="hosts.tabSystem">Текущий файл</button>
+          </div>
+        </div>
+
+        <div id="hosts-master-card" class="card adblock-master-card">
+          <div class="adblock-master-left">
+            <div class="site-icon-box tone-hosts" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="3" width="20" height="7" rx="2"></rect>
+                <rect x="2" y="14" width="20" height="7" rx="2"></rect>
+                <line x1="6" y1="6.5" x2="6.01" y2="6.5"></line>
+                <line x1="6" y1="17.5" x2="6.01" y2="17.5"></line>
+              </svg>
+            </div>
+            <div class="site-info">
+              <div class="site-title-row">
+                <span class="site-title" data-i18n="hosts.masterTitle">Управление hosts через OpenWay</span>
+                <span id="hosts-active-badge" class="badge badge-success">Активно: 0</span>
+                <span id="hosts-bypass-badge" class="badge hidden"></span>
+                <span id="hosts-dirty-badge" class="badge badge-warn hidden" data-i18n="hosts.unsavedBadge">Есть изменения</span>
+              </div>
+              <div class="site-sub" data-i18n="hosts.masterDesc"></div>
+            </div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="toggle-hosts-managed" />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div id="hosts-action-bar" class="card hosts-action-bar">
+          <div class="hosts-action-left">
+            <span class="hosts-action-dot" aria-hidden="true"></span>
+            <span id="hosts-action-status" class="hosts-action-status" data-i18n="hosts.statusSaved">Изменения применены</span>
+          </div>
+          <div class="hosts-action-buttons">
+            <button id="btn-hosts-refresh-all" class="btn-secondary btn-sm" type="button" data-i18n="hosts.refreshAll">Обновить списки</button>
+            <button id="btn-hosts-reset-file" class="btn-secondary btn-sm" type="button" data-i18n="hosts.resetBtn">Сбросить hosts</button>
+            <button id="btn-hosts-discard" class="btn-secondary btn-sm" type="button" data-i18n="hosts.discardBtn" disabled>Отменить</button>
+            <button id="btn-hosts-save" class="btn-primary btn-sm" type="button" data-i18n="hosts.saveBtn" disabled>Сохранить изменения</button>
+          </div>
+        </div>
+
+        <div id="hosts-pane-sources">
+          <div class="card add-bar-card">
+            <div class="add-bar-row">
+              <input
+                type="text"
+                id="input-hosts-source-name"
+                class="text-input input-label-narrow"
+                data-i18n-placeholder="hosts.sourceNamePlaceholder"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <input
+                type="text"
+                id="input-hosts-source-url"
+                class="text-input flex-grow"
+                data-i18n-placeholder="hosts.sourceUrlPlaceholder"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="btn-add-hosts-source" class="btn-primary" type="button">
+                <span data-i18n="hosts.addSourceBtn">Загрузить</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="hosts-sources-search-wrap" class="search-wrap hidden" data-i18n-tooltip="help.quickSearch" data-tooltip-hotkey="Ctrl + F">
+            <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input
+              type="text"
+              id="input-hosts-search"
+              class="text-input search-input"
+              data-i18n-placeholder="hosts.searchPlaceholder"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button
+              id="btn-clear-hosts-search"
+              class="search-clear-btn hidden"
+              type="button"
+              data-i18n-tooltip="lists.clearSearch"
+              data-tooltip-hotkey="Esc"
+              data-i18n-aria="lists.clearSearch"
+            >
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+
+          <div id="hosts-sources-list" class="sites-grid"></div>
+        </div>
+
+        <div id="hosts-pane-custom" class="hidden">
+          <div class="card add-bar-card">
+            <div class="add-bar-row hosts-custom-add-row">
+              <input
+                type="text"
+                id="input-hosts-custom-ip"
+                class="text-input hosts-input-ip"
+                data-i18n-placeholder="hosts.ipPlaceholder"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <input
+                type="text"
+                id="input-hosts-custom-domain"
+                class="text-input flex-grow"
+                data-i18n-placeholder="hosts.domainPlaceholder"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <input
+                type="text"
+                id="input-hosts-custom-comment"
+                class="text-input hosts-input-comment"
+                data-i18n-placeholder="hosts.commentPlaceholder"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="btn-cancel-hosts-custom-edit" class="btn-secondary hidden" type="button" data-i18n="hosts.cancelEdit">Отмена</button>
+              <button id="btn-add-hosts-custom" class="btn-primary" type="button">
+                <span id="btn-add-hosts-custom-label" data-i18n="hosts.addEntryBtn">Добавить</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="hosts-custom-list" class="sites-grid"></div>
+        </div>
+
+        <div id="hosts-pane-system" class="hidden">
+          <div class="section-row-head adblock-section-head">
+            <div class="section-heading-group">
+              <h3 class="section-heading" data-i18n="hosts.systemEntriesHeading">Существующие сторонние записи</h3>
+              <span id="hosts-system-count" class="badge">0</span>
+            </div>
+            <div class="page-actions">
+              <button id="btn-hosts-reload-file" class="btn-secondary btn-sm" type="button" data-i18n="hosts.reloadFile">Перечитать файл</button>
+            </div>
+          </div>
+          <div id="hosts-system-list" class="sites-grid"></div>
+
+          <div class="section-row-head adblock-section-head">
+            <div class="section-heading-group">
+              <h3 class="section-heading" data-i18n="hosts.previewHeading">Предпросмотр итогового файла hosts</h3>
+              <span class="badge">C:\Windows\System32\drivers\etc\hosts</span>
+            </div>
+            <div class="page-actions">
+              <button id="btn-hosts-copy-preview" class="btn-secondary btn-sm" type="button" data-i18n="hosts.copyPreview">Копировать</button>
+            </div>
+          </div>
+          <div class="card hosts-preview-card">
+            <pre id="hosts-file-preview" class="hosts-preview-pre"></pre>
+          </div>
+        </div>
+      </section>
+
       <section id="tab-sources" class="tab-pane">
         <div class="page-head">
-          <div>
-            <h2 class="page-title" data-i18n="sources.title">Внешние источники и списки</h2>
-            <p class="page-sub" data-i18n="sources.subtitle"></p>
-          </div>
+          <h2 class="page-title" data-i18n="sources.title">Источники</h2>
           <div class="page-actions">
             <button id="btn-sources-refresh-all" class="btn-secondary" type="button">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -849,10 +1033,7 @@
 
       <section id="tab-diagnostics" class="tab-pane">
         <div class="page-head">
-          <div>
-            <h2 class="page-title" data-i18n="diagnostics.title">Диагностика</h2>
-            <p class="page-sub" data-i18n="diagnostics.subtitle"></p>
-          </div>
+          <h2 class="page-title" data-i18n="diagnostics.title">Диагностика</h2>
           <div class="page-actions">
             <button id="btn-diag-refresh" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.runCheck">Проверить</button>
             <button
@@ -1062,7 +1243,6 @@
                 <div class="setting-row" id="row-appearance-lang">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.languageLabel">Язык интерфейса</span>
-                    <span class="setting-subtext" data-i18n="settings.languageDesc">Язык меню, подсказок и уведомлений</span>
                   </div>
                   <div class="theme-mode-segmented" id="lang-switcher">
                     <button type="button" class="mode-seg-btn active" data-lang-val="ru" data-i18n-tooltip="settings.langRuTooltip">
@@ -1077,7 +1257,6 @@
                 <div class="setting-row" id="row-appearance-theme">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.themeLabel">Цветовая тема</span>
-                    <span class="setting-subtext" data-i18n="settings.themeDesc">Палитра интерфейса приложения</span>
                   </div>
                   <div class="custom-dropdown custom-dropdown-compact" id="dd-theme-preset">
                     <button class="dropdown-trigger" type="button">
@@ -1092,7 +1271,6 @@
                 <div class="setting-row" id="row-appearance-mode">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.modeLabel">Режим оформления</span>
-                    <span class="setting-subtext" data-i18n="settings.modeDesc">Тёмный, светлый или как в Windows</span>
                   </div>
                   <div class="theme-mode-segmented" id="theme-mode-switcher">
                     <button type="button" class="mode-seg-btn active" data-mode-val="dark" data-i18n-tooltip="settings.modeDarkTooltip">
@@ -1162,7 +1340,6 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.autostartWindows">Автозапуск с Windows</span>
-                    <span class="setting-subtext" data-i18n="settings.autostartWindowsDesc">Запускать Foidy OpenWay при входе в систему</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-autostart" />
@@ -1184,7 +1361,7 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.autoPauseOnVpn">Автопауза при включении VPN</span>
-                    <span class="setting-subtext" data-i18n="settings.autoPauseOnVpnDesc">Временно останавливать обход при запуске VPN и возвращать после отключения</span>
+                    <span class="setting-subtext" data-i18n="settings.autoPauseOnVpnDesc">Ставить обход на паузу, пока активен VPN</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-auto-pause-on-vpn" />
@@ -1197,7 +1374,6 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.minimizeToTray">Сворачивать в трей</span>
-                    <span class="setting-subtext" data-i18n="settings.minimizeToTrayDesc">Оставлять приложение в трее при закрытии окна</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-minimize-to-tray" />
@@ -1208,7 +1384,6 @@
                 <div class="setting-row" id="row-start-minimized">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.startMinimized">Запускать свёрнутым в трей</span>
-                    <span class="setting-subtext" data-i18n="settings.startMinimizedDesc">Сразу скрывать окно в область уведомлений при запуске</span>
                   </div>
                   <label class="toggle-switch" id="toggle-wrap-start-minimized">
                     <input type="checkbox" id="set-start-minimized" />
@@ -1271,7 +1446,7 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.youtubeWs">Ускорение загрузки YouTube</span>
-                    <span class="setting-subtext" data-i18n="settings.youtubeWsDesc">Включайте, если видео YouTube бесконечно загружается или зависает в начале. Если видео уже работает быстро, оставьте выключенным</span>
+                    <span class="setting-subtext" data-i18n="settings.youtubeWsDesc">Если видео бесконечно грузится в начале</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-youtube-ws" />
@@ -1292,6 +1467,57 @@
                       </svg>
                     </button>
                   </div>
+                </div>
+              </div>
+
+              <div class="settings-group" id="settings-warp-group">
+                <div class="setting-row" id="row-settings-warp-install">
+                  <div class="setting-info">
+                    <span class="setting-label" data-i18n="settings.warpClientLabel">Клиент Cloudflare WARP</span>
+                    <span class="setting-subtext" id="settings-warp-client-status" data-i18n="home.warpNotInstalled">Клиент не установлен</span>
+                  </div>
+                  <div class="settings-warp-actions">
+                    <button id="btn-settings-warp-install" class="btn-secondary btn-sm settings-action-btn" type="button" data-i18n="home.warpInstall">Установить</button>
+                    <button id="btn-settings-warp-show" class="btn-secondary btn-sm hidden" type="button" data-i18n="home.warpShow">Показать</button>
+                    <button id="btn-settings-warp-uninstall" class="btn-danger-outline btn-sm hidden" type="button" data-i18n="home.warpUninstall">Удалить</button>
+                  </div>
+                </div>
+
+                <div class="setting-row" id="row-warp-routing-mode">
+                  <div class="setting-info">
+                    <span class="setting-label" data-i18n="settings.warpRoutingMode">Маршрутизация</span>
+                    <span class="setting-subtext" data-i18n="settings.warpRoutingModeDesc">Учитывать исключения OpenWay или направлять весь трафик через WARP</span>
+                  </div>
+                  <div class="custom-dropdown custom-dropdown-compact" id="dd-warp-routing-mode">
+                    <button class="dropdown-trigger" type="button">
+                      <span class="dropdown-label" id="dd-warp-routing-mode-label" data-i18n="settings.warpModeExcludes">Исключения OpenWay</span>
+                      <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="m6 9 6 6 6-6" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="setting-row" id="row-warp-exclude-ru">
+                  <div class="setting-info">
+                    <span class="setting-label" data-i18n="settings.warpExcludeRu">Исключать *.ru, *.su, *.рф</span>
+                    <span class="setting-subtext" data-i18n="settings.warpExcludeRuDesc">Российские сайты открываются напрямую без WARP</span>
+                  </div>
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="set-warp-exclude-ru" />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+
+                <div class="setting-row" id="row-warp-force-h2">
+                  <div class="setting-info">
+                    <span class="setting-label" data-i18n="settings.warpForceH2">Режим повышенной совместимости</span>
+                    <span class="setting-subtext" data-i18n="settings.warpForceH2Desc">Повышает стабильность подключения при ограничениях провайдера</span>
+                  </div>
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="set-warp-force-h2" />
+                    <span class="toggle-slider"></span>
+                  </label>
                 </div>
               </div>
 
@@ -1363,7 +1589,6 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.exportProfileLabel">Экспорт профиля</span>
-                    <span class="setting-subtext" data-i18n="settings.exportProfileDesc">Сохранить настройки и списки в файл</span>
                   </div>
                   <button id="btn-export-profile" class="btn-secondary btn-sm settings-action-btn" type="button">
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1378,7 +1603,6 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.importProfileLabel">Импорт профиля</span>
-                    <span class="setting-subtext" data-i18n="settings.importProfileDesc">Загрузить настройки и списки из файла</span>
                   </div>
                   <button id="btn-import-profile" class="btn-secondary btn-sm settings-action-btn" type="button">
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1412,7 +1636,7 @@
               <div class="about-container">
                 <img src="icon.png" alt="Foidy OpenWay" class="about-logo" draggable="false" />
                 <h3 class="about-title" data-i18n="app.name">Foidy OpenWay</h3>
-                <span id="about-version-tag" class="about-ver">Версия 1.0.4</span>
+                <span id="about-version-tag" class="about-ver">Версия 1.0.5</span>
                 <p class="about-desc" data-i18n="settings.aboutDesc"></p>
 
                 <div class="about-actions-row">
@@ -1600,12 +1824,12 @@
         </div>
         <div class="update-modal-header-right">
           <div class="update-version-row">
-            <span id="update-cur-ver" class="update-ver-pill current">v1.0.4</span>
+            <span id="update-cur-ver" class="update-ver-pill current">v1.0.5</span>
             <svg class="update-ver-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
               <line x1="5" y1="12" x2="19" y2="12"></line>
               <polyline points="12 5 19 12 12 19"></polyline>
             </svg>
-            <span id="update-new-ver" class="update-ver-pill latest">v1.0.4</span>
+            <span id="update-new-ver" class="update-ver-pill latest">v1.0.5</span>
           </div>
           <button
             id="btn-close-update-modal"

@@ -77,6 +77,9 @@ enum ServiceRequest {
     InstallDriver,
     EmergencyResetDriver,
     ResetHostsOnly,
+    WriteHostsContent {
+        content: String,
+    },
     StopConflictingDpiTools,
     StopConflictingVpnTools {
         user_proxy_active: bool,
@@ -857,6 +860,12 @@ mod win_svc_host {
                 Ok(status) => ServiceResponse::Hosts(status),
                 Err(e) => ServiceResponse::Err(e),
             },
+            ServiceRequest::WriteHostsContent { content } => {
+                match crate::hosts::write_hosts_content_direct(&content) {
+                    Ok(status) => ServiceResponse::Hosts(status),
+                    Err(e) => ServiceResponse::Err(e),
+                }
+            }
             ServiceRequest::StopConflictingDpiTools => match stop_conflicting_dpi_tools() {
                 Ok(stopped) => ServiceResponse::StringList(stopped),
                 Err(e) => ServiceResponse::Err(e),
@@ -1368,6 +1377,35 @@ impl EngineBridge {
             }
         }
         reset_hosts_to_default()
+    }
+
+    pub fn write_hosts_content(&self, content: &str) -> Result<(HostsStatus, String), String> {
+        if self.should_use_service() {
+            match call_service_raw(ServiceRequest::WriteHostsContent {
+                content: content.to_string(),
+            }) {
+                Ok(ServiceResponse::Hosts(status)) => {
+                    crate::benchmark::clear_youtube_ggc_cache();
+                    return Ok((status, "service".to_string()));
+                }
+                Ok(ServiceResponse::Err(e)) => {
+                    if !e.contains("unknown variant") && !e.contains("Invalid request") {
+                        return Err(e);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.service_connected.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        if is_process_elevated() {
+            let status = crate::hosts::write_hosts_content_direct(content)?;
+            Ok((status, "direct".to_string()))
+        } else {
+            let status = crate::hosts::apply_hosts_via_uac_helper(content)?;
+            Ok((status, "uac".to_string()))
+        }
     }
 
     pub fn stop_conflicting_dpi_tools(&self) -> Result<Vec<String>, String> {

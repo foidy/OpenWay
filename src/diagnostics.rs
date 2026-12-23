@@ -21,6 +21,8 @@ pub struct DiagnosticCheck {
 pub struct HostsStatus {
     pub is_default: bool,
     pub custom_entries_count: usize,
+    #[serde(default)]
+    pub managed_entries_count: usize,
     pub conflicting_domains: Vec<String>,
     pub path: String,
 }
@@ -1170,7 +1172,6 @@ fn build_vpn_status(
         }
     }
 
-    // Build clear, human-readable details explaining WHY the banner appeared.
     if !detected_adapters.is_empty() {
         let adapter_preview = detected_adapters
             .iter()
@@ -1204,7 +1205,6 @@ fn build_vpn_status(
         conflict_details.push(format!("{proc_word} {exes_preview}"));
     }
 
-    // Keep DPI tools deduplicated as well.
     detected_dpi_tools.sort();
     detected_dpi_tools.dedup();
     let has_dpi_conflict = !detected_dpi_tools.is_empty();
@@ -1396,10 +1396,33 @@ pub fn stop_conflicting_vpn_tools(_user_proxy_active: bool) -> Result<Vec<String
     Ok(Vec::new())
 }
 
+fn is_warp_label(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("cloudflare warp")
+        || lower.contains("cloudflarewarp")
+        || lower == "warp-svc.exe"
+        || lower == "cloudflare warp.exe"
+}
+
+pub fn strip_managed_warp_from_vpn_status(vpn: &mut VpnStatus) {
+    vpn.detected_vpns.retain(|v| !is_warp_label(v));
+    vpn.detected_adapters.retain(|a| !is_warp_label(a));
+    vpn.detected_vpn_exes.retain(|e| !is_warp_label(e));
+    vpn.conflict_details.retain(|d| !is_warp_label(d));
+    vpn.active = !vpn.detected_vpns.is_empty()
+        || !vpn.detected_adapters.is_empty()
+        || !vpn.detected_dpi_tools.is_empty()
+        || vpn.system_proxy.is_some();
+    vpn.can_stop_conflict = !vpn.detected_dpi_exes.is_empty()
+        || !vpn.detected_vpn_exes.is_empty()
+        || vpn.system_proxy.is_some();
+}
+
 pub fn run_diagnostics(
     engine_running: bool,
     openway_doh_enabled: bool,
     service_status: &ServiceStatusInfo,
+    ignore_managed_warp: bool,
 ) -> DiagnosticsReport {
     let en = is_english();
     let elevated = service_status.connected || service_status.fallback_elevated || is_process_elevated();
@@ -1413,7 +1436,11 @@ pub fn run_diagnostics(
         sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
     );
     let mut conflicts = detect_conflicting_processes_with_system(&sys);
-    let vpn = detect_active_vpn_with_system(&sys);
+    let mut vpn = detect_active_vpn_with_system(&sys);
+    if ignore_managed_warp {
+        strip_managed_warp_from_vpn_status(&mut vpn);
+        conflicts.retain(|c| !is_warp_label(c));
+    }
     for active_vpn in &vpn.detected_vpns {
         if !conflicts.iter().any(|c| c == active_vpn) {
             conflicts.push(active_vpn.clone());
@@ -1753,16 +1780,28 @@ pub fn run_diagnostics(
             detail,
         });
     } else {
+        let detail = if hosts.managed_entries_count > 0 {
+            if en {
+                format!(
+                    "Managed by OpenWay (active entries: {}) – no unmanaged conflicts detected.",
+                    hosts.managed_entries_count
+                )
+            } else {
+                format!(
+                    "Управляется OpenWay (активных записей: {}) – сторонних конфликтов не обнаружено.",
+                    hosts.managed_entries_count
+                )
+            }
+        } else if en {
+            "Default hosts file – no conflicting overrides detected.".to_string()
+        } else {
+            "Стандартный файл hosts – конфликтующих переопределений не обнаружено.".to_string()
+        };
         checks.push(DiagnosticCheck {
             id: "hosts".into(),
             status: "ok".into(),
             title: if en { "hosts File" } else { "Файл hosts" }.into(),
-            detail: if en {
-                "Default hosts file – no conflicting overrides detected."
-            } else {
-                "Стандартный файл hosts – конфликтующих переопределений не обнаружено."
-            }
-            .into(),
+            detail,
         });
     }
 
@@ -1820,10 +1859,22 @@ const DEFAULT_WINDOWS_HOSTS_CONTENT: &str = "# Windows default hosts\r\n127.0.0.
 
 fn parse_hosts_status(content: &str) -> HostsStatus {
     let mut custom_entries_count = 0usize;
+    let mut managed_entries_count = 0usize;
     let mut conflicting_domains = Vec::new();
+    let mut in_openway_block = false;
 
     for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let trimmed_raw = raw_line.trim_start_matches('\u{feff}').trim();
+        if trimmed_raw == crate::hosts::OPENWAY_HOSTS_START {
+            in_openway_block = true;
+            continue;
+        }
+        if trimmed_raw == crate::hosts::OPENWAY_HOSTS_END {
+            in_openway_block = false;
+            continue;
+        }
+
+        let line = trimmed_raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
@@ -1842,6 +1893,11 @@ fn parse_hosts_status(content: &str) -> HostsStatus {
         let is_std_localhost = (ip == "127.0.0.1" || ip == "::1")
             && hosts.iter().all(|h| h == "localhost");
         if is_std_localhost {
+            continue;
+        }
+
+        if in_openway_block {
+            managed_entries_count += hosts.len();
             continue;
         }
 
@@ -1864,6 +1920,7 @@ fn parse_hosts_status(content: &str) -> HostsStatus {
     HostsStatus {
         is_default: custom_entries_count == 0,
         custom_entries_count,
+        managed_entries_count,
         conflicting_domains,
         path: WINDOWS_HOSTS_PATH.to_string(),
     }
@@ -1894,6 +1951,7 @@ pub fn inspect_hosts_file() -> HostsStatus {
         Err(_) => HostsStatus {
             is_default: true,
             custom_entries_count: 0,
+            managed_entries_count: 0,
             conflicting_domains: Vec::new(),
             path: WINDOWS_HOSTS_PATH.to_string(),
         },
@@ -2030,10 +2088,10 @@ pub fn classify_windivert_health(
             return WinDivertHealth::PendingDeleteBlocked;
         }
     }
-    if start_disabled {
-        if live_open_err == Some(1058) || (!service_running && live_open_err != Some(0)) {
-            return WinDivertHealth::Disabled;
-        }
+    if start_disabled
+        && (live_open_err == Some(1058) || (!service_running && live_open_err != Some(0)))
+    {
+        return WinDivertHealth::Disabled;
     }
     WinDivertHealth::Healthy
 }
@@ -2513,9 +2571,21 @@ pub fn ensure_windows_tcp_timestamps_enabled() {
         let already_enabled = out
             .ok()
             .map(|o| {
-                let text = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-                text.lines()
-                    .any(|l| (l.contains("timestamp") || l.contains("метк")) && l.contains("enabled"))
+                const RU_TS_CP866: &[u8] = &[0x8C, 0xA5, 0xE2, 0xAA];
+                const RU_TS_LOW_CP866: &[u8] = &[0xAC, 0xA5, 0xE2, 0xAA];
+                const RU_ENABLED_CP866: &[u8] = &[0xA2, 0xAA, 0xAB, 0xEE, 0xE7, 0xA5, 0xAD];
+                o.stdout.split(|&b| b == b'\n').any(|raw_line| {
+                    let text = String::from_utf8_lossy(raw_line).to_ascii_lowercase();
+                    let is_ts_line = text.contains("timestamp")
+                        || text.contains("метк")
+                        || raw_line.windows(RU_TS_CP866.len()).any(|w| w == RU_TS_CP866 || w == RU_TS_LOW_CP866);
+                    if !is_ts_line {
+                        return false;
+                    }
+                    text.contains("enabled")
+                        || text.contains("включен")
+                        || raw_line.windows(RU_ENABLED_CP866.len()).any(|w| w == RU_ENABLED_CP866)
+                })
             })
             .unwrap_or(false);
         if !already_enabled {
@@ -2613,6 +2683,25 @@ mod tests {
         assert!(!status.is_default);
         assert_eq!(status.custom_entries_count, 2);
         assert_eq!(status.conflicting_domains, vec!["usher.ttvnw.net".to_string()]);
+    }
+
+    #[test]
+    fn recognizes_openway_managed_hosts_block_without_warning() {
+        let sample = "\
+# Windows default hosts\r\n\
+127.0.0.1 localhost\r\n\
+::1 localhost\r\n\
+\r\n\
+# >>> FOIDY OPENWAY HOSTS START >>>\r\n\
+# Service A\r\n\
+1.2.3.4 app.example.com\r\n\
+5.6.7.8 portal.example.org\r\n\
+# <<< FOIDY OPENWAY HOSTS END <<<\r\n";
+        let status = parse_hosts_status(sample);
+        assert!(status.is_default);
+        assert_eq!(status.custom_entries_count, 0);
+        assert_eq!(status.managed_entries_count, 2);
+        assert!(status.conflicting_domains.is_empty());
     }
 
     #[test]
@@ -2845,5 +2934,37 @@ mod tests {
             identify_client_from_path(std::path::Path::new(r"C:\Users\User\AppData\Local\Happ\bin\xray.exe")),
             Some("Happ")
         );
+    }
+
+    #[test]
+    fn strip_managed_warp_clears_warp_only_and_keeps_other_vpns() {
+        let mut vpn = VpnStatus {
+            active: true,
+            detected_vpns: vec!["Cloudflare WARP".into()],
+            detected_adapters: vec!["CloudflareWARP (Cloudflare WARP)".into()],
+            detected_vpn_exes: vec!["warp-svc.exe".into()],
+            conflict_details: vec!["VPN: Cloudflare WARP".into()],
+            can_stop_conflict: true,
+            ..Default::default()
+        };
+        strip_managed_warp_from_vpn_status(&mut vpn);
+        assert!(!vpn.active);
+        assert!(vpn.detected_vpns.is_empty());
+        assert!(vpn.detected_adapters.is_empty());
+        assert!(vpn.detected_vpn_exes.is_empty());
+        assert!(!vpn.can_stop_conflict);
+
+        let mut mixed = VpnStatus {
+            active: true,
+            detected_vpns: vec!["Cloudflare WARP".into(), "Xray".into()],
+            detected_adapters: vec!["CloudflareWARP".into(), "Wintun VPN".into()],
+            detected_vpn_exes: vec!["warp-svc.exe".into(), "xray.exe".into()],
+            can_stop_conflict: true,
+            ..Default::default()
+        };
+        strip_managed_warp_from_vpn_status(&mut mixed);
+        assert!(mixed.active);
+        assert_eq!(mixed.detected_vpns, vec!["Xray".to_string()]);
+        assert_eq!(mixed.detected_vpn_exes, vec!["xray.exe".to_string()]);
     }
 }

@@ -498,6 +498,14 @@ fn compute_matcher_trie_fingerprint(cfg: &AppConfig, list_kind: SiteListKind) ->
         }
     }
 
+    if list_kind == SiteListKind::Exclude {
+        let managed_hosts = crate::hosts::collect_active_managed_hosts_domains(cfg);
+        h.update((managed_hosts.len() as u64).to_le_bytes());
+        for d in &managed_hosts {
+            hash_str_len_prefixed(&mut h, d);
+        }
+    }
+
     h.finalize().into()
 }
 
@@ -547,6 +555,7 @@ fn compute_adblock_trie_fingerprint(cfg: &AppConfig) -> [u8; 32] {
         }
         hash_str_len_prefixed(&mut h, &rule.domain);
     }
+
     h.finalize().into()
 }
 
@@ -960,6 +969,14 @@ impl TrafficMatcher {
                             exclude_cidrs.push(cidr);
                         }
                     }
+                }
+            }
+        }
+
+        if need_build_exclude {
+            for d in crate::hosts::collect_active_managed_hosts_domains(cfg) {
+                if let Some(norm) = normalize_domain_entry(&d) {
+                    exclude_domains.insert(&norm);
                 }
             }
         }

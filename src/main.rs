@@ -7,10 +7,12 @@ mod diagnostics;
 mod driver;
 mod ecosystem;
 mod engine;
+mod hosts;
 mod service;
 mod sources;
 mod tg_proxy;
 mod updater;
+mod warp;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -24,7 +26,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use benchmark::{
-    probe_services, run_strategy_benchmark, test_single_strategy, BenchmarkSummary,
+    probe_services_with_warp, run_strategy_benchmark, test_single_strategy, BenchmarkSummary,
     ServiceProbeResult, SingleStrategyTestResult,
 };
 use config::{
@@ -37,8 +39,8 @@ use config::{
 };
 use diagnostics::{
     detect_active_vpn, disable_user_wininet_proxy, has_user_wininet_proxy, inspect_hosts_file,
-    inspect_windows_up_vpn_adapters, run_diagnostics, DiagnosticsReport, HostsResetResult,
-    HostsStatus, VpnStatus,
+    inspect_windows_up_vpn_adapters, run_diagnostics, strip_managed_warp_from_vpn_status,
+    DiagnosticsReport, HostsResetResult, HostsStatus, VpnStatus,
 };
 use driver::{check_driver_status, DriverStatus};
 use ecosystem::{
@@ -51,6 +53,11 @@ use updater::{
 };
 use engine::matcher::is_valid_cidr_string;
 use engine::{EngineSnapshot, LogEntry, RecentDomainEntry};
+use hosts::{
+    apply_hosts_from_staged_file, build_hosts_editor_state, build_hosts_file_content,
+    fetch_hosts_source, validate_and_sanitize_custom_entry, HostsApplyPayload, HostsApplyResult,
+    HostsEditorState, HostsSourceFetchResult,
+};
 use service::{EngineBridge, ServiceStatusInfo};
 use sources::{
     delete_adblock_source_cache, delete_external_source_cache, load_external_source_cache_arc,
@@ -58,6 +65,7 @@ use sources::{
     sync_external_source,
 };
 use tg_proxy::{TgProxyManager, TgProxySnapshot};
+use warp::{WarpConnectionState, WarpManager, WarpSnapshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DriverInstallEvent {
@@ -78,6 +86,7 @@ struct TrayHandles {
     toggle_bypass_item: MenuItem<Wry>,
     game_filter_item: CheckMenuItem<Wry>,
     tg_proxy_item: CheckMenuItem<Wry>,
+    warp_item: CheckMenuItem<Wry>,
     quit_item: MenuItem<Wry>,
     tray_icon: TrayIcon<Wry>,
     icon_base: Option<tauri::image::Image<'static>>,
@@ -253,8 +262,12 @@ struct AppState {
     config: Mutex<AppConfig>,
     engine: Arc<EngineBridge>,
     tg_proxy: Arc<TgProxyManager>,
+    warp: Arc<WarpManager>,
+    warp_toggle_lock: Mutex<()>,
     driver_installing: Arc<AtomicBool>,
     vpn_auto_paused: AtomicBool,
+    bypass_paused_by_warp: AtomicBool,
+    pending_warp_action: std::sync::Mutex<Option<String>>,
     adblock_configured_rules: AtomicUsize,
     tray: std::sync::Mutex<Option<TrayHandles>>,
     saved_window_bounds: std::sync::Mutex<Option<SavedWindowBounds>>,
@@ -279,6 +292,7 @@ struct TrayLabels {
     toggle_bypass: &'static str,
     game_filter: &'static str,
     tg_proxy: &'static str,
+    warp: &'static str,
     quit: &'static str,
     tooltip: &'static str,
 }
@@ -299,6 +313,7 @@ fn tray_labels(running: bool, is_en: bool) -> TrayLabels {
             },
             game_filter: "Game Filter",
             tg_proxy: "Telegram Desktop Proxy",
+            warp: "Cloudflare WARP",
             quit: "Quit",
             tooltip: if running {
                 "Foidy OpenWay – Bypass Active"
@@ -321,6 +336,7 @@ fn tray_labels(running: bool, is_en: bool) -> TrayLabels {
             },
             game_filter: "Игровой фильтр",
             tg_proxy: "Прокси для Telegram Desktop",
+            warp: "Cloudflare WARP",
             quit: "Выход",
             tooltip: if running {
                 "Foidy OpenWay – Обход включён"
@@ -333,10 +349,13 @@ fn tray_labels(running: bool, is_en: bool) -> TrayLabels {
 
 fn sync_tray_ui(state: &AppState, cfg: &AppConfig) {
     let running = state.engine.is_running();
+    let warp_connected = state.warp.is_connected_cached();
     let vpn_paused = !running && state.vpn_auto_paused.load(Ordering::Relaxed);
     let en = cfg.language == "en";
     let labels = tray_labels(running, en);
-    let tooltip = if vpn_paused {
+    let tooltip = if warp_connected && !running {
+        "Foidy OpenWay – Cloudflare WARP"
+    } else if vpn_paused {
         if en {
             "Foidy OpenWay – Paused (VPN)"
         } else {
@@ -345,7 +364,13 @@ fn sync_tray_ui(state: &AppState, cfg: &AppConfig) {
     } else {
         labels.tooltip
     };
-    let status_text = if vpn_paused {
+    let status_text = if warp_connected && !running {
+        if en {
+            "Status: Cloudflare WARP Active"
+        } else {
+            "Статус: Cloudflare WARP активен"
+        }
+    } else if vpn_paused {
         if en {
             "Status: Paused (VPN)"
         } else {
@@ -356,7 +381,7 @@ fn sync_tray_ui(state: &AppState, cfg: &AppConfig) {
     };
     let desired_icon_state: u8 = if !cfg.show_tray_status_icon {
         0
-    } else if running {
+    } else if running || warp_connected {
         1
     } else if vpn_paused {
         2
@@ -368,11 +393,14 @@ fn sync_tray_ui(state: &AppState, cfg: &AppConfig) {
             let _ = handles.status_item.set_text(status_text);
             let _ = handles.open_item.set_text(labels.open);
             let _ = handles.toggle_bypass_item.set_text(labels.toggle_bypass);
+            let _ = handles.toggle_bypass_item.set_enabled(!warp_connected);
             let _ = handles.game_filter_item.set_text(labels.game_filter);
             let _ = handles.tg_proxy_item.set_text(labels.tg_proxy);
+            let _ = handles.warp_item.set_text(labels.warp);
             let _ = handles.quit_item.set_text(labels.quit);
             let _ = handles.game_filter_item.set_checked(cfg.game_filter_enabled);
             let _ = handles.tg_proxy_item.set_checked(cfg.tg_proxy_enabled);
+            let _ = handles.warp_item.set_checked(warp_connected);
             let _ = handles.tray_icon.set_tooltip(Some(tooltip));
             if handles.last_icon_state != desired_icon_state {
                 if desired_icon_state == 1 && handles.icon_active.is_none() {
@@ -1089,7 +1117,7 @@ fn get_last_active_tab_cmd(state: State<'_, AppState>) -> String {
 fn set_last_active_tab_cmd(state: State<'_, AppState>, tab: String) {
     if matches!(
         tab.as_str(),
-        "home" | "strategies" | "lists" | "adblock" | "sources" | "diagnostics"
+        "home" | "strategies" | "lists" | "adblock" | "hosts" | "sources" | "diagnostics"
     ) {
         if let Ok(mut g) = state.last_active_tab.lock() {
             *g = tab;
@@ -1201,6 +1229,7 @@ async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 
 #[tauri::command]
 async fn save_config_cmd(
+    app: AppHandle,
     state: State<'_, AppState>,
     mut new_config: AppConfig,
 ) -> Result<AppConfig, String> {
@@ -1213,6 +1242,11 @@ async fn save_config_cmd(
             delete_external_source_cache(&old_src.id);
         }
     }
+    let warp_rules_changed = guard.warp_routing_mode != new_config.warp_routing_mode
+        || guard.warp_exclude_ru_tlds != new_config.warp_exclude_ru_tlds
+        || guard.warp_force_masque_h2 != new_config.warp_force_masque_h2
+        || warp::collect_warp_exclude_rules(&guard)
+            != warp::collect_warp_exclude_rules(&new_config);
     let needs_restart = guard.game_filter_enabled != new_config.game_filter_enabled
         || guard.game_filter_ports != new_config.game_filter_ports
         || guard.doh_enabled != new_config.doh_enabled
@@ -1239,12 +1273,27 @@ async fn save_config_cmd(
     } else {
         state.tg_proxy.stop();
     }
+    if warp_rules_changed && state.warp.is_connected_cached() {
+        let warp_mgr = Arc::clone(&state.warp);
+        let engine_ref = Arc::clone(&state.engine);
+        let cfg_clone = guard.clone();
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let log_cb = move |lvl: &str, msg: String| engine_ref.push_log(lvl, msg);
+            if let Ok(snap) = warp_mgr.apply_settings_live(&cfg_clone, &log_cb).await {
+                let _ = app_clone.emit("warp-status-changed", &snap);
+            }
+        });
+    }
     sync_tray_ui(&state, &guard);
     Ok(guard.clone())
 }
 
 #[tauri::command]
-async fn reset_config_cmd(state: State<'_, AppState>) -> Result<AppConfig, String> {
+async fn reset_config_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppConfig, String> {
     let defaults = AppConfig::default();
     let mut guard = state.config.lock().await;
     let prev_filter_mode = guard.filter_mode;
@@ -1253,6 +1302,9 @@ async fn reset_config_cmd(state: State<'_, AppState>) -> Result<AppConfig, Strin
     let prev_youtube_ws = guard.youtube_ws_enabled;
     let prev_game_ports = guard.game_filter_ports.clone();
     let prev_tg_port = guard.tg_proxy_port;
+    let prev_warp_mode = guard.warp_routing_mode;
+    let prev_warp_ru = guard.warp_exclude_ru_tlds;
+    let prev_warp_h2 = guard.warp_force_masque_h2;
 
     guard.theme = defaults.theme;
     guard.theme_mode = defaults.theme_mode;
@@ -1273,6 +1325,9 @@ async fn reset_config_cmd(state: State<'_, AppState>) -> Result<AppConfig, Strin
     guard.youtube_ws_enabled = defaults.youtube_ws_enabled;
     guard.game_filter_ports = defaults.game_filter_ports;
     guard.tg_proxy_port = defaults.tg_proxy_port;
+    guard.warp_routing_mode = defaults.warp_routing_mode;
+    guard.warp_exclude_ru_tlds = defaults.warp_exclude_ru_tlds;
+    guard.warp_force_masque_h2 = defaults.warp_force_masque_h2;
     guard.filter_mode = defaults.filter_mode;
 
     apply_hub_sync(&mut guard);
@@ -1292,6 +1347,21 @@ async fn reset_config_cmd(state: State<'_, AppState>) -> Result<AppConfig, Strin
     }
     if guard.tg_proxy_enabled && prev_tg_port != guard.tg_proxy_port {
         let _ = state.tg_proxy.start(guard.tg_proxy_port).await;
+    }
+    let warp_changed = prev_warp_mode != guard.warp_routing_mode
+        || prev_warp_ru != guard.warp_exclude_ru_tlds
+        || prev_warp_h2 != guard.warp_force_masque_h2;
+    if warp_changed && state.warp.is_connected_cached() {
+        let warp_mgr = Arc::clone(&state.warp);
+        let engine_ref = Arc::clone(&state.engine);
+        let cfg_clone = guard.clone();
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let log_cb = move |lvl: &str, msg: String| engine_ref.push_log(lvl, msg);
+            if let Ok(snap) = warp_mgr.apply_settings_live(&cfg_clone, &log_cb).await {
+                let _ = app_clone.emit("warp-status-changed", &snap);
+            }
+        });
     }
     sync_tray_ui(&state, &guard);
     refresh_adblock_configured_rules(&state, &guard);
@@ -1562,6 +1632,7 @@ async fn pick_import_profile_cmd(
 
 #[tauri::command]
 async fn apply_import_profile_cmd(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<ImportProfileResult, String> {
@@ -1624,9 +1695,18 @@ async fn apply_import_profile_cmd(
     imported.autostart = actual_autostart;
 
     apply_hub_sync(&mut imported);
-    save_config(&imported)?;
 
     let mut guard = state.config.lock().await;
+    // Keep this device's own Cloudflare ToS consent rather than overwriting from an external profile
+    imported.warp_tos_accepted = guard.warp_tos_accepted;
+    save_config(&imported)?;
+
+    let warp_rules_changed = guard.warp_routing_mode != imported.warp_routing_mode
+        || guard.warp_exclude_ru_tlds != imported.warp_exclude_ru_tlds
+        || guard.warp_force_masque_h2 != imported.warp_force_masque_h2
+        || warp::collect_warp_exclude_rules(&guard)
+            != warp::collect_warp_exclude_rules(&imported);
+
     for old_src in &guard.sources {
         if !imported.sources.iter().any(|s| s.id == old_src.id) {
             delete_external_source_cache(&old_src.id);
@@ -1652,6 +1732,18 @@ async fn apply_import_profile_cmd(
         let _ = state.tg_proxy.start(guard.tg_proxy_port).await;
     } else {
         state.tg_proxy.stop();
+    }
+    if warp_rules_changed && state.warp.is_connected_cached() {
+        let warp_mgr = Arc::clone(&state.warp);
+        let engine_ref = Arc::clone(&state.engine);
+        let cfg_clone = guard.clone();
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let log_cb = move |lvl: &str, msg: String| engine_ref.push_log(lvl, msg);
+            if let Ok(snap) = warp_mgr.apply_settings_live(&cfg_clone, &log_cb).await {
+                let _ = app_clone.emit("warp-status-changed", &snap);
+            }
+        });
     }
     sync_tray_ui(&state, &guard);
 
@@ -1680,6 +1772,300 @@ fn open_tg_proxy_link_cmd(state: State<'_, AppState>) -> Result<(), String> {
     })
 }
 
+fn resume_bypass_if_warp_disconnected_externally(
+    app: &AppHandle,
+    state: &AppState,
+    cfg: &AppConfig,
+) {
+    if state.warp.is_busy() || state.warp.is_active_or_connecting() {
+        return;
+    }
+    if state.bypass_paused_by_warp.swap(false, Ordering::SeqCst)
+        && !state.engine.is_running()
+        && !cfg.needs_mandatory_retune()
+        && check_driver_status().installed
+    {
+        benchmark::clear_youtube_ggc_cache();
+        let _ = state.engine.start(cfg, None);
+        state.engine.push_log(
+            "success",
+            loc(
+                "Cloudflare WARP отключён – основной обход возобновлён",
+                "Cloudflare WARP disconnected – DPI bypass resumed",
+            )
+            .to_string(),
+        );
+        sync_tray_ui(state, cfg);
+        let _ = app.emit("tray-state-changed", ());
+    }
+}
+
+fn dispatch_warp_action_to_window(app: &AppHandle, state: &AppState, action: &str) {
+    if app.get_webview_window("main").is_some() {
+        show_or_create_main_window(app);
+        let _ = app.emit("warp-action-required", action);
+    } else {
+        if let Ok(mut pending) = state.pending_warp_action.lock() {
+            *pending = Some(action.to_string());
+        }
+        show_or_create_main_window(app);
+    }
+}
+
+async fn perform_warp_toggle(
+    app: &AppHandle,
+    state: &AppState,
+    enable: bool,
+) -> Result<WarpSnapshot, String> {
+    let _toggle_guard = state.warp_toggle_lock.lock().await;
+    let cfg = state.config.lock().await.clone();
+    let engine_ref = Arc::clone(&state.engine);
+    let log_cb = move |lvl: &str, msg: String| engine_ref.push_log(lvl, msg);
+
+    if enable {
+        if warp::detect_warp_cli().is_none() {
+            return Err(loc(
+                "Cloudflare WARP не установлен",
+                "Cloudflare WARP is not installed",
+            )
+            .to_string());
+        }
+        if state.warp.needs_tos_acceptance(cfg.warp_tos_accepted).await {
+            return Err("WARP_TOS_REQUIRED".to_string());
+        }
+
+        let was_bypass_running = state.engine.is_running();
+        let mut temp_started_for_handshake = false;
+
+        // Keep OpenWay DPI bypass active DURING WARP's TLS handshake to consumer-masque.cloudflareclient.com;
+        // on ISPs that filter Cloudflare MASQUE SNI, stopping bypass beforehand causes Happy Eyeballs to stall.
+        if !was_bypass_running
+            && !cfg.needs_mandatory_retune()
+            && check_driver_status().installed
+        {
+            let eng_svc = Arc::clone(&state.engine);
+            let _ = tokio::task::spawn_blocking(move || eng_svc.ensure_service_connected(false))
+                .await;
+            state.engine.push_log(
+                "info",
+                loc(
+                    "[WARP] Временно запускаю DPI-обход для прохождения TLS-рукопожатия Cloudflare WARP…",
+                    "[WARP] Temporarily enabling DPI bypass for Cloudflare WARP TLS handshake…",
+                )
+                .to_string(),
+            );
+            if state.engine.start(&cfg, None).is_ok() {
+                temp_started_for_handshake = true;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+        } else if was_bypass_running {
+            state.engine.push_log(
+                "info",
+                loc(
+                    "[WARP] Основной обход оставлен активным на время подключения WARP…",
+                    "[WARP] Keeping DPI bypass active during WARP handshake…",
+                )
+                .to_string(),
+            );
+        }
+
+        let released_early = Arc::new(AtomicBool::new(false));
+        let on_tunnel_established = {
+            let eng_stop = Arc::clone(&state.engine);
+            let released_flag = Arc::clone(&released_early);
+            move || {
+                if !released_flag.swap(true, Ordering::SeqCst) && eng_stop.is_running() {
+                    let _ = eng_stop.stop();
+                    eng_stop.push_log(
+                        "info",
+                        loc(
+                            "[WARP] Рукопожатие пройдено – DPI-обход освобождён для проверки соединения WARP",
+                            "[WARP] Handshake complete – DPI bypass stopped for WARP connectivity check",
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+        };
+
+        let _ = app.emit("warp-status-changed", &state.warp.cached_snapshot());
+        match state.warp.connect(&cfg, &log_cb, &on_tunnel_established).await {
+            Ok(snap) => {
+                benchmark::clear_youtube_ggc_cache();
+                if temp_started_for_handshake {
+                    if state.engine.is_running() {
+                        let _ = state.engine.stop();
+                    }
+                    state.bypass_paused_by_warp.store(false, Ordering::SeqCst);
+                } else if was_bypass_running {
+                    if state.engine.is_running() {
+                        let _ = state.engine.stop();
+                    }
+                    state.bypass_paused_by_warp.store(true, Ordering::SeqCst);
+                    state.vpn_auto_paused.store(false, Ordering::SeqCst);
+                    state.engine.push_log(
+                        "info",
+                        loc(
+                            "[WARP] Туннель установлен – основной DPI-обход приостановлен до отключения WARP",
+                            "[WARP] Tunnel established – DPI bypass paused until WARP disconnects",
+                        )
+                        .to_string(),
+                    );
+                }
+                sync_tray_ui(state, &cfg);
+                let _ = app.emit("warp-status-changed", &snap);
+                let _ = app.emit("tray-state-changed", ());
+                Ok(snap)
+            }
+            Err(err) => {
+                if temp_started_for_handshake && state.engine.is_running() {
+                    let _ = state.engine.stop();
+                } else if was_bypass_running
+                    && released_early.load(Ordering::SeqCst)
+                    && !state.engine.is_running()
+                    && !cfg.needs_mandatory_retune()
+                    && check_driver_status().installed
+                {
+                    let _ = state.engine.start(&cfg, None);
+                    state.engine.push_log(
+                        "info",
+                        loc(
+                            "[WARP] Основной обход OpenWay восстановлен после неудачного подключения WARP",
+                            "[WARP] OpenWay DPI bypass restored after failed WARP connection",
+                        )
+                        .to_string(),
+                    );
+                }
+                sync_tray_ui(state, &cfg);
+                let _ = app.emit("warp-status-changed", &state.warp.cached_snapshot());
+                let _ = app.emit("tray-state-changed", ());
+                Err(err)
+            }
+        }
+    } else {
+        let snap = state.warp.disconnect(&log_cb).await?;
+        benchmark::clear_youtube_ggc_cache();
+        if state.bypass_paused_by_warp.swap(false, Ordering::SeqCst)
+            && !state.engine.is_running()
+            && !cfg.needs_mandatory_retune()
+            && check_driver_status().installed
+        {
+            let _ = state.engine.start(&cfg, None);
+            state.engine.push_log(
+                "success",
+                loc(
+                    "Cloudflare WARP отключён – основной обход возобновлён",
+                    "Cloudflare WARP disconnected – DPI bypass resumed",
+                )
+                .to_string(),
+            );
+        } else {
+            state.engine.push_log(
+                "info",
+                loc("Cloudflare WARP отключён", "Cloudflare WARP disconnected").to_string(),
+            );
+        }
+        sync_tray_ui(state, &cfg);
+        let _ = app.emit("warp-status-changed", &snap);
+        let _ = app.emit("tray-state-changed", ());
+        Ok(snap)
+    }
+}
+
+#[tauri::command]
+async fn get_warp_snapshot_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    refresh: Option<bool>,
+) -> Result<WarpSnapshot, String> {
+    if refresh.unwrap_or(false) {
+        let snap = state.warp.refresh_status().await;
+        let cfg = state.config.lock().await.clone();
+        resume_bypass_if_warp_disconnected_externally(&app, &state, &cfg);
+        sync_tray_ui(&state, &cfg);
+        Ok(snap)
+    } else {
+        Ok(state.warp.cached_snapshot())
+    }
+}
+
+#[tauri::command]
+fn take_pending_warp_action_cmd(state: State<'_, AppState>) -> Option<String> {
+    state.pending_warp_action.lock().ok().and_then(|mut g| g.take())
+}
+
+#[tauri::command]
+async fn toggle_warp_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enable: bool,
+) -> Result<WarpSnapshot, String> {
+    perform_warp_toggle(&app, &state, enable).await
+}
+
+#[tauri::command]
+async fn accept_warp_tos_cmd(state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let mut cfg = state.config.lock().await;
+    cfg.warp_tos_accepted = true;
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+async fn install_warp_client_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WarpSnapshot, String> {
+    let _ = app.emit("warp-status-changed", &state.warp.cached_snapshot());
+    let cfg = state.config.lock().await.clone();
+    let engine_ref = Arc::clone(&state.engine);
+    let log_cb = move |lvl: &str, msg: String| engine_ref.push_log(lvl, msg);
+    let res = state.warp.install_client(&cfg, &log_cb).await;
+    let snap = state.warp.cached_snapshot();
+    sync_tray_ui(&state, &cfg);
+    let _ = app.emit("warp-status-changed", &snap);
+    let _ = app.emit("tray-state-changed", ());
+    res
+}
+
+#[tauri::command]
+async fn uninstall_warp_client_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WarpSnapshot, String> {
+    let _ = app.emit("warp-status-changed", &state.warp.cached_snapshot());
+    let engine_ref = Arc::clone(&state.engine);
+    let log_cb = move |lvl: &str, msg: String| engine_ref.push_log(lvl, msg);
+    let res = state.warp.uninstall_client(&log_cb).await;
+    let snap = state.warp.cached_snapshot();
+    let cfg = state.config.lock().await.clone();
+    if !snap.installed
+        && state.bypass_paused_by_warp.swap(false, Ordering::SeqCst)
+        && !state.engine.is_running()
+        && !cfg.needs_mandatory_retune()
+        && check_driver_status().installed
+    {
+        let _ = state.engine.start(&cfg, None);
+        state.engine.push_log(
+            "success",
+            loc(
+                "[WARP] Клиент удалён – основной обход OpenWay возобновлён",
+                "[WARP] Client uninstalled – OpenWay DPI bypass resumed",
+            )
+            .to_string(),
+        );
+    }
+    sync_tray_ui(&state, &cfg);
+    let _ = app.emit("warp-status-changed", &snap);
+    let _ = app.emit("tray-state-changed", ());
+    res
+}
+
+#[tauri::command]
+fn show_warp_client_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    state.warp.show_client()
+}
+
 #[tauri::command]
 fn get_adblock_rule_count_cmd(state: State<'_, AppState>) -> usize {
     state.adblock_configured_rules.load(Ordering::Relaxed)
@@ -1692,6 +2078,13 @@ fn get_engine_snapshot(state: State<'_, AppState>) -> EngineSnapshot {
 
 #[tauri::command]
 async fn start_bypass(app: AppHandle, state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+    if state.warp.is_active_or_connecting() {
+        return Err(loc(
+            "Сначала отключите Cloudflare WARP, чтобы включить основной обход",
+            "Disconnect Cloudflare WARP first to enable DPI bypass",
+        )
+        .to_string());
+    }
     let eng = Arc::clone(&state.engine);
     let svc = tokio::task::spawn_blocking(move || eng.ensure_service_connected(true))
         .await
@@ -1722,6 +2115,7 @@ async fn start_bypass(app: AppHandle, state: State<'_, AppState>) -> Result<Engi
         .to_string());
     }
     state.vpn_auto_paused.store(false, Ordering::SeqCst);
+    state.bypass_paused_by_warp.store(false, Ordering::SeqCst);
     let res = state.engine.start(&cfg, None);
     sync_tray_ui(&state, &cfg);
     res
@@ -1730,6 +2124,7 @@ async fn start_bypass(app: AppHandle, state: State<'_, AppState>) -> Result<Engi
 #[tauri::command]
 async fn stop_bypass(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     state.vpn_auto_paused.store(false, Ordering::SeqCst);
+    state.bypass_paused_by_warp.store(false, Ordering::SeqCst);
     let snap = state.engine.stop();
     let cfg = state.config.lock().await.clone();
     sync_tray_ui(&state, &cfg);
@@ -1777,7 +2172,7 @@ fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> St
 
     if let Some(strat) = cfg.strategies.iter().find(|s| s.id == cfg.active_strategy_id) {
         out.push_str(&format!(
-            "Strategy: {} ({}) | method={:?} splits={:?} fooling={:?} repeats={} fake_sni={} dupsid={} syndata={} udp_cutoff={} quic_override={:?}\n",
+            "Strategy: {} ({}) | method={:?} splits={:?} fooling={:?} repeats={} fake_sni={} dupsid={} syndata={} udp_cutoff={}\n",
             strat.name,
             strat.id,
             strat.tcp_method,
@@ -1788,7 +2183,6 @@ fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> St
             strat.dupsid,
             strat.syndata_enabled,
             strat.udp_cutoff,
-            strat.quic_override,
         ));
     }
 
@@ -2485,7 +2879,8 @@ async fn probe_services_cmd(
         let cfg = state.config.lock().await;
         cfg.probe_targets.clone()
     };
-    Ok(probe_services(&targets).await)
+    let warp_active = state.warp.is_connected_cached();
+    Ok(probe_services_with_warp(&targets, warp_active).await)
 }
 
 #[tauri::command]
@@ -2504,7 +2899,8 @@ async fn probe_single_service_cmd(
         return Ok(None);
     };
     pt.enabled = true;
-    let mut results = probe_services(&[pt]).await;
+    let warp_active = state.warp.is_connected_cached();
+    let mut results = probe_services_with_warp(&[pt], warp_active).await;
     Ok(results.pop())
 }
 
@@ -2513,6 +2909,13 @@ async fn run_benchmark_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BenchmarkSummary, String> {
+    if state.warp.is_active_or_connecting() {
+        return Err(loc(
+            "Сначала отключите Cloudflare WARP, чтобы запустить автоподбор",
+            "Disconnect Cloudflare WARP first to run auto-tuning",
+        )
+        .to_string());
+    }
     if !check_driver_status().installed {
         return Err(loc(
             "Сетевой драйвер ещё не установлен",
@@ -2535,6 +2938,13 @@ async fn test_single_strategy_cmd(
     state: State<'_, AppState>,
     strategy_id: String,
 ) -> Result<SingleStrategyTestResult, String> {
+    if state.warp.is_active_or_connecting() {
+        return Err(loc(
+            "Сначала отключите Cloudflare WARP, чтобы проверить стратегию",
+            "Disconnect Cloudflare WARP first to test a strategy",
+        )
+        .to_string());
+    }
     if !check_driver_status().installed {
         return Err(loc(
             "Сетевой драйвер ещё не установлен",
@@ -2570,6 +2980,16 @@ async fn reset_hosts_to_default_cmd(
     let res = tokio::task::spawn_blocking(move || eng.reset_hosts())
         .await
         .map_err(|e| e.to_string())??;
+    {
+        let mut cfg = state.config.lock().await;
+        if cfg.hosts_managed_enabled {
+            cfg.hosts_managed_enabled = false;
+            let _ = save_config(&cfg);
+            if state.engine.is_running() {
+                state.engine.hot_reload_config(&cfg);
+            }
+        }
+    }
     state.engine.push_log(
         "success",
         if is_english() {
@@ -2588,10 +3008,121 @@ async fn reset_hosts_to_default_cmd(
 }
 
 #[tauri::command]
-async fn get_vpn_status_cmd() -> Result<VpnStatus, String> {
-    tokio::task::spawn_blocking(detect_active_vpn)
+async fn get_hosts_editor_state_cmd(state: State<'_, AppState>) -> Result<HostsEditorState, String> {
+    let cfg = state.config.lock().await.clone();
+    tokio::task::spawn_blocking(move || build_hosts_editor_state(&cfg))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fetch_hosts_source_cmd(
+    name: String,
+    url: String,
+    existing_source_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<HostsSourceFetchResult, String> {
+    let existing = if let Some(ref sid) = existing_source_id {
+        let cfg = state.config.lock().await;
+        cfg.hosts_sources.iter().find(|s| s.id == *sid).cloned()
+    } else {
+        None
+    };
+    fetch_hosts_source(
+        if name.trim().is_empty() {
+            None
+        } else {
+            Some(name.as_str())
+        },
+        &url,
+        existing.as_ref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn validate_hosts_custom_entry_cmd(
+    ip: String,
+    domain: String,
+    comment: String,
+) -> Result<(String, String, String), String> {
+    validate_and_sanitize_custom_entry(&ip, &domain, &comment)
+}
+
+#[tauri::command]
+async fn preview_hosts_file_cmd(payload: HostsApplyPayload) -> Result<String, String> {
+    let (content, _) = build_hosts_file_content(
+        payload.hosts_managed_enabled,
+        &payload.sources,
+        &payload.custom_entries,
+        &payload.system_entries,
+    );
+    Ok(content)
+}
+
+#[tauri::command]
+async fn apply_hosts_changes_cmd(
+    payload: HostsApplyPayload,
+    state: State<'_, AppState>,
+) -> Result<HostsApplyResult, String> {
+    let (content, active_entries) = build_hosts_file_content(
+        payload.hosts_managed_enabled,
+        &payload.sources,
+        &payload.custom_entries,
+        &payload.system_entries,
+    );
+
+    let eng = Arc::clone(&state.engine);
+    let content_for_write = content.clone();
+    let (_, applied_via) = tokio::task::spawn_blocking(move || {
+        eng.write_hosts_content(&content_for_write)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut cfg = state.config.lock().await;
+    cfg.hosts_managed_enabled = payload.hosts_managed_enabled;
+    cfg.hosts_sources = payload.sources;
+    cfg.hosts_custom_entries = payload.custom_entries;
+    save_config(&cfg)?;
+    if state.engine.is_running() {
+        state.engine.hot_reload_config(&cfg);
+    }
+    let cfg_clone = cfg.clone();
+    drop(cfg);
+
+    let editor = tokio::task::spawn_blocking(move || build_hosts_editor_state(&cfg_clone))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    state.engine.push_log(
+        "success",
+        if is_english() {
+            format!("hosts file updated ({active_entries} active OpenWay entries)")
+        } else {
+            format!("Файл hosts обновлён (активных записей OpenWay: {active_entries})")
+        },
+    );
+
+    Ok(HostsApplyResult {
+        config: state.config.lock().await.clone(),
+        editor,
+        active_entries,
+        applied_via,
+    })
+}
+
+#[tauri::command]
+async fn get_vpn_status_cmd(state: State<'_, AppState>) -> Result<VpnStatus, String> {
+    let ignore_managed_warp =
+        state.warp.is_managed_active() || state.warp.is_active_or_connecting();
+    let mut vpn = tokio::task::spawn_blocking(detect_active_vpn)
+        .await
+        .map_err(|e| e.to_string())?;
+    if ignore_managed_warp {
+        strip_managed_warp_from_vpn_status(&mut vpn);
+    }
+    Ok(vpn)
 }
 
 #[tauri::command]
@@ -2892,10 +3423,12 @@ async fn remove_adblock_source_cmd(
 async fn run_diagnostics_cmd(state: State<'_, AppState>) -> Result<DiagnosticsReport, String> {
     let eng = Arc::clone(&state.engine);
     let doh_enabled = state.config.lock().await.doh_enabled;
+    let ignore_managed_warp =
+        state.warp.is_managed_active() || state.warp.is_active_or_connecting();
     tokio::task::spawn_blocking(move || {
         let svc = eng.service_status();
         let running = eng.is_running();
-        run_diagnostics(running, doh_enabled, &svc)
+        run_diagnostics(running, doh_enabled, &svc, ignore_managed_warp)
     })
     .await
     .map_err(|e| e.to_string())
@@ -3044,6 +3577,24 @@ fn main() {
         let _ = service::uninstall_service();
         std::process::exit(0);
     }
+    {
+        let mut args = std::env::args();
+        while let Some(arg) = args.next() {
+            if arg == "--apply-hosts" {
+                if let Some(path_arg) = args.next() {
+                    let path = std::path::PathBuf::from(path_arg);
+                    match apply_hosts_from_staged_file(&path) {
+                        Ok(()) => std::process::exit(0),
+                        Err(e) => {
+                            eprintln!("Foidy OpenWay hosts apply error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                std::process::exit(1);
+            }
+        }
+    }
 
     wait_for_parent_pid_exit_if_requested();
     configure_webview2_environment();
@@ -3070,6 +3621,7 @@ fn main() {
     let service_ready_init = initial_svc.connected || initial_svc.fallback_elevated;
 
     let tg_proxy = Arc::new(TgProxyManager::new());
+    let warp_mgr = Arc::new(WarpManager::new());
     let driver_installing = Arc::new(AtomicBool::new(false));
     let driver_already_installed = check_driver_status().installed;
 
@@ -3098,8 +3650,12 @@ fn main() {
         config: Mutex::new(initial_cfg.clone()),
         engine: Arc::clone(&engine),
         tg_proxy: Arc::clone(&tg_proxy),
+        warp: Arc::clone(&warp_mgr),
+        warp_toggle_lock: Mutex::new(()),
         driver_installing: Arc::clone(&driver_installing),
         vpn_auto_paused: AtomicBool::new(false),
+        bypass_paused_by_warp: AtomicBool::new(false),
+        pending_warp_action: std::sync::Mutex::new(None),
         adblock_configured_rules: AtomicUsize::new(initial_ab_rules),
         tray: std::sync::Mutex::new(None),
         saved_window_bounds: std::sync::Mutex::new(None),
@@ -3125,6 +3681,18 @@ fn main() {
 
             if !start_in_tray {
                 create_main_window(app.handle());
+            }
+
+            {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(st) = app_handle.try_state::<AppState>() {
+                        let snap = st.warp.refresh_status().await;
+                        let cfg = st.config.lock().await.clone();
+                        sync_tray_ui(&st, &cfg);
+                        let _ = app_handle.emit("warp-status-changed", &snap);
+                    }
+                });
             }
 
             if initial_cfg.tg_proxy_enabled {
@@ -3175,16 +3743,34 @@ fn main() {
                             continue;
                         };
                         let was_auto_paused = st.vpn_auto_paused.load(Ordering::SeqCst);
-                        if curr_adapters == prev_vpn_adapters && !was_auto_paused {
+                        let was_warp_paused = st.bypass_paused_by_warp.load(Ordering::SeqCst);
+                        if curr_adapters == prev_vpn_adapters && !was_auto_paused && !was_warp_paused
+                        {
                             continue;
                         }
+                        if curr_adapters != prev_vpn_adapters {
+                            benchmark::clear_youtube_ggc_cache();
+                        }
                         prev_vpn_adapters = curr_adapters;
-                        let Ok(vpn) = tokio::task::spawn_blocking(detect_active_vpn).await else {
+                        let Ok(mut vpn) = tokio::task::spawn_blocking(detect_active_vpn).await else {
                             continue;
                         };
+                        if st.warp.is_managed_active() || st.warp.is_active_or_connecting() {
+                            strip_managed_warp_from_vpn_status(&mut vpn);
+                        }
                         let _ = app_handle.emit("vpn-status-changed", &vpn);
 
                         let cfg = st.config.lock().await.clone();
+                        if st.bypass_paused_by_warp.load(Ordering::SeqCst) && !st.warp.is_busy() {
+                            let warp_snap = st.warp.refresh_status().await;
+                            let _ = app_handle.emit("warp-status-changed", &warp_snap);
+                            resume_bypass_if_warp_disconnected_externally(&app_handle, &st, &cfg);
+                        }
+                        if st.warp.is_managed_active()
+                            && st.bypass_paused_by_warp.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
                         if !cfg.auto_pause_on_vpn {
                             st.vpn_auto_paused.store(false, Ordering::SeqCst);
                             continue;
@@ -3489,6 +4075,14 @@ fn main() {
                 initial_cfg.tg_proxy_enabled,
                 None::<&str>,
             )?;
+            let warp_item = CheckMenuItem::with_id(
+                app,
+                "toggle_warp",
+                init_labels.warp,
+                true,
+                false,
+                None::<&str>,
+            )?;
             let sep_bottom = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", init_labels.quit, true, None::<&str>)?;
             let menu = Menu::with_items(
@@ -3500,6 +4094,7 @@ fn main() {
                     &toggle_bypass_item,
                     &game_filter_item,
                     &tg_proxy_item,
+                    &warp_item,
                     &sep_bottom,
                     &quit_item,
                 ],
@@ -3520,7 +4115,13 @@ fn main() {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             if let Some(st) = app_handle.try_state::<AppState>() {
+                                if !st.engine.is_running() && st.warp.is_active_or_connecting() {
+                                    let cfg = st.config.lock().await.clone();
+                                    sync_tray_ui(&st, &cfg);
+                                    return;
+                                }
                                 st.vpn_auto_paused.store(false, Ordering::SeqCst);
+                                st.bypass_paused_by_warp.store(false, Ordering::SeqCst);
                                 let cfg = st.config.lock().await.clone();
                                 if st.engine.is_running() {
                                     let _ = st.engine.stop();
@@ -3564,6 +4165,28 @@ fn main() {
                                 }
                                 sync_tray_ui(&st, &cfg);
                                 let _ = app_handle.emit("tray-state-changed", ());
+                            }
+                        });
+                    }
+                    "toggle_warp" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = app_handle.try_state::<AppState>() {
+                                let snap = st.warp.refresh_status().await;
+                                if !snap.installed {
+                                    dispatch_warp_action_to_window(&app_handle, &st, "install");
+                                    let cfg = st.config.lock().await.clone();
+                                    sync_tray_ui(&st, &cfg);
+                                    return;
+                                }
+                                let enable = snap.state != WarpConnectionState::Connected
+                                    && snap.state != WarpConnectionState::Connecting;
+                                if let Err(err) = perform_warp_toggle(&app_handle, &st, enable).await
+                                {
+                                    if err == "WARP_TOS_REQUIRED" {
+                                        dispatch_warp_action_to_window(&app_handle, &st, "tos");
+                                    }
+                                }
                             }
                         });
                     }
@@ -3640,6 +4263,7 @@ fn main() {
                         toggle_bypass_item,
                         game_filter_item,
                         tg_proxy_item,
+                        warp_item,
                         quit_item,
                         tray_icon,
                         icon_base,
@@ -3676,6 +4300,13 @@ fn main() {
             get_adblock_rule_count_cmd,
             get_tg_proxy_snapshot_cmd,
             open_tg_proxy_link_cmd,
+            get_warp_snapshot_cmd,
+            take_pending_warp_action_cmd,
+            toggle_warp_cmd,
+            accept_warp_tos_cmd,
+            install_warp_client_cmd,
+            uninstall_warp_client_cmd,
+            show_warp_client_cmd,
             start_bypass,
             stop_bypass,
             get_engine_logs,
@@ -3703,6 +4334,11 @@ fn main() {
             test_single_strategy_cmd,
             get_hosts_status_cmd,
             reset_hosts_to_default_cmd,
+            get_hosts_editor_state_cmd,
+            fetch_hosts_source_cmd,
+            validate_hosts_custom_entry_cmd,
+            preview_hosts_file_cmd,
+            apply_hosts_changes_cmd,
             get_vpn_status_cmd,
             stop_conflicting_dpi_tools_cmd,
             stop_vpn_conflict_cmd,
@@ -3768,70 +4404,71 @@ mod tray_icon_tests {
 
     #[test]
     fn startup_sync_respects_source_and_adblock_master_toggles() {
-        let mut cfg = AppConfig::default();
-        cfg.sources = vec![
-            ExternalSource {
-                id: "s-on".into(),
-                name: "On".into(),
-                url: "https://example.invalid/on.txt".into(),
-                kind: SourceKind::DomainInclude,
-                list_kind: Some(SiteListKind::Include),
-                detected_format: None,
-                enabled: true,
-                last_updated: None,
-                item_count: 0,
-                last_error: None,
-                cached_domains: Vec::new(),
-                cached_cidrs: Vec::new(),
-                domain_count: 0,
-                cidr_count: 0,
-                skipped_existing: 0,
-            },
-            ExternalSource {
-                id: "s-off".into(),
-                name: "Off".into(),
-                url: "https://example.invalid/off.txt".into(),
-                kind: SourceKind::DomainInclude,
-                list_kind: Some(SiteListKind::Include),
-                detected_format: None,
-                enabled: false,
-                last_updated: None,
-                item_count: 0,
-                last_error: None,
-                cached_domains: Vec::new(),
-                cached_cidrs: Vec::new(),
-                domain_count: 0,
-                cidr_count: 0,
-                skipped_existing: 0,
-            },
-        ];
-        cfg.adblock_sources = vec![
-            AdBlockSource {
-                id: "ab-on".into(),
-                name: "AB On".into(),
-                url: "https://example.invalid/ab-on.txt".into(),
-                enabled: true,
-                last_updated: None,
-                item_count: 0,
-                last_error: None,
-                cached_domains: Vec::new(),
-                skipped_existing: 0,
-            },
-            AdBlockSource {
-                id: "ab-off".into(),
-                name: "AB Off".into(),
-                url: "https://example.invalid/ab-off.txt".into(),
-                enabled: false,
-                last_updated: None,
-                item_count: 0,
-                last_error: None,
-                cached_domains: Vec::new(),
-                skipped_existing: 0,
-            },
-        ];
-
-        cfg.auto_sync_sources = "manual".into();
-        cfg.adblock_enabled = true;
+        let mut cfg = AppConfig {
+            sources: vec![
+                ExternalSource {
+                    id: "s-on".into(),
+                    name: "On".into(),
+                    url: "https://example.invalid/on.txt".into(),
+                    kind: SourceKind::DomainInclude,
+                    list_kind: Some(SiteListKind::Include),
+                    detected_format: None,
+                    enabled: true,
+                    last_updated: None,
+                    item_count: 0,
+                    last_error: None,
+                    cached_domains: Vec::new(),
+                    cached_cidrs: Vec::new(),
+                    domain_count: 0,
+                    cidr_count: 0,
+                    skipped_existing: 0,
+                },
+                ExternalSource {
+                    id: "s-off".into(),
+                    name: "Off".into(),
+                    url: "https://example.invalid/off.txt".into(),
+                    kind: SourceKind::DomainInclude,
+                    list_kind: Some(SiteListKind::Include),
+                    detected_format: None,
+                    enabled: false,
+                    last_updated: None,
+                    item_count: 0,
+                    last_error: None,
+                    cached_domains: Vec::new(),
+                    cached_cidrs: Vec::new(),
+                    domain_count: 0,
+                    cidr_count: 0,
+                    skipped_existing: 0,
+                },
+            ],
+            adblock_sources: vec![
+                AdBlockSource {
+                    id: "ab-on".into(),
+                    name: "AB On".into(),
+                    url: "https://example.invalid/ab-on.txt".into(),
+                    enabled: true,
+                    last_updated: None,
+                    item_count: 0,
+                    last_error: None,
+                    cached_domains: Vec::new(),
+                    skipped_existing: 0,
+                },
+                AdBlockSource {
+                    id: "ab-off".into(),
+                    name: "AB Off".into(),
+                    url: "https://example.invalid/ab-off.txt".into(),
+                    enabled: false,
+                    last_updated: None,
+                    item_count: 0,
+                    last_error: None,
+                    cached_domains: Vec::new(),
+                    skipped_existing: 0,
+                },
+            ],
+            auto_sync_sources: "manual".into(),
+            adblock_enabled: true,
+            ..AppConfig::default()
+        };
         let (s, ab) = collect_startup_sync_targets(&cfg);
         assert!(s.is_empty() && ab.is_empty());
 

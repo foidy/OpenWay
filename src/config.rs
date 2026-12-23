@@ -8,6 +8,7 @@ use crate::ecosystem::{
     get_app_data_dir, is_english, loc, normalize_language, normalize_theme,
     normalize_theme_mode, read_hub_snapshot, set_current_language,
 };
+use crate::warp::WarpRoutingMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,8 +132,6 @@ pub struct StrategyProfile {
     pub fake_stutter: bool,
     #[serde(default)]
     pub tcpseg_repeats: u8,
-    #[serde(default)]
-    pub quic_override: Option<QuicMode>,
     #[serde(default)]
     pub route_overrides: Vec<ServiceRouteOverride>,
     pub last_score: Option<u8>,
@@ -387,6 +386,56 @@ pub struct AdBlockCoverageInfo {
     pub covered_by_bypass: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostsSourceEntry {
+    pub ip: String,
+    pub domain: String,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostsSourceSection {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub entries: Vec<HostsSourceEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostsSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_updated: Option<String>,
+    #[serde(default)]
+    pub entry_count: usize,
+    #[serde(default)]
+    pub filtered_sinkhole_count: usize,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub sections: Vec<HostsSourceSection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostsCustomEntry {
+    pub id: String,
+    pub ip: String,
+    pub domain: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -447,6 +496,14 @@ pub struct AppConfig {
     pub tg_proxy_enabled: bool,
     #[serde(default = "default_tg_proxy_port")]
     pub tg_proxy_port: u16,
+    #[serde(default)]
+    pub warp_routing_mode: WarpRoutingMode,
+    #[serde(default = "default_true")]
+    pub warp_exclude_ru_tlds: bool,
+    #[serde(default = "default_true")]
+    pub warp_force_masque_h2: bool,
+    #[serde(default)]
+    pub warp_tos_accepted: bool,
     #[serde(default = "default_true")]
     pub user_include_enabled: bool,
     #[serde(default = "default_true")]
@@ -474,6 +531,12 @@ pub struct AppConfig {
     pub adblock_user_rules: Vec<AdBlockUserRule>,
     #[serde(default)]
     pub adblock_sources: Vec<AdBlockSource>,
+    #[serde(default = "default_true")]
+    pub hosts_managed_enabled: bool,
+    #[serde(default)]
+    pub hosts_sources: Vec<HostsSource>,
+    #[serde(default)]
+    pub hosts_custom_entries: Vec<HostsCustomEntry>,
 }
 
 impl Default for AppConfig {
@@ -505,6 +568,10 @@ impl Default for AppConfig {
             doh_provider: default_doh_provider(),
             tg_proxy_enabled: false,
             tg_proxy_port: 1080,
+            warp_routing_mode: WarpRoutingMode::OpenwayExcludes,
+            warp_exclude_ru_tlds: true,
+            warp_force_masque_h2: true,
+            warp_tos_accepted: false,
             user_include_enabled: true,
             user_exclude_enabled: true,
             quic_mode: QuicMode::DropFallbackTcp,
@@ -522,6 +589,9 @@ impl Default for AppConfig {
             adblock_groups: default_adblock_groups(),
             adblock_user_rules: Vec::new(),
             adblock_sources: Vec::new(),
+            hosts_managed_enabled: true,
+            hosts_sources: Vec::new(),
+            hosts_custom_entries: Vec::new(),
         }
     }
 }
@@ -586,7 +656,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 620,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -623,7 +692,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -664,7 +732,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -701,7 +768,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -742,7 +808,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 681,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -779,7 +844,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 681,
             dupsid: false,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -821,7 +885,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -862,9 +925,8 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
-            nofake4: false,
+            nofake4: true,
             udp_len_pad: 0,
             quic_upgrade: false,
             clone_client_hello: false,
@@ -899,7 +961,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -935,7 +996,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: false,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -971,7 +1031,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: false,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -1008,7 +1067,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 652,
             dupsid: false,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -1044,7 +1102,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: false,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -1080,7 +1137,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -1117,7 +1173,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -1154,7 +1209,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: false,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -1191,7 +1245,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: true,
             syndata_enabled: true,
-            quic_override: Some(QuicMode::CryptoSplit),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -1232,7 +1285,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 620,
             dupsid: true,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::Desync),
             route_overrides: Vec::new(),
             nofake4: true,
             udp_len_pad: 32,
@@ -1269,7 +1321,6 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             seqovl_len: 0,
             dupsid: false,
             syndata_enabled: false,
-            quic_override: Some(QuicMode::DropFallbackTcp),
             route_overrides: Vec::new(),
             nofake4: false,
             udp_len_pad: 0,
@@ -1633,6 +1684,7 @@ pub fn default_site_groups() -> Vec<SiteGroup> {
                         "cloudflarestorage.com".into(),
                         "cloudflarestream.com".into(),
                         "cloudflare-dns.com".into(),
+                        "cloudflareclient.com".into(),
                         "cloudfront.net".into(),
                         "fastly.net".into(),
                         "tenor.com".into(),
@@ -3432,12 +3484,15 @@ pub fn summarize_profile(cfg: &AppConfig) -> ProfileSummary {
 }
 
 pub fn build_profile_backup(cfg: &AppConfig) -> ProfileBackup {
+    let mut exported_cfg = cfg.clone();
+    // Do not transfer device-local Cloudflare ToS consent to another machine
+    exported_cfg.warp_tos_accepted = false;
     ProfileBackup {
         app: PROFILE_BACKUP_APP_ID.to_string(),
         schema_version: PROFILE_BACKUP_SCHEMA_VERSION,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         exported_at: chrono::Local::now().to_rfc3339(),
-        config: cfg.clone(),
+        config: exported_cfg,
     }
 }
 
@@ -3548,6 +3603,26 @@ pub fn parse_profile_backup_json(raw: &str) -> Result<ParsedProfileBackup, Strin
     cfg.adblock_sources
         .retain(|s| crate::sources::is_safe_remote_url(&s.url));
     cfg.adblock_sources.truncate(100);
+    cfg.hosts_sources
+        .retain(|s| crate::sources::is_safe_remote_url(&s.url));
+    cfg.hosts_sources.truncate(50);
+    for src in &mut cfg.hosts_sources {
+        src.sections.truncate(200);
+        for sec in &mut src.sections {
+            sec.entries.retain(|e| {
+                e.ip.trim()
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| !crate::hosts::is_sinkhole_or_non_routable_ip(ip))
+                    && crate::hosts::normalize_hosts_domain(&e.domain)
+                        .is_some_and(|d| !crate::engine::matcher::is_protected_update_domain(&d))
+            });
+            sec.entries.truncate(4000);
+        }
+    }
+    cfg.hosts_custom_entries.retain(|e| {
+        crate::hosts::validate_and_sanitize_custom_entry(&e.ip, &e.domain, &e.comment).is_ok()
+    });
+    cfg.hosts_custom_entries.truncate(2000);
     cfg.probe_targets
         .retain(|p| p.builtin || crate::sources::is_safe_remote_url(&p.url));
     for pt in &mut cfg.probe_targets {
@@ -3704,10 +3779,12 @@ mod tests {
 
     #[test]
     fn profile_backup_roundtrip_and_validation() {
-        let mut cfg = AppConfig::default();
-        cfg.theme = "purple".to_string();
-        cfg.youtube_ws_enabled = true;
-        cfg.tg_proxy_port = 1090;
+        let mut cfg = AppConfig {
+            theme: "purple".to_string(),
+            youtube_ws_enabled: true,
+            tg_proxy_port: 1090,
+            ..AppConfig::default()
+        };
         cfg.user_sites.push(UserSiteEntry {
             id: "u1".to_string(),
             label: "Example".to_string(),

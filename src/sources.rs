@@ -411,7 +411,7 @@ fn is_unsafe_local_source_path(raw: &str) -> bool {
     false
 }
 
-async fn fetch_remote_text_bounded(
+pub(crate) async fn fetch_remote_text_bounded(
     url_str: &str,
     max_bytes: usize,
     timeout_secs: u64,
@@ -590,7 +590,7 @@ async fn fetch_source_text(location: &str) -> Result<String, String> {
     }
 }
 
-fn looks_like_html_document(raw: &str) -> bool {
+pub(crate) fn looks_like_html_document(raw: &str) -> bool {
     let head: String = raw
         .trim_start_matches('\u{feff}')
         .trim_start()

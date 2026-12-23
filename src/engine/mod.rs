@@ -2272,16 +2272,32 @@ fn build_tcp_outbound_filter_with_syn(
 
 fn build_tcp_outbound_filter_tlsrec(plan: &DynamicFilterPlan) -> String {
     let mut other_tcp_clauses = Vec::new();
+    let mut added_ports: Vec<u16> = vec![443];
     if plan.need_http_80 {
         other_tcp_clauses.push("tcp.DstPort == 80".to_string());
+        added_ports.push(80);
     }
     if plan.need_cf_alt_ports {
         for &p in CLOUDFLARE_ALT_PORTS {
-            other_tcp_clauses.push(format!("tcp.DstPort == {p}"));
+            if !added_ports.contains(&p) {
+                other_tcp_clauses.push(format!("tcp.DstPort == {p}"));
+                added_ports.push(p);
+            }
+        }
+    }
+    if plan.need_ws_alt_ports {
+        for &p in WS_ALT_PORTS {
+            if !added_ports.contains(&p) {
+                other_tcp_clauses.push(format!("tcp.DstPort == {p}"));
+                added_ports.push(p);
+            }
         }
     }
     for &p in &plan.extra_tcp_ports {
-        other_tcp_clauses.push(format!("tcp.DstPort == {p}"));
+        if !added_ports.contains(&p) {
+            other_tcp_clauses.push(format!("tcp.DstPort == {p}"));
+            added_ports.push(p);
+        }
     }
 
     if plan.game_filter_enabled {

@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const FALLBACK_YOUTUBE_GGC_URL: &str = "https://rr2---sn-4g5ednsz.googlevideo.com/generate_204";
+const FALLBACK_YOUTUBE_GGC_URL: &str = "https://redirector.googlevideo.com/generate_204";
 const ROTATION_FAKE_SNIS: &[&str] = &[
     "yastatic.net",
     "st.max.ru",
@@ -67,22 +67,40 @@ async fn discover_youtube_ggc_url(client: &reqwest::Client) -> String {
     }
 
     let fetched = tokio::time::timeout(
-        Duration::from_millis(2500),
+        Duration::from_millis(3000),
         client
             .get("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+            .header("Cookie", "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg")
             .send(),
     )
     .await;
 
-    if let Ok(Ok(resp)) = fetched {
-        if let Ok(Ok(body)) = tokio::time::timeout(Duration::from_millis(2000), resp.text()).await {
-            if let Some(host) = extract_ggc_host_from_html(&body) {
-                let url = format!("https://{host}/generate_204");
-                let cache = YOUTUBE_GGC_CACHE.get_or_init(|| Mutex::new(None));
-                if let Ok(mut guard) = cache.lock() {
-                    *guard = Some((Instant::now(), url.clone()));
+    if let Ok(Ok(mut resp)) = fetched {
+        let deadline = Instant::now() + Duration::from_millis(3000);
+        let mut body = String::with_capacity(64 * 1024);
+        while body.len() < 1_500_000 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    let prev_len = body.len();
+                    body.push_str(&String::from_utf8_lossy(&chunk));
+                    let mut scan_from = prev_len.saturating_sub(128);
+                    while scan_from > 0 && !body.is_char_boundary(scan_from) {
+                        scan_from -= 1;
+                    }
+                    if let Some(host) = extract_ggc_host_from_html(&body[scan_from..]) {
+                        let url = format!("https://{host}/generate_204");
+                        let cache = YOUTUBE_GGC_CACHE.get_or_init(|| Mutex::new(None));
+                        if let Ok(mut guard) = cache.lock() {
+                            *guard = Some((Instant::now(), url.clone()));
+                        }
+                        return url;
+                    }
                 }
-                return url;
+                _ => break,
             }
         }
     }
@@ -113,8 +131,8 @@ async fn try_warm_youtube_ggc_cache(
 }
 
 use crate::config::{
-    parse_site_input, AppConfig, FoolingMode, ProbeTarget, QuicMode, ServiceRouteOverride,
-    SiteListKind, StrategyProfile, TcpDesyncMethod, UserSiteEntry,
+    parse_site_input, AppConfig, FoolingMode, ProbeTarget, ServiceRouteOverride, SiteListKind,
+    StrategyProfile, TcpDesyncMethod, UserSiteEntry,
 };
 use crate::ecosystem::{flush_windows_dns_quiet, is_english, loc};
 use crate::service::EngineBridge;
@@ -198,26 +216,50 @@ impl Drop for StrategyTestBusyGuard {
     }
 }
 
-async fn measure_tcp_rtt(url: &str) -> Option<u64> {
+async fn measure_tcp_rtt(url: &str, force_ipv4: bool) -> Option<u64> {
     let host = extract_url_host(url)?;
     let port = if url.starts_with("http://") { 80u16 } else { 443u16 };
-    let addrs = tokio::time::timeout(
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
         Duration::from_millis(800),
         tokio::net::lookup_host((host.as_str(), port)),
     )
     .await
     .ok()?
-    .ok()?;
+    .ok()?
+    .collect();
 
-    let target_addr: SocketAddr = addrs
-        .into_iter()
-        .find(|a| a.is_ipv4())?;
-
-    let started = Instant::now();
-    match tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(target_addr)).await {
-        Ok(Ok(_stream)) => Some((started.elapsed().as_millis() as u64).max(1)),
-        _ => None,
+    if force_ipv4 {
+        let target_addr: SocketAddr = addrs.into_iter().find(|a| a.is_ipv4())?;
+        let started = Instant::now();
+        return match tokio::time::timeout(
+            Duration::from_millis(1500),
+            TcpStream::connect(target_addr),
+        )
+        .await
+        {
+            Ok(Ok(_stream)) => Some((started.elapsed().as_millis() as u64).max(1)),
+            _ => None,
+        };
     }
+
+    // Dual-stack (e.g. Cloudflare WARP): follow OS address order (IPv6 first when tunnel has IPv6)
+    // and fall back to the other address family if the preferred family fails or times out.
+    let mut candidates: Vec<SocketAddr> = Vec::with_capacity(2);
+    if let Some(&first) = addrs.first() {
+        candidates.push(first);
+        if let Some(&alt) = addrs.iter().find(|a| a.is_ipv4() != first.is_ipv4()) {
+            candidates.push(alt);
+        }
+    }
+    for target_addr in candidates {
+        let started = Instant::now();
+        if let Ok(Ok(_stream)) =
+            tokio::time::timeout(Duration::from_millis(1800), TcpStream::connect(target_addr)).await
+        {
+            return Some((started.elapsed().as_millis() as u64).max(1));
+        }
+    }
+    None
 }
 
 fn extract_url_host(url: &str) -> Option<String> {
@@ -243,15 +285,25 @@ fn extract_url_host(url: &str) -> Option<String> {
 }
 
 fn build_probe_client(timeout_ms: u64, connect_timeout_ms: u64) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    build_probe_client_with_mode(timeout_ms, connect_timeout_ms, true)
+}
+
+fn build_probe_client_with_mode(
+    timeout_ms: u64,
+    connect_timeout_ms: u64,
+    force_ipv4: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
         .http1_only()
         .timeout(Duration::from_millis(timeout_ms))
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    if force_ipv4 {
+        builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    builder.build()
 }
 
 const PROBE_STALL_READ_TARGET: usize = 40_960;
@@ -323,8 +375,11 @@ async fn probe_single_url(
     }
 }
 
-pub async fn probe_services(targets: &[ProbeTarget]) -> Vec<ServiceProbeResult> {
-    probe_services_inner(targets, true, None).await
+pub async fn probe_services_with_warp(
+    targets: &[ProbeTarget],
+    warp_active: bool,
+) -> Vec<ServiceProbeResult> {
+    probe_services_inner_mode(targets, true, None, !warp_active, warp_active).await
 }
 
 async fn probe_services_inner(
@@ -332,14 +387,28 @@ async fn probe_services_inner(
     use_true_rtt: bool,
     shared_client: Option<&reqwest::Client>,
 ) -> Vec<ServiceProbeResult> {
+    probe_services_inner_mode(targets, use_true_rtt, shared_client, true, false).await
+}
+
+async fn probe_services_inner_mode(
+    targets: &[ProbeTarget],
+    use_true_rtt: bool,
+    shared_client: Option<&reqwest::Client>,
+    force_ipv4: bool,
+    warp_active: bool,
+) -> Vec<ServiceProbeResult> {
     let owned_client;
     let client = if let Some(c) = shared_client {
         c
     } else {
-        match build_probe_client(
-            if use_true_rtt { 4000 } else { 2500 },
-            if use_true_rtt { 3000 } else { 2000 },
-        ) {
+        let (total_timeout_ms, connect_timeout_ms) = if warp_active {
+            (6500, 5000)
+        } else if use_true_rtt {
+            (4000, 3000)
+        } else {
+            (2500, 2000)
+        };
+        match build_probe_client_with_mode(total_timeout_ms, connect_timeout_ms, force_ipv4) {
             Ok(c) => {
                 owned_client = c;
                 &owned_client
@@ -363,7 +432,13 @@ async fn probe_services_inner(
         }
     };
 
-    let chunk_timeout_ms = if use_true_rtt { 2500 } else { 1800 };
+    let chunk_timeout_ms = if warp_active {
+        3500
+    } else if use_true_rtt {
+        2500
+    } else {
+        1800
+    };
     let active_targets: Vec<ProbeTarget> = targets.iter().filter(|t| t.enabled).cloned().collect();
     let yt_ggc_url = if active_targets.iter().any(|t| t.id == "probe-youtube") {
         if use_true_rtt {
@@ -397,7 +472,7 @@ async fn probe_services_inner(
             }
 
             let rtt_url = target.url.clone();
-            let rtt_handle = tokio::spawn(async move { measure_tcp_rtt(&rtt_url).await });
+            let rtt_handle = tokio::spawn(async move { measure_tcp_rtt(&rtt_url, force_ipv4).await });
 
             let mut sub_handles = Vec::with_capacity(urls.len());
             for u in urls {
@@ -420,6 +495,9 @@ async fn probe_services_inner(
                         ttfbs.push(ttfb);
                     }
                     Ok(Err(e)) => {
+                        if idx > 0 && target.id == "probe-youtube" {
+                            clear_youtube_ggc_cache();
+                        }
                         if first_err.is_none() {
                             first_err = Some(if idx > 0 {
                                 format!("cdn:{e}")
@@ -525,7 +603,6 @@ struct SynthSpec<'a> {
     nofake4: bool,
     udp_len_pad: u16,
     quic_upgrade: bool,
-    quic: QuicMode,
 }
 
 fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
@@ -548,7 +625,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "2",
@@ -568,7 +644,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::Desync,
         },
         SynthSpec {
             name: "3",
@@ -588,7 +663,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "4",
@@ -608,7 +682,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "5",
@@ -628,7 +701,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "6",
@@ -648,7 +720,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "7",
@@ -668,7 +739,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "8",
@@ -688,7 +758,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "9",
@@ -708,7 +777,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "10",
@@ -728,7 +796,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "11",
@@ -748,7 +815,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "12",
@@ -768,7 +834,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "13",
@@ -788,7 +853,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: true,
             udp_len_pad: 32,
             quic_upgrade: true,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "14",
@@ -808,7 +872,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "15",
@@ -828,7 +891,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "16",
@@ -848,7 +910,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "17",
@@ -868,7 +929,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: true,
             udp_len_pad: 32,
             quic_upgrade: true,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "18",
@@ -888,7 +948,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "19",
@@ -908,7 +967,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "20",
@@ -928,7 +986,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "21",
@@ -948,7 +1005,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: true,
             udp_len_pad: 32,
             quic_upgrade: true,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "22",
@@ -968,7 +1024,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: true,
             udp_len_pad: 32,
             quic_upgrade: true,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "23",
@@ -988,7 +1043,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "24",
@@ -1008,7 +1062,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "25",
@@ -1028,7 +1081,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "26",
@@ -1048,7 +1100,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "27",
@@ -1068,7 +1119,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: false,
             udp_len_pad: 0,
             quic_upgrade: false,
-            quic: QuicMode::DropFallbackTcp,
         },
         SynthSpec {
             name: "28",
@@ -1088,7 +1138,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             nofake4: true,
             udp_len_pad: 32,
             quic_upgrade: true,
-            quic: QuicMode::Desync,
         },
     ];
 
@@ -1135,7 +1184,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             clone_client_hello: false,
             fake_stutter: false,
             tcpseg_repeats: 0,
-            quic_override: Some(s.quic),
             route_overrides: Vec::new(),
             last_score: None,
             last_latency_ms: None,
@@ -1182,7 +1230,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
                 clone_client_hello: true,
                 fake_stutter: false,
                 tcpseg_repeats: 0,
-                quic_override: Some(QuicMode::DropFallbackTcp),
                 route_overrides: Vec::new(),
                 last_score: None,
                 last_latency_ms: None,
@@ -1232,7 +1279,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
                 clone_client_hello: false,
                 fake_stutter: false,
                 tcpseg_repeats: 4,
-                quic_override: Some(QuicMode::DropFallbackTcp),
                 route_overrides: Vec::new(),
                 last_score: None,
                 last_latency_ms: None,
@@ -1281,7 +1327,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
                 clone_client_hello: false,
                 fake_stutter: false,
                 tcpseg_repeats: 0,
-                quic_override: Some(QuicMode::DropFallbackTcp),
                 route_overrides: Vec::new(),
                 last_score: None,
                 last_latency_ms: None,
@@ -1325,7 +1370,6 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
                 clone_client_hello: false,
                 fake_stutter: true,
                 tcpseg_repeats: 6,
-                quic_override: Some(QuicMode::DropFallbackTcp),
                 route_overrides: Vec::new(),
                 last_score: None,
                 last_latency_ms: None,
@@ -1446,7 +1490,6 @@ fn build_ttl_probe_profile(ttl: u8) -> StrategyProfile {
         clone_client_hello: false,
         fake_stutter: false,
         tcpseg_repeats: 0,
-        quic_override: Some(QuicMode::DropFallbackTcp),
         route_overrides: Vec::new(),
         last_score: None,
         last_latency_ms: None,
@@ -2660,12 +2703,9 @@ pub async fn run_strategy_benchmark(
 
         let route_overrides = build_rescue_route_overrides(
             &winner_orig_id,
-            winner_yt_lat.is_some(),
-            winner_dc_lat.is_some(),
-            winner_cf_lat.is_some(),
-            best_youtube.as_ref(),
-            best_discord.as_ref(),
-            best_cloudflare.as_ref(),
+            (winner_yt_lat.is_some(), best_youtube.as_ref()),
+            (winner_dc_lat.is_some(), best_discord.as_ref()),
+            (winner_cf_lat.is_some(), best_cloudflare.as_ref()),
             &cfg.strategies,
         );
         winner.route_overrides = route_overrides;
@@ -2744,12 +2784,9 @@ pub async fn run_strategy_benchmark(
                                 winner = alt.strategy.clone();
                                 winner.route_overrides = build_rescue_route_overrides(
                                     &winner.id,
-                                    true,
-                                    *alt_dc_ok,
-                                    *alt_cf_ok,
-                                    None,
-                                    best_discord.as_ref(),
-                                    best_cloudflare.as_ref(),
+                                    (true, None),
+                                    (*alt_dc_ok, best_discord.as_ref()),
+                                    (*alt_cf_ok, best_cloudflare.as_ref()),
                                     &cfg.strategies,
                                 );
                                 score = alt.score;
@@ -3159,14 +3196,14 @@ fn select_diverse_finalists(
 
 fn build_rescue_route_overrides(
     winner_orig_id: &str,
-    winner_yt_ok: bool,
-    winner_dc_ok: bool,
-    winner_cf_ok: bool,
-    best_youtube: Option<&ServiceOverrideCandidate>,
-    best_discord: Option<&ServiceOverrideCandidate>,
-    best_cloudflare: Option<&ServiceOverrideCandidate>,
+    youtube: (bool, Option<&ServiceOverrideCandidate>),
+    discord: (bool, Option<&ServiceOverrideCandidate>),
+    cloudflare: (bool, Option<&ServiceOverrideCandidate>),
     strategies: &[StrategyProfile],
 ) -> Vec<ServiceRouteOverride> {
+    let (winner_yt_ok, best_youtube) = youtube;
+    let (winner_dc_ok, best_discord) = discord;
+    let (winner_cf_ok, best_cloudflare) = cloudflare;
     let mut route_overrides = Vec::new();
     if !winner_yt_ok {
         if let Some(yt) = best_youtube {
@@ -3538,24 +3575,18 @@ mod tests {
 
         let none_needed = build_rescue_route_overrides(
             "ow-fakedsplit-ts",
-            true,
-            true,
-            true,
-            Some(&stable_yt),
-            None,
-            None,
+            (true, Some(&stable_yt)),
+            (true, None),
+            (true, None),
             &all,
         );
         assert!(none_needed.is_empty());
 
         let rescue_yt = build_rescue_route_overrides(
             "ow-fakedsplit-ts",
-            false,
-            true,
-            true,
-            Some(&stable_yt),
-            None,
-            None,
+            (false, Some(&stable_yt)),
+            (true, None),
+            (true, None),
             &all,
         );
         assert_eq!(rescue_yt.len(), 1);
@@ -3570,12 +3601,9 @@ mod tests {
         };
         let rescue_cf = build_rescue_route_overrides(
             "ow-fakedsplit-ts",
-            true,
-            true,
-            false,
-            None,
-            None,
-            Some(&stable_cf),
+            (true, None),
+            (true, None),
+            (false, Some(&stable_cf)),
             &all,
         );
         assert_eq!(rescue_cf.len(), 1);
@@ -3699,7 +3727,7 @@ mod tests {
         let mut tested = std::collections::HashSet::new();
         tested.insert(strategy_structural_key(&parent));
 
-        let muts = build_targeted_mutations(&[parent.clone()], &tested, 10);
+        let muts = build_targeted_mutations(std::slice::from_ref(&parent), &tested, 10);
         assert!(!muts.is_empty());
         assert!(muts.len() <= 10);
 
@@ -3715,7 +3743,7 @@ mod tests {
         let fake_only = all.iter().find(|s| s.id == "ow-fake-only-ts").unwrap().clone();
         let mut fo_tested = std::collections::HashSet::new();
         fo_tested.insert(strategy_structural_key(&fake_only));
-        let fo_muts = build_targeted_mutations(&[fake_only.clone()], &fo_tested, 8);
+        let fo_muts = build_targeted_mutations(std::slice::from_ref(&fake_only), &fo_tested, 8);
         assert!(fo_muts.iter().all(|m| m.split_positions == fake_only.split_positions));
     }
 

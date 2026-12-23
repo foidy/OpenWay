@@ -50,6 +50,7 @@ pub struct TcpSegmentOpts {
     pub clear_ack: bool,
     pub add_md5sig: bool,
     pub bad_ts: bool,
+    pub tcp_ts_up: bool,
     pub bad_checksum: bool,
 }
 
@@ -375,7 +376,6 @@ pub fn build_tcp_rst_into(
             out[28..32].copy_from_slice(&out_ack.to_be_bytes());
             out[32] = 0x50; // 20B TCP header, no options
             out[33] = flags;
-            // win = 0
             recalc_checksums(out, false);
             true
         }
@@ -767,6 +767,37 @@ pub fn build_tcp_segment_with_urg_into(
                         ]);
                         let fooled = tsval.wrapping_sub(600_000);
                         seg[pos + 2..pos + 6].copy_from_slice(&fooled.to_be_bytes());
+                    }
+                    break;
+                }
+                _ => {
+                    if pos + 1 >= opts_end {
+                        break;
+                    }
+                    let len = seg[pos + 1] as usize;
+                    if len < 2 || pos + len > opts_end {
+                        break;
+                    }
+                    pos += len;
+                }
+            }
+        }
+    }
+
+    if opts.tcp_ts_up && new_tcp_hdr_len > 20 {
+        let opts_start = ip_hdr_len + 20;
+        let opts_end = ip_hdr_len + new_tcp_hdr_len;
+        let mut pos = opts_start;
+        while pos < opts_end {
+            match seg[pos] {
+                0 => break,
+                1 => pos += 1,
+                8 => {
+                    if pos > opts_start && pos + 10 <= opts_end && seg[pos + 1] == 10 {
+                        let mut ts_opt = [0u8; 10];
+                        ts_opt.copy_from_slice(&seg[pos..pos + 10]);
+                        seg.copy_within(opts_start..pos, opts_start + 10);
+                        seg[opts_start..opts_start + 10].copy_from_slice(&ts_opt);
                     }
                     break;
                 }
@@ -1352,6 +1383,24 @@ mod tests {
         let new_tsval = u32::from_be_bytes([seg[44], seg[45], seg[46], seg[47]]);
         assert_eq!(new_tsval, 400_000);
         assert_eq!(u32::from_be_bytes([seg[48], seg[49], seg[50], seg[51]]), 500);
+
+        let ts_up_seg = build_tcp_segment(
+            &pkt,
+            &parsed,
+            b"test",
+            TcpSegmentOpts {
+                seq_delta: 2,
+                ack_delta: -66_000,
+                tcp_ts_up: true,
+                ..Default::default()
+            },
+        )
+        .expect("ts_up built");
+        assert_eq!(ts_up_seg[40], 8);
+        assert_eq!(ts_up_seg[41], 10);
+        assert_eq!(u32::from_be_bytes([ts_up_seg[42], ts_up_seg[43], ts_up_seg[44], ts_up_seg[45]]), 1_000_000);
+        assert_eq!(u32::from_be_bytes([ts_up_seg[46], ts_up_seg[47], ts_up_seg[48], ts_up_seg[49]]), 500);
+        assert_eq!(&ts_up_seg[50..52], &[1, 1]);
     }
 
     #[test]

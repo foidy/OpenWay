@@ -7,7 +7,6 @@ html[data-theme="monochrome"]:not(.dark) {
   --muted: 0 0% 96%;
   --accent: 0 0% 94%;
   --border: 0 0% 90%;
-  --radius: 0.25rem;
   --popover: 0 0% 100%;
   --primary: 0 0% 20%;
   --secondary: 0 0% 94%;
@@ -23,7 +22,7 @@ html[data-theme="monochrome"]:not(.dark) {
   --success: 152 40% 40%;
   --success-foreground: 0 0% 100%;
   --warning: 38 75% 48%;
-  --warning-foreground: 0 0% 100%;
+  --warning-foreground: 0 0% 10%;
 
   --destructive-bg: 0 80% 95%;
   --destructive-bg-hover: 0 75% 91%;
@@ -84,7 +83,6 @@ html[data-theme="purple"]:not(.dark) {
   --muted: 260 25% 96%;
   --accent: 258 35% 94%;
   --border: 260 20% 90%;
-  --radius: 0.375rem;
   --popover: 0 0% 100%;
   --primary: 258 88% 66%;
   --secondary: 258 30% 94%;
@@ -106,7 +104,7 @@ html[data-theme="purple"]:not(.dark) {
   --success: 152 38% 40%;
   --success-foreground: 0 0% 100%;
   --warning: 38 75% 48%;
-  --warning-foreground: 0 0% 100%;
+  --warning-foreground: 0 0% 10%;
 
   --scrollbar-thumb: rgba(138, 92, 245, 0.3);
   --scrollbar-thumb-hover: rgba(138, 92, 245, 0.6);
@@ -122,7 +120,6 @@ body[data-theme="purple"][data-mode="dark"] {
   --muted: 240 8% 18%;
   --accent: 240 8% 22%;
   --border: 240 8% 22%;
-  --radius: 0.375rem;
   --popover: 240 10% 11%;
   --primary: 258 88% 66%;
   --secondary: 240 8% 20%;
@@ -157,7 +154,6 @@ html[data-theme="oled"]:not(.dark) {
   --muted: 0 0% 95%;
   --accent: 0 0% 93%;
   --border: 0 0% 86%;
-  --radius: 0.25rem;
   --popover: 0 0% 100%;
   --primary: 0 0% 5%;
   --secondary: 0 0% 94%;
@@ -179,7 +175,7 @@ html[data-theme="oled"]:not(.dark) {
   --success: 152 40% 38%;
   --success-foreground: 0 0% 100%;
   --warning: 38 75% 48%;
-  --warning-foreground: 0 0% 100%;
+  --warning-foreground: 0 0% 10%;
 
   --scrollbar-thumb: rgba(0, 0, 0, 0.2);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.45);
@@ -195,7 +191,6 @@ body[data-theme="oled"][data-mode="dark"] {
   --muted: 0 0% 10%;
   --accent: 0 0% 14%;
   --border: 0 0% 16%;
-  --radius: 0.25rem;
   --popover: 0 0% 4%;
   --primary: 0 0% 95%;
   --secondary: 0 0% 12%;
@@ -236,6 +231,9 @@ body[data-theme="monochrome"][data-contrast="high"]:not(.dark) {
   --destructive-text: 0 85% 32%;
   --destructive-text-hover: 0 90% 24%;
 
+  --warning: 38 90% 50%;
+  --warning-foreground: 0 0% 0%;
+
   --scrollbar-thumb: hsl(0 0% 42%);
   --scrollbar-thumb-hover: hsl(0 0% 18%);
 }
@@ -268,6 +266,9 @@ body[data-theme="purple"][data-contrast="high"]:not(.dark) {
   --destructive-text: 0 85% 32%;
   --destructive-text-hover: 0 90% 24%;
 
+  --warning: 38 90% 50%;
+  --warning-foreground: 0 0% 0%;
+
   --scrollbar-thumb: rgba(138, 92, 245, 0.65);
   --scrollbar-thumb-hover: rgba(138, 92, 245, 0.9);
 }
@@ -297,6 +298,9 @@ body[data-theme="oled"][data-contrast="high"]:not(.dark) {
   --destructive-border: 0 82% 38%;
   --destructive-text: 0 88% 28%;
   --destructive-text-hover: 0 92% 20%;
+
+  --warning: 38 90% 50%;
+  --warning-foreground: 0 0% 0%;
 
   --scrollbar-thumb: rgba(0, 0, 0, 0.55);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.88);

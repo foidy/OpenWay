@@ -9,6 +9,9 @@
     config: null,
     snapshot: null,
     tgProxy: null,
+    warp: null,
+    warpToggling: false,
+    warpPollTicks: 0,
     driverStatus: null,
     driverInstalling: false,
     driverInstallError: null,
@@ -16,6 +19,20 @@
     diagnostics: null,
     hostsStatus: null,
     hostsResetting: false,
+    hostsView: 'sources',
+    hostsEditorLoaded: false,
+    hostsSavedSnapshot: null,
+    hostsDraft: null,
+    hostsBypassSet: new Set(),
+    hostsExpandedSources: new Set(),
+    hostsExpandedSections: new Set(),
+    hostsSearch: '',
+    hostsEditingCustomId: null,
+    hostsSaving: false,
+    hostsFetching: false,
+    hostsRefreshingAll: false,
+    hostsRefreshingIds: new Set(),
+    hostsPreviewSeq: 0,
     vpnStatus: null,
     vpnBannerDismissed: false,
     vpnPollTicks: 0,
@@ -107,7 +124,7 @@
     deletingUserGroupId: null,
     activeContextTriggerBtn: null,
     hubInstalled: false,
-    appVersion: '1.0.4',
+    appVersion: '1.0.5',
     settingsTab: 'appearance',
     pendingConfirmAction: null,
     updateInfo: null,
@@ -124,6 +141,9 @@
     welcomeCloseTimer: null,
     welcomeMorphTimers: [],
     welcomeFlightAnim: null,
+    pendingUpdateModalAfterWelcome: false,
+    pendingUpdateAutoStartAfterWelcome: false,
+    pendingWarpActionAfterWelcome: null,
   };
 
   const dropdownRegistry = new Map();
@@ -934,7 +954,6 @@
     '.subgroup-domains-preview',
     '.strategy-name',
     '.strategy-desc',
-    '.strategy-quick-desc',
     '.diag-title',
     '.diag-detail',
     '.hero-status-sub',
@@ -1090,6 +1109,8 @@
         }
 
         tooltip.classList.toggle('multiline', isAutoTruncated || text.length > 64);
+        tooltip.style.left = '0px';
+        tooltip.style.top = '0px';
         tooltip.classList.remove('hidden');
 
         const rect = el.getBoundingClientRect();
@@ -2310,6 +2331,61 @@
         }
       }
 
+      if (state.activeTab === 'hosts' && state.hostsDraft) {
+        const entryRow = e.target.closest('[data-hosts-entry-row]');
+        if (entryRow) {
+          const [sid, secId, dom] = String(entryRow.dataset.hostsEntryRow || '').split('||');
+          const src = (state.hostsDraft.sources || []).find((s) => s.id === sid);
+          const sec = (src?.sections || []).find((s) => s.id === secId);
+          const item = (sec?.entries || []).find((x) => x.domain === dom);
+          if (src && sec && item) {
+            showHostsEntryContextMenu(src, sec, item, e.clientX, e.clientY);
+            return;
+          }
+        }
+
+        const secCard = e.target.closest('[data-hosts-sec-card]');
+        if (secCard) {
+          const [sid, secId] = String(secCard.dataset.hostsSecCard || '').split('||');
+          const src = (state.hostsDraft.sources || []).find((s) => s.id === sid);
+          const sec = (src?.sections || []).find((s) => s.id === secId);
+          if (src && sec) {
+            showHostsSectionContextMenu(src, sec, e.clientX, e.clientY);
+            return;
+          }
+        }
+
+        const srcCard = e.target.closest('[data-hosts-src-card]');
+        if (srcCard) {
+          const sid = srcCard.dataset.hostsSrcCard;
+          const src = (state.hostsDraft.sources || []).find((s) => s.id === sid);
+          if (src) {
+            showHostsSourceContextMenu(src, e.clientX, e.clientY);
+            return;
+          }
+        }
+
+        const customCard = e.target.closest('[data-hosts-custom-card]');
+        if (customCard) {
+          const cid = customCard.dataset.hostsCustomCard;
+          const entry = (state.hostsDraft.custom_entries || []).find((x) => x.id === cid);
+          if (entry) {
+            showHostsCustomContextMenu(entry, e.clientX, e.clientY);
+            return;
+          }
+        }
+
+        const sysCard = e.target.closest('[data-hosts-sys-card]');
+        if (sysCard) {
+          const sid = sysCard.dataset.hostsSysCard;
+          const entry = (state.hostsDraft.system_entries || []).find((x) => x.id === sid);
+          if (entry) {
+            showHostsSystemContextMenu(entry, e.clientX, e.clientY);
+            return;
+          }
+        }
+      }
+
       hideContextMenu();
     });
 
@@ -2582,6 +2658,13 @@
             searchInput.focus();
             searchInput.select();
           }
+        } else if (state.activeTab === 'hosts' && state.hostsView === 'sources' && !hasOpenModal()) {
+          const searchWrap = document.getElementById('hosts-sources-search-wrap');
+          const searchInput = document.getElementById('input-hosts-search');
+          if (searchInput && searchWrap && !searchWrap.classList.contains('hidden')) {
+            searchInput.focus();
+            searchInput.select();
+          }
         }
         return;
       }
@@ -2654,6 +2737,19 @@
           updateSearchClearVisibility();
           searchInput.blur();
           renderListsTab();
+          return;
+        }
+        const hostsSearchInput = document.getElementById('input-hosts-search');
+        if (
+          state.activeTab === 'hosts' &&
+          hostsSearchInput &&
+          (document.activeElement === hostsSearchInput || hostsSearchInput.value.length > 0)
+        ) {
+          hostsSearchInput.value = '';
+          state.hostsSearch = '';
+          updateHostsSearchClearVisibility();
+          hostsSearchInput.blur();
+          renderHostsTab();
           return;
         }
       }
@@ -3097,7 +3193,12 @@
     if (!invoke) return;
     try {
       const cnt = await invoke('get_adblock_rule_count_cmd');
-      if (typeof cnt === 'number') state.adblockRuleCount = cnt;
+      if (typeof cnt === 'number') {
+        state.adblockRuleCount = cnt;
+        if (state.activeTab === 'adblock') {
+          updateAdblockLiveBadges();
+        }
+      }
     } catch (_) {}
   }
 
@@ -3129,7 +3230,7 @@
   }
 
   function updateVersionBadges() {
-    const ver = state.appVersion || '1.0.4';
+    const ver = state.appVersion || '1.0.5';
     const tb = document.getElementById('titlebar-version-tag');
     const ab = document.getElementById('about-version-tag');
     if (tb) tb.textContent = `v${ver}`;
@@ -3364,12 +3465,14 @@
     if (ghLink) {
       ghLink.dataset.externalUrl = info.release_page_url || 'https://github.com/foidy/OpenWay/releases/latest';
     }
+    const startBtn = document.getElementById('btn-start-app-update');
     const startText = document.getElementById('btn-start-update-text');
     renderUpdateReleaseNotes(info.release_notes, info.latest_version);
     if (!state.updateInstalling) {
       errBox?.classList.add('hidden');
       progWrap?.classList.add('hidden');
       modalEl?.classList.remove('has-progress', 'has-error');
+      if (startBtn) startBtn.disabled = !info.download_url;
       if (startText) startText.textContent = t('update.updateBtn');
     }
     openModal('modal-app-update');
@@ -3400,10 +3503,16 @@
           statusEl.textContent = t('update.availableStatus', { version: info.latest_version });
           statusEl.classList.add('is-available');
         }
-        closeModal('modal-settings');
-        openUpdateModal(true);
-        if (!manual && state.config?.auto_update !== false && !state.updateInstalling) {
-          startAppUpdate();
+        if (!manual && isModalVisible('modal-welcome')) {
+          state.pendingUpdateModalAfterWelcome = true;
+          state.pendingUpdateAutoStartAfterWelcome =
+            state.config?.auto_update !== false && !state.updateInstalling;
+        } else {
+          closeModal('modal-settings');
+          openUpdateModal(true);
+          if (!manual && state.config?.auto_update !== false && !state.updateInstalling) {
+            startAppUpdate();
+          }
         }
       } else if (manual) {
         if (statusEl) {
@@ -3462,6 +3571,7 @@
       if (laterBtn) laterBtn.disabled = false;
       if (closeBtn) closeBtn.disabled = false;
       if (startText) startText.textContent = t('update.retryBtn');
+      progWrap?.classList.add('hidden');
       modalEl?.classList.remove('has-progress');
       modalEl?.classList.add('has-error');
       if (errBox) {
@@ -3518,9 +3628,11 @@
     const subEl = document.getElementById('hero-status-sub');
 
     const isActive = Boolean(snap.running && !state.benchmarkRunning);
+    const warpActive = isWarpActiveOrConnecting();
     const isBusy = Boolean(state.benchmarkRunning || driverBusy);
 
-    powerBtn.disabled = !driverReady || driverBusy || state.benchmarkRunning || state.powerToggling;
+    powerBtn.disabled =
+      !driverReady || driverBusy || state.benchmarkRunning || state.powerToggling || warpActive;
     powerBtn.classList.toggle('is-active', isActive);
     powerBtn.classList.toggle('is-busy', isBusy);
     powerBtn.classList.toggle('is-toggling', Boolean(state.powerToggling));
@@ -3552,6 +3664,9 @@
     } else if (state.benchmarkRunning) {
       nextTitle = t('home.statusBenchmarking');
       nextSub = t('home.statusSubRunning');
+    } else if (warpActive && !snap.running) {
+      nextTitle = t('home.statusWarpActive');
+      nextSub = t('home.statusSubWarpActive');
     } else if (snap.running) {
       nextTitle = t('home.statusRunning');
       nextSub =
@@ -3595,11 +3710,11 @@
     }
     const btnRetune = document.getElementById('btn-home-retune-required');
     if (btnRetune) {
-      btnRetune.disabled = !driverReady || driverBusy || state.benchmarkRunning;
+      btnRetune.disabled = !driverReady || driverBusy || state.benchmarkRunning || warpActive;
     }
 
     const btnAutoPick = document.getElementById('btn-home-autopick');
-    if (btnAutoPick) btnAutoPick.disabled = !driverReady || driverBusy || state.benchmarkRunning;
+    if (btnAutoPick) btnAutoPick.disabled = !driverReady || driverBusy || state.benchmarkRunning || warpActive;
 
     const stratOpts = state.config.strategies.map((s) => ({
       value: s.id,
@@ -3628,7 +3743,12 @@
     }
 
     const activeStrat = state.config.strategies.find((s) => s.id === state.config.active_strategy_id);
-    document.getElementById('home-strategy-desc').textContent = activeStrat ? getStrategyDesc(activeStrat) : '';
+    const stratDescText = activeStrat ? getStrategyDesc(activeStrat) : '';
+    const stratDdEl = document.getElementById('dd-home-strategy');
+    if (stratDdEl) {
+      if (stratDescText) stratDdEl.dataset.tooltip = stratDescText;
+      else delete stratDdEl.dataset.tooltip;
+    }
 
     document.getElementById('toggle-home-game-filter').checked = Boolean(state.config.game_filter_enabled);
     const tgToggle = document.getElementById('toggle-home-tg-proxy');
@@ -3653,6 +3773,7 @@
     if (tgConnectBtn) {
       tgConnectBtn.disabled = !tgActive;
     }
+    renderWarpHomeRow();
     registerDropdown(
       'dd-home-filter-mode',
       'dd-home-filter-mode-label',
@@ -4040,7 +4161,7 @@
     if (btn) {
       const driverReady = Boolean(state.driverStatus?.installed);
       const driverBusy = Boolean(state.driverInstalling);
-      btn.disabled = !driverReady || driverBusy || state.benchmarkRunning;
+      btn.disabled = !driverReady || driverBusy || state.benchmarkRunning || isWarpActiveOrConnecting();
     }
   }
 
@@ -4387,6 +4508,319 @@
     openModal('modal-probe-picker');
   }
 
+  function isWarpActiveOrConnecting() {
+    const st = state.warp?.state;
+    return st === 'connected' || st === 'connecting';
+  }
+
+  function formatWarpStatus(snap) {
+    if (!snap) return t('home.warpDisconnected');
+    if (snap.uninstalling || snap.state === 'uninstalling') return t('home.warpUninstalling');
+    if (snap.installing || snap.state === 'installing') return t('home.warpInstalling');
+    if (!snap.installed || snap.state === 'not_installed') return t('home.warpNotInstalled');
+    if (snap.state === 'connecting') return t('home.warpConnecting');
+    if (snap.state === 'connected') {
+      const parts = [];
+      if (snap.colo) parts.push(snap.colo);
+      if (snap.latency_ms !== null && snap.latency_ms !== undefined) {
+        parts.push(`${snap.latency_ms} ${t('home.msUnit')}`);
+      }
+      return parts.length > 0
+        ? t('home.warpConnectedMeta', { meta: parts.join(' · ') })
+        : t('home.warpConnected');
+    }
+    if (snap.last_error) return formatUserError(snap.last_error);
+    return t('home.warpDisconnected');
+  }
+
+  function renderWarpHomeRow() {
+    const snap = state.warp;
+    const statusEl = document.getElementById('home-warp-status');
+    const toggleEl = document.getElementById('toggle-home-warp');
+    const toggleWrap = document.getElementById('wrap-home-warp-toggle');
+    const installBtn = document.getElementById('btn-home-warp-install');
+    const installed = Boolean(snap?.installed);
+    const installing = Boolean(snap?.installing || snap?.state === 'installing');
+    const uninstalling = Boolean(snap?.uninstalling || snap?.state === 'uninstalling');
+    const busy = Boolean(state.warpToggling || snap?.busy || installing || uninstalling);
+    const active = snap?.state === 'connected' || snap?.state === 'connecting';
+
+    if (statusEl) {
+      statusEl.textContent = formatWarpStatus(snap);
+      if (snap?.state === 'connected') {
+        const excludes = (snap.excluded_hosts_count || 0) + (snap.excluded_ips_count || 0);
+        statusEl.dataset.tooltip = t('home.warpTooltipStats', {
+          colo: snap.colo || 'edge',
+          latency: snap.latency_ms ?? '–',
+          excludes,
+        });
+      } else {
+        delete statusEl.dataset.tooltip;
+      }
+    }
+    if (installBtn) {
+      installBtn.classList.toggle('hidden', installed);
+      installBtn.disabled = busy;
+      installBtn.textContent = installing ? t('home.warpInstalling') : t('home.warpInstall');
+    }
+    if (toggleWrap) {
+      toggleWrap.classList.toggle('hidden', !installed);
+    }
+    if (toggleEl) {
+      toggleEl.checked = active;
+      toggleEl.disabled = !installed || busy;
+    }
+  }
+
+  function renderWarpSettingsBlock() {
+    if (!state.config) return;
+    const snap = state.warp;
+    const installed = Boolean(snap?.installed);
+    const installing = Boolean(snap?.installing || snap?.state === 'installing');
+    const uninstalling = Boolean(snap?.uninstalling || snap?.state === 'uninstalling');
+    const busy = Boolean(state.warpToggling || snap?.busy || installing || uninstalling);
+    const mode = state.config.warp_routing_mode || 'openway_excludes';
+
+    registerDropdown(
+      'dd-warp-routing-mode',
+      'dd-warp-routing-mode-label',
+      [
+        { value: 'openway_excludes', label: t('settings.warpModeExcludes') },
+        { value: 'all_traffic', label: t('settings.warpModeAll') },
+      ],
+      mode,
+      async (val) => {
+        if (!state.warp?.installed) return;
+        state.config.warp_routing_mode = val;
+        await saveCurrentConfig();
+        renderWarpSettingsBlock();
+      }
+    );
+
+    const rowRouting = document.getElementById('row-warp-routing-mode');
+    rowRouting?.classList.toggle('is-row-muted', !installed);
+    const routingTrigger = rowRouting?.querySelector('.dropdown-trigger');
+    if (routingTrigger) routingTrigger.disabled = !installed;
+
+    const isExcludesMode = installed && mode === 'openway_excludes';
+    const setExcludeRu = document.getElementById('set-warp-exclude-ru');
+    if (setExcludeRu) {
+      setExcludeRu.checked = state.config.warp_exclude_ru_tlds !== false;
+      setExcludeRu.disabled = !isExcludesMode;
+    }
+    document.getElementById('row-warp-exclude-ru')?.classList.toggle('is-row-muted', !isExcludesMode);
+
+    const setForceH2 = document.getElementById('set-warp-force-h2');
+    if (setForceH2) {
+      setForceH2.checked = state.config.warp_force_masque_h2 !== false;
+      setForceH2.disabled = !installed;
+    }
+    document.getElementById('row-warp-force-h2')?.classList.toggle('is-row-muted', !installed);
+
+    const clientStatusEl = document.getElementById('settings-warp-client-status');
+    const installBtn = document.getElementById('btn-settings-warp-install');
+    const showBtn = document.getElementById('btn-settings-warp-show');
+    const uninstallBtn = document.getElementById('btn-settings-warp-uninstall');
+
+    if (clientStatusEl) {
+      clientStatusEl.textContent = uninstalling
+        ? t('home.warpUninstalling')
+        : installing
+          ? t('home.warpInstalling')
+          : installed
+            ? t('home.warpInstalledReady')
+            : t('home.warpNotInstalled');
+    }
+    if (installBtn) {
+      installBtn.classList.toggle('hidden', installed);
+      installBtn.disabled = busy;
+      installBtn.textContent = installing ? t('home.warpInstalling') : t('home.warpInstall');
+    }
+    if (showBtn) {
+      showBtn.classList.toggle('hidden', !installed);
+      showBtn.disabled = busy;
+    }
+    if (uninstallBtn) {
+      uninstallBtn.classList.toggle('hidden', !installed);
+      uninstallBtn.disabled = busy;
+      uninstallBtn.textContent = uninstalling ? t('home.warpUninstalling') : t('home.warpUninstall');
+    }
+  }
+
+  function promptWarpInstall() {
+    if (!invoke || state.warpToggling) return;
+    const tosUrl = 'https://www.cloudflare.com/application/terms/';
+    openConfirmDialog({
+      title: t('home.warpInstallTitle'),
+      message: t('home.warpInstallMessage'),
+      sub: t('home.warpInstallSub'),
+      detailHtml: `<div style="text-align:center;padding:2px 0;"><a href="#" id="link-warp-tos" class="foidy-link">${escapeHtml(t('home.warpTosLinkLabel'))}</a></div>`,
+      confirmText: t('home.warpInstallConfirm'),
+      variant: 'primary',
+      icon: 'shield',
+      wide: true,
+      onConfirm: async () => {
+        closeModal('modal-confirm');
+        try {
+          state.config = await invoke('accept_warp_tos_cmd');
+        } catch (_) {}
+        await runWarpInstall();
+      },
+    });
+    document.getElementById('link-warp-tos')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      invoke?.('open_external_url', { url: tosUrl });
+    });
+  }
+
+  async function runWarpInstall() {
+    if (!invoke || state.warpToggling) return;
+    state.warpToggling = true;
+    state.warp = { ...(state.warp || {}), installing: true, state: 'installing' };
+    renderWarpHomeRow();
+    renderWarpSettingsBlock();
+    showToast(t('home.warpInstallStartedToast'), 'info');
+    try {
+      const snap = await invoke('install_warp_client_cmd');
+      state.warp = snap;
+      showToast(t('home.warpInstallDoneToast'), 'success');
+    } catch (err) {
+      showToast(formatUserError(err), 'error');
+      try {
+        state.warp = await invoke('get_warp_snapshot_cmd', { refresh: true });
+      } catch (_) {}
+    } finally {
+      state.warpToggling = false;
+      renderHomeTab();
+      renderWarpSettingsBlock();
+    }
+  }
+
+  function promptWarpUninstall() {
+    if (!invoke || state.warpToggling) return;
+    openConfirmDialog({
+      title: t('home.warpUninstallTitle'),
+      message: t('home.warpUninstallMessage'),
+      sub: t('home.warpUninstallSub'),
+      confirmText: t('home.warpUninstallConfirm'),
+      variant: 'danger',
+      icon: 'reset',
+      onConfirm: async () => {
+        closeModal('modal-confirm');
+        await runWarpUninstall();
+      },
+    });
+  }
+
+  async function runWarpUninstall() {
+    if (!invoke || state.warpToggling) return;
+    state.warpToggling = true;
+    state.warp = { ...(state.warp || {}), uninstalling: true, state: 'uninstalling' };
+    renderWarpHomeRow();
+    renderWarpSettingsBlock();
+    showToast(t('home.warpUninstallStartedToast'), 'info');
+    try {
+      const snap = await invoke('uninstall_warp_client_cmd');
+      state.warp = snap;
+      state.snapshot = await invoke('get_engine_snapshot');
+      state.wasBypassRunning = Boolean(state.snapshot?.running);
+      showToast(t('home.warpUninstallDoneToast'), 'success');
+    } catch (err) {
+      showToast(formatUserError(err), 'error');
+      try {
+        state.warp = await invoke('get_warp_snapshot_cmd', { refresh: true });
+        state.snapshot = await invoke('get_engine_snapshot');
+        state.wasBypassRunning = Boolean(state.snapshot?.running);
+      } catch (_) {}
+    } finally {
+      state.warpToggling = false;
+      refreshVpnStatus();
+      renderHomeTab();
+      renderWarpSettingsBlock();
+      if (state.activeTab === 'strategies') renderStrategiesTab();
+      if (state.diagnostics) refreshDiagnostics(false);
+    }
+  }
+
+  function promptWarpTosAndConnect() {
+    const tosUrl = 'https://www.cloudflare.com/application/terms/';
+    openConfirmDialog({
+      title: t('home.warpTosTitle'),
+      message: t('home.warpTosMessage'),
+      sub: t('home.warpTosSub'),
+      detailHtml: `<div style="text-align:center;padding:2px 0;"><a href="#" id="link-warp-tos" class="foidy-link">${escapeHtml(t('home.warpTosLinkLabel'))}</a></div>`,
+      confirmText: t('home.warpTosConfirm'),
+      variant: 'primary',
+      icon: 'shield',
+      wide: true,
+      onConfirm: async () => {
+        closeModal('modal-confirm');
+        if (!invoke) return;
+        try {
+          state.config = await invoke('accept_warp_tos_cmd');
+          await executeWarpToggle(true);
+        } catch (err) {
+          showToast(formatUserError(err), 'error');
+        }
+      },
+    });
+    document.getElementById('link-warp-tos')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      invoke?.('open_external_url', { url: tosUrl });
+    });
+  }
+
+  async function executeWarpToggle(enable) {
+    if (!invoke || state.warpToggling) return;
+    if (enable && !state.warp?.registered && !state.config?.warp_tos_accepted) {
+      renderWarpHomeRow();
+      promptWarpTosAndConnect();
+      return;
+    }
+    const prevWarp = state.warp ? { ...state.warp } : null;
+    state.warpToggling = true;
+    state.warp = {
+      ...(state.warp || { installed: true }),
+      busy: true,
+      state: enable ? 'connecting' : 'disconnected',
+    };
+    renderHomeTab();
+    try {
+      const snap = await invoke('toggle_warp_cmd', { enable });
+      state.warp = snap;
+      state.snapshot = await invoke('get_engine_snapshot');
+      state.wasBypassRunning = Boolean(state.snapshot?.running);
+      if (enable && snap.state === 'connected') {
+        showToast(t('home.warpConnectedToast'), 'success');
+      } else if (!enable) {
+        showToast(t('home.warpDisconnectedToast'), 'info');
+      }
+    } catch (err) {
+      const msg = String(err || '');
+      if (msg.includes('WARP_TOS_REQUIRED')) {
+        state.warp = prevWarp
+          ? { ...prevWarp, busy: false }
+          : { installed: true, registered: false, state: 'disconnected', busy: false };
+        state.warpToggling = false;
+        promptWarpTosAndConnect();
+        return;
+      }
+      showToast(formatUserError(err), 'error');
+      try {
+        state.warp = await invoke('get_warp_snapshot_cmd', { refresh: false });
+        state.snapshot = await invoke('get_engine_snapshot');
+        state.wasBypassRunning = Boolean(state.snapshot?.running);
+      } catch (_) {}
+    } finally {
+      state.warpToggling = false;
+      refreshVpnStatus();
+      renderHomeTab();
+      renderWarpSettingsBlock();
+      if (state.activeTab === 'strategies') renderStrategiesTab();
+      if (state.diagnostics) refreshDiagnostics(false);
+    }
+  }
+
   function renderServiceProbes() {
     const grid = document.getElementById('services-grid');
     if (!grid || !state.config) return;
@@ -4553,13 +4987,12 @@
     } else if (meta.fast) {
       chips.push({ label: t('strategies.chipFast'), cls: '' });
     }
-    if (s.fake_repeats === 0 && (!Array.isArray(s.fooling) || s.fooling.length === 0)) {
+    if (
+      s.fake_repeats === 0 &&
+      (!Array.isArray(s.fooling) || s.fooling.length === 0) &&
+      !(Number(s.seqovl_len) > 0)
+    ) {
       chips.push({ label: t('strategies.chipNoFake'), cls: '' });
-    }
-    if (s.quic_override === 'desync' || s.quic_override === 'crypto_split') {
-      chips.push({ label: 'QUIC + TCP', cls: '' });
-    } else if (s.quic_override === 'drop_fallback_tcp') {
-      chips.push({ label: 'TCP', cls: '' });
     }
     return chips;
   }
@@ -4715,7 +5148,7 @@
   }
 
   function buildStrategyCardEl(s, opts) {
-    const { retuneRequired, busy, driverReady } = opts;
+    const { retuneRequired, busy, driverReady, warpActive } = opts;
     const isSelected = s.id === state.config.active_strategy_id;
     const isFav = isStrategyFavorite(s.id);
     const isTestingThis = state.testingStrategyId === s.id;
@@ -4723,7 +5156,7 @@
     const hasScore = s.last_score !== null && s.last_score !== undefined;
     const isFailed = hasScore && s.last_score === 0;
     const selectLocked = retuneRequired || busy;
-    const testDisabled = !driverReady || busy || state.driverInstalling;
+    const testDisabled = !driverReady || busy || state.driverInstalling || warpActive;
 
     let metricHtml = '';
     if (isTestingThis || isBenchCurrent) {
@@ -4850,9 +5283,10 @@
     const busy = Boolean(state.benchmarkRunning || state.testingStrategyId);
     const driverReady = Boolean(state.driverStatus?.installed);
     const retuneRequired = needsMandatoryRetune();
+    const warpActive = isWarpActiveOrConnecting();
 
     const selectDisabledAttr = retuneRequired || busy ? ' disabled' : '';
-    const testDisabledAttr = !driverReady || busy || state.driverInstalling ? ' disabled' : '';
+    const testDisabledAttr = !driverReady || busy || state.driverInstalling || warpActive ? ' disabled' : '';
 
     const primaryActionHtml = isSelected
       ? `
@@ -4992,6 +5426,7 @@
     const allStrategies = state.config.strategies || [];
     const retuneRequired = needsMandatoryRetune();
     const driverReady = Boolean(state.driverStatus?.installed);
+    const warpActive = isWarpActiveOrConnecting();
     const busy = Boolean(state.benchmarkRunning || state.testingStrategyId);
 
     const bannerStratRetune = document.getElementById('banner-strat-retune-required');
@@ -5000,14 +5435,13 @@
     }
     const btnStratRetune = document.getElementById('btn-strat-retune-required');
     if (btnStratRetune) {
-      btnStratRetune.disabled = !driverReady || state.driverInstalling || busy;
+      btnStratRetune.disabled = !driverReady || state.driverInstalling || busy || warpActive;
     }
     const btnBench = document.getElementById('btn-strat-benchmark');
     if (btnBench) {
-      btnBench.disabled = !driverReady || state.driverInstalling || busy;
+      btnBench.disabled = !driverReady || state.driverInstalling || busy || warpActive;
     }
 
-    // 1. Active strategy spotlight card
     const activeStrat =
       allStrategies.find((s) => s.id === state.config.active_strategy_id) || allStrategies[0];
     if (spotlight) {
@@ -5035,7 +5469,7 @@
             : hasScore
               ? t('strategies.noPingData')
               : t('strategies.clickToTestHint');
-        const testDisabled = !driverReady || busy || state.driverInstalling;
+        const testDisabled = !driverReady || busy || state.driverInstalling || warpActive;
         const routeHtml = renderRouteBadgesHtml(activeStrat, 'strategy-spotlight-routes');
 
         spotlight.classList.remove('hidden');
@@ -5105,7 +5539,6 @@
       }
     }
 
-    // 2. Toolbar counts, filter tab active states, sort dropdown
     let favCount = 0;
     let workingCount = 0;
     allStrategies.forEach((s) => {
@@ -5150,7 +5583,6 @@
       }
     );
 
-    // 3. Filter
     const filtered = allStrategies.filter((s) => {
       if (state.stratFilter === 'favorites' && !isStrategyFavorite(s.id)) return false;
       if (state.stratFilter === 'working') {
@@ -5281,7 +5713,6 @@
       }
     };
 
-    // 4. Empty states
     if (filtered.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'strategies-empty';
@@ -5293,7 +5724,7 @@
         title = t('strategies.emptyWorkingTitle');
         desc = t('strategies.emptyWorkingDesc');
         actionHtml = `
-          <button class="btn-primary btn-sm" type="button" data-strat-run-bench${!driverReady || busy || state.driverInstalling ? ' disabled' : ''}>${escapeHtml(t('strategies.runBenchmark'))}</button>
+          <button class="btn-primary btn-sm" type="button" data-strat-run-bench${!driverReady || busy || state.driverInstalling || warpActive ? ' disabled' : ''}>${escapeHtml(t('strategies.runBenchmark'))}</button>
           <button class="btn-secondary btn-sm" type="button" data-strat-reset-filters>${escapeHtml(t('strategies.showAllBtn'))}</button>
         `;
       }
@@ -5313,7 +5744,7 @@
       return;
     }
 
-    const cardOpts = { retuneRequired, busy, driverReady };
+    const cardOpts = { retuneRequired, busy, driverReady, warpActive };
     const useGroupedView = state.stratFilter === 'all' && state.stratSort === 'default';
 
     if (!useGroupedView) {
@@ -5333,7 +5764,6 @@
       return;
     }
 
-    // 5. Grouped 2-column view: Favorites -> Verified Working -> Core -> Specialized (collapsible)
     const usedIds = new Set();
     const sections = [];
 
@@ -6580,6 +7010,1015 @@
     }
   }
 
+  function cloneHostsData(data) {
+    return JSON.parse(JSON.stringify(data));
+  }
+
+  function buildHostsDraftPayload(ed) {
+    return {
+      hosts_managed_enabled: Boolean(ed.hosts_managed_enabled),
+      sources: Array.isArray(ed.sources) ? ed.sources : [],
+      custom_entries: Array.isArray(ed.custom_entries) ? ed.custom_entries : [],
+      system_entries: Array.isArray(ed.system_entries) ? ed.system_entries : [],
+    };
+  }
+
+  function isHostsDraftDirty() {
+    if (!state.hostsDraft || !state.hostsSavedSnapshot) return false;
+    return JSON.stringify(state.hostsDraft) !== JSON.stringify(state.hostsSavedSnapshot);
+  }
+
+  function isDomainInHostsBypass(domain) {
+    const clean = String(domain || '').trim().toLowerCase().replace(/\.$/, '');
+    if (!clean || state.hostsBypassSet.size === 0) return false;
+    if (state.hostsBypassSet.has(clean)) return true;
+    const parts = clean.split('.');
+    for (let i = 1; i < parts.length - 1; i += 1) {
+      if (state.hostsBypassSet.has(parts.slice(i).join('.'))) return true;
+    }
+    return false;
+  }
+
+  function isLocalOrSinkholeIpStr(ip) {
+    const s = String(ip || '').trim().toLowerCase();
+    return s === '0.0.0.0' || s.startsWith('127.') || s === '::' || s === '::1';
+  }
+
+  function computeHostsDraftStats() {
+    const draft = state.hostsDraft;
+    if (!draft || !draft.hosts_managed_enabled) {
+      return { activeCount: 0, bypassExcludedCount: 0 };
+    }
+    const seen = new Set();
+    let activeCount = 0;
+    let bypassExcludedCount = 0;
+
+    (draft.custom_entries || []).forEach((e) => {
+      if (!e.enabled) return;
+      const dom = String(e.domain || '').trim().toLowerCase();
+      if (!dom || seen.has(dom)) return;
+      seen.add(dom);
+      activeCount += 1;
+      if (!isLocalOrSinkholeIpStr(e.ip) && isDomainInHostsBypass(dom)) {
+        bypassExcludedCount += 1;
+      }
+    });
+
+    (draft.sources || []).forEach((src) => {
+      if (!src.enabled) return;
+      (src.sections || []).forEach((sec) => {
+        if (!sec.enabled) return;
+        (sec.entries || []).forEach((e) => {
+          if (!e.enabled) return;
+          const dom = String(e.domain || '').trim().toLowerCase();
+          if (!dom || seen.has(dom)) return;
+          seen.add(dom);
+          activeCount += 1;
+          if (!isLocalOrSinkholeIpStr(e.ip) && isDomainInHostsBypass(dom)) {
+            bypassExcludedCount += 1;
+          }
+        });
+      });
+    });
+
+    return { activeCount, bypassExcludedCount };
+  }
+
+  async function loadHostsEditorState(force = false) {
+    if (!invoke) return;
+    try {
+      const ed = await invoke('get_hosts_editor_state_cmd');
+      state.hostsStatus = ed.status;
+      state.hostsBypassSet = new Set(
+        (ed.bypass_domains || []).map((d) => String(d).trim().toLowerCase()).filter(Boolean)
+      );
+      const snapshot = buildHostsDraftPayload(ed);
+      const hadDirty = isHostsDraftDirty();
+      state.hostsSavedSnapshot = cloneHostsData(snapshot);
+      if (force || !state.hostsDraft || !hadDirty) {
+        state.hostsDraft = cloneHostsData(snapshot);
+      }
+      state.hostsEditorLoaded = true;
+      renderHostsBanner();
+      if (state.activeTab === 'hosts') {
+        renderHostsTab();
+      }
+    } catch (err) {
+      if (state.activeTab === 'hosts') {
+        showToast(formatUserError(err), 'error');
+      }
+    }
+  }
+
+  async function refreshHostsFilePreview() {
+    if (!invoke || !state.hostsDraft) return;
+    const pre = document.getElementById('hosts-file-preview');
+    if (!pre) return;
+    const seq = ++state.hostsPreviewSeq;
+    try {
+      const text = await invoke('preview_hosts_file_cmd', { payload: state.hostsDraft });
+      if (seq === state.hostsPreviewSeq && pre) {
+        pre.textContent = text || '';
+      }
+    } catch (_) {}
+  }
+
+  function updateHostsHeaderAndBar() {
+    const draft = state.hostsDraft;
+    const pane = document.getElementById('tab-hosts');
+    const masterCard = document.getElementById('hosts-master-card');
+    const masterToggle = document.getElementById('toggle-hosts-managed');
+    const activeBadge = document.getElementById('hosts-active-badge');
+    const bypassBadge = document.getElementById('hosts-bypass-badge');
+    const dirtyBadge = document.getElementById('hosts-dirty-badge');
+    const actionBar = document.getElementById('hosts-action-bar');
+    const actionStatus = document.getElementById('hosts-action-status');
+    const btnSave = document.getElementById('btn-hosts-save');
+    const btnDiscard = document.getElementById('btn-hosts-discard');
+    const btnRefreshAll = document.getElementById('btn-hosts-refresh-all');
+    const btnReset = document.getElementById('btn-hosts-reset-file');
+
+    const managed = Boolean(draft?.hosts_managed_enabled);
+    const dirty = isHostsDraftDirty();
+    const stats = computeHostsDraftStats();
+
+    if (masterToggle) {
+      masterToggle.checked = managed;
+      masterToggle.disabled = Boolean(state.hostsSaving);
+    }
+    if (masterCard) masterCard.classList.toggle('is-active', managed);
+    if (pane) pane.classList.toggle('is-hosts-paused', !managed);
+    if (activeBadge) {
+      activeBadge.textContent = t('hosts.activeBadge', { count: stats.activeCount });
+      activeBadge.classList.toggle('badge-success', managed && stats.activeCount > 0);
+    }
+    if (bypassBadge) {
+      if (stats.bypassExcludedCount > 0) {
+        bypassBadge.classList.remove('hidden');
+        bypassBadge.textContent = t('hosts.bypassExcludedBadge', { count: stats.bypassExcludedCount });
+        bypassBadge.dataset.tooltip = t('hosts.bypassExcludedTooltip');
+      } else {
+        bypassBadge.classList.add('hidden');
+      }
+    }
+    if (dirtyBadge) dirtyBadge.classList.toggle('hidden', !dirty);
+    if (actionBar) actionBar.classList.toggle('is-dirty', dirty);
+    if (actionStatus) {
+      if (state.hostsSaving) {
+        actionStatus.textContent = t('hosts.statusSaving');
+      } else {
+        actionStatus.textContent = dirty ? t('hosts.statusUnsaved') : t('hosts.statusSaved');
+      }
+    }
+    if (btnSave) {
+      btnSave.disabled = Boolean(!dirty || state.hostsSaving || state.hostsResetting);
+      btnSave.textContent = state.hostsSaving ? t('hosts.savingBtn') : t('hosts.saveBtn');
+    }
+    if (btnDiscard) {
+      btnDiscard.disabled = Boolean(!dirty || state.hostsSaving);
+    }
+    if (btnRefreshAll) {
+      const hasSources = Boolean((draft?.sources || []).length > 0);
+      btnRefreshAll.disabled = Boolean(!hasSources || state.hostsRefreshingAll || state.hostsSaving);
+      btnRefreshAll.textContent = state.hostsRefreshingAll
+        ? t('hosts.refreshingAll')
+        : t('hosts.refreshAll');
+    }
+    if (btnReset) {
+      btnReset.disabled = Boolean(state.hostsResetting || state.hostsSaving || state.benchmarkRunning);
+    }
+  }
+
+  const CTX_COPY_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+
+  const CTX_POWER_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path><line x1="12" y1="2" x2="12" y2="12"></line></svg>';
+
+  const CTX_REFRESH_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>';
+
+  const CTX_PLUS_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>';
+
+  async function copyTextQuiet(text) {
+    try {
+      await navigator.clipboard.writeText(String(text || ''));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function refreshSingleHostsSource(sid) {
+    if (!invoke || !state.hostsDraft || state.hostsRefreshingIds.has(sid)) return;
+    const idx = (state.hostsDraft.sources || []).findIndex((s) => s.id === sid);
+    if (idx === -1) return;
+    const src = state.hostsDraft.sources[idx];
+    state.hostsRefreshingIds.add(sid);
+    renderHostsTab();
+    try {
+      const res = await invoke('fetch_hosts_source_cmd', {
+        name: src.name,
+        url: src.url,
+        existingSourceId: src.id,
+      });
+      const prevSecEnabled = new Map(
+        (src.sections || []).map((s) => [String(s.name || '').trim().toLowerCase(), Boolean(s.enabled)])
+      );
+      const prevDomEnabled = new Map();
+      (src.sections || []).forEach((s) => {
+        (s.entries || []).forEach((item) => {
+          prevDomEnabled.set(String(item.domain || '').toLowerCase(), Boolean(item.enabled));
+        });
+      });
+      const nextSrc = res.source;
+      nextSrc.id = src.id;
+      nextSrc.enabled = src.enabled;
+      (nextSrc.sections || []).forEach((s) => {
+        const k = String(s.name || '').trim().toLowerCase();
+        if (prevSecEnabled.has(k)) s.enabled = prevSecEnabled.get(k);
+        (s.entries || []).forEach((item) => {
+          const dk = String(item.domain || '').toLowerCase();
+          if (prevDomEnabled.has(dk)) item.enabled = prevDomEnabled.get(dk);
+        });
+      });
+      state.hostsDraft.sources[idx] = nextSrc;
+      showToast(t('hosts.toastSourceUpdated', { name: nextSrc.name, count: res.entry_count }), 'success');
+    } catch (err) {
+      if (state.hostsDraft?.sources?.[idx]) {
+        state.hostsDraft.sources[idx].last_error = formatUserError(err);
+      }
+      showToast(formatUserError(err), 'error');
+    } finally {
+      state.hostsRefreshingIds.delete(sid);
+      renderHostsTab();
+    }
+  }
+
+  function showHostsSourceContextMenu(src, x, y) {
+    const menu = document.getElementById('app-context-menu');
+    if (!menu || !src) return;
+    hideContextMenu();
+
+    const expanded = state.hostsExpandedSources.has(src.id);
+    const managed = Boolean(state.hostsDraft?.hosts_managed_enabled);
+    const sections = src.sections || [];
+    const total = sections.reduce((acc, s) => acc + (s.entries || []).length, 0);
+    const active = sections.reduce(
+      (acc, s) => acc + (s.entries || []).filter((e) => src.enabled && s.enabled && e.enabled).length,
+      0
+    );
+    const anySecDisabled = sections.some((s) => !s.enabled);
+    const anySecEnabled = sections.some((s) => s.enabled);
+
+    menu.innerHTML = `
+      <div class="context-menu-header">
+        <div class="context-menu-header-icon" aria-hidden="true">${SVG_BRAND.listFile}</div>
+        <div class="context-menu-header-info">
+          <span class="context-menu-header-name">${escapeHtml(src.name)}</span>
+          <div class="context-menu-header-meta">
+            <span>${escapeHtml(t('hosts.activeOfTotal', { active, total }))}</span>
+            <span class="context-menu-header-badge">${escapeHtml(src.enabled ? t('ctx.statusEnabled') : t('ctx.statusDisabled'))}</span>
+          </div>
+        </div>
+      </div>
+      <button class="context-menu-item" type="button" data-action="expand">
+        <div class="context-menu-item-left">
+          ${CHEVRON_DOWN_SVG}
+          <span>${escapeHtml(expanded ? t('hosts.ctxCollapseSections') : t('hosts.ctxExpandSections'))}</span>
+        </div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="refresh" ${state.hostsRefreshingIds.has(src.id) ? 'disabled' : ''}>
+        <div class="context-menu-item-left">
+          ${CTX_REFRESH_SVG}
+          <span>${escapeHtml(t('hosts.ctxRefreshSource'))}</span>
+        </div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="toggle" ${managed ? '' : 'disabled'}>
+        <div class="context-menu-item-left">
+          ${CTX_POWER_SVG}
+          <span>${escapeHtml(src.enabled ? t('ctx.disable') : t('ctx.enable'))}</span>
+        </div>
+      </button>
+      ${
+        sections.length > 0
+          ? `<div class="context-menu-divider"></div>
+             ${
+               anySecDisabled
+                 ? `<button class="context-menu-item" type="button" data-action="enable_all_sec" ${managed && src.enabled ? '' : 'disabled'}>
+                      <div class="context-menu-item-left">${CHECK_SMALL_SVG}<span>${escapeHtml(t('hosts.ctxEnableAllSections'))}</span></div>
+                    </button>`
+                 : ''
+             }
+             ${
+               anySecEnabled
+                 ? `<button class="context-menu-item" type="button" data-action="disable_all_sec" ${managed && src.enabled ? '' : 'disabled'}>
+                      <div class="context-menu-item-left">${CTX_POWER_SVG}<span>${escapeHtml(t('hosts.ctxDisableAllSections'))}</span></div>
+                    </button>`
+                 : ''
+             }`
+          : ''
+      }
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item" type="button" data-action="copy_url">
+        <div class="context-menu-item-left">
+          ${CTX_COPY_SVG}
+          <span>${escapeHtml(t('hosts.ctxCopyUrl'))}</span>
+        </div>
+      </button>
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item danger" type="button" data-action="delete">
+        <div class="context-menu-item-left">
+          ${TRASH_SVG}
+          <span>${escapeHtml(t('ctx.delete'))}</span>
+        </div>
+      </button>
+    `;
+
+    positionAndShowContextMenu(x, y, false, null);
+
+    menu.querySelectorAll('.context-menu-item').forEach((item) => {
+      item.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (item.disabled) return;
+        const action = item.dataset.action;
+        hideContextMenu();
+        if (!state.hostsDraft) return;
+        const target = (state.hostsDraft.sources || []).find((s) => s.id === src.id);
+        if (!target) return;
+
+        if (action === 'expand') {
+          if (state.hostsExpandedSources.has(target.id)) state.hostsExpandedSources.delete(target.id);
+          else state.hostsExpandedSources.add(target.id);
+          renderHostsTab();
+        } else if (action === 'refresh') {
+          await refreshSingleHostsSource(target.id);
+        } else if (action === 'toggle') {
+          target.enabled = !target.enabled;
+          renderHostsTab();
+        } else if (action === 'enable_all_sec') {
+          (target.sections || []).forEach((s) => {
+            s.enabled = true;
+          });
+          renderHostsTab();
+        } else if (action === 'disable_all_sec') {
+          (target.sections || []).forEach((s) => {
+            s.enabled = false;
+          });
+          renderHostsTab();
+        } else if (action === 'copy_url') {
+          if (await copyTextQuiet(target.url)) showToast(t('hosts.toastUrlCopied'), 'success');
+        } else if (action === 'delete') {
+          state.hostsDraft.sources = (state.hostsDraft.sources || []).filter((s) => s.id !== target.id);
+          state.hostsExpandedSources.delete(target.id);
+          renderHostsTab();
+        }
+      });
+    });
+  }
+
+  function showHostsSectionContextMenu(src, sec, x, y) {
+    const menu = document.getElementById('app-context-menu');
+    if (!menu || !src || !sec) return;
+    hideContextMenu();
+
+    const secKey = `${src.id}::${sec.id}`;
+    const secOpen = state.hostsExpandedSections.has(secKey);
+    const managed = Boolean(state.hostsDraft?.hosts_managed_enabled);
+    const entries = sec.entries || [];
+    const active = entries.filter((e) => sec.enabled && e.enabled).length;
+    const anyEntryOff = entries.some((e) => !e.enabled);
+    const anyEntryOn = entries.some((e) => e.enabled);
+
+    menu.innerHTML = `
+      <div class="context-menu-header">
+        <div class="context-menu-header-icon" aria-hidden="true">${SVG_BRAND.listFile}</div>
+        <div class="context-menu-header-info">
+          <span class="context-menu-header-name"># ${escapeHtml(sec.name)}</span>
+          <div class="context-menu-header-meta">
+            <span>${escapeHtml(t('hosts.activeOfTotal', { active, total: entries.length }))}</span>
+            <span class="context-menu-header-badge">${escapeHtml(sec.enabled ? t('ctx.statusEnabled') : t('ctx.statusDisabled'))}</span>
+          </div>
+        </div>
+      </div>
+      <button class="context-menu-item" type="button" data-action="expand">
+        <div class="context-menu-item-left">
+          ${CHEVRON_DOWN_SVG}
+          <span>${escapeHtml(secOpen ? t('hosts.ctxCollapseEntries') : t('hosts.ctxExpandEntries'))}</span>
+        </div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="toggle" ${managed && src.enabled ? '' : 'disabled'}>
+        <div class="context-menu-item-left">
+          ${CTX_POWER_SVG}
+          <span>${escapeHtml(sec.enabled ? t('ctx.disable') : t('ctx.enable'))}</span>
+        </div>
+      </button>
+      ${
+        anyEntryOff
+          ? `<button class="context-menu-item" type="button" data-action="enable_all" ${managed && src.enabled && sec.enabled ? '' : 'disabled'}>
+               <div class="context-menu-item-left">${CHECK_SMALL_SVG}<span>${escapeHtml(t('hosts.ctxEnableAllEntries'))}</span></div>
+             </button>`
+          : ''
+      }
+      ${
+        anyEntryOn
+          ? `<button class="context-menu-item" type="button" data-action="disable_all" ${managed && src.enabled && sec.enabled ? '' : 'disabled'}>
+               <div class="context-menu-item-left">${CTX_POWER_SVG}<span>${escapeHtml(t('hosts.ctxDisableAllEntries'))}</span></div>
+             </button>`
+          : ''
+      }
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item" type="button" data-action="copy_section">
+        <div class="context-menu-item-left">
+          ${CTX_COPY_SVG}
+          <span>${escapeHtml(t('hosts.ctxCopySection'))}</span>
+        </div>
+      </button>
+    `;
+
+    positionAndShowContextMenu(x, y, false, null);
+
+    menu.querySelectorAll('.context-menu-item').forEach((item) => {
+      item.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (item.disabled) return;
+        const action = item.dataset.action;
+        hideContextMenu();
+        if (!state.hostsDraft) return;
+        const liveSrc = (state.hostsDraft.sources || []).find((s) => s.id === src.id);
+        const liveSec = (liveSrc?.sections || []).find((s) => s.id === sec.id);
+        if (!liveSec) return;
+
+        if (action === 'expand') {
+          if (state.hostsExpandedSections.has(secKey)) state.hostsExpandedSections.delete(secKey);
+          else state.hostsExpandedSections.add(secKey);
+          renderHostsTab();
+        } else if (action === 'toggle') {
+          liveSec.enabled = !liveSec.enabled;
+          renderHostsTab();
+        } else if (action === 'enable_all') {
+          (liveSec.entries || []).forEach((x) => {
+            x.enabled = true;
+          });
+          renderHostsTab();
+        } else if (action === 'disable_all') {
+          (liveSec.entries || []).forEach((x) => {
+            x.enabled = false;
+          });
+          renderHostsTab();
+        } else if (action === 'copy_section') {
+          const lines = [`# ${liveSec.name}`].concat(
+            (liveSec.entries || []).map((x) => (x.comment ? `${x.ip} ${x.domain} # ${x.comment}` : `${x.ip} ${x.domain}`))
+          );
+          if (await copyTextQuiet(lines.join('\n'))) {
+            showToast(t('hosts.toastSectionCopied', { name: liveSec.name }), 'success');
+          }
+        }
+      });
+    });
+  }
+
+  function showHostsEntryContextMenu(src, sec, entry, x, y) {
+    const menu = document.getElementById('app-context-menu');
+    if (!menu || !src || !sec || !entry) return;
+    hideContextMenu();
+
+    const managed = Boolean(state.hostsDraft?.hosts_managed_enabled);
+    const canToggle = managed && src.enabled && sec.enabled;
+
+    menu.innerHTML = `
+      <div class="context-menu-header">
+        <div class="context-menu-header-icon" aria-hidden="true">${SVG_BRAND.userSite}</div>
+        <div class="context-menu-header-info">
+          <span class="context-menu-header-name">${escapeHtml(entry.domain)}</span>
+          <div class="context-menu-header-meta">
+            <span>${escapeHtml(entry.ip)}</span>
+            <span class="context-menu-header-badge">${escapeHtml(entry.enabled ? t('ctx.statusEnabled') : t('ctx.statusDisabled'))}</span>
+          </div>
+        </div>
+      </div>
+      <button class="context-menu-item" type="button" data-action="toggle" ${canToggle ? '' : 'disabled'}>
+        <div class="context-menu-item-left">
+          ${CTX_POWER_SVG}
+          <span>${escapeHtml(entry.enabled ? t('ctx.disable') : t('ctx.enable'))}</span>
+        </div>
+      </button>
+      <button class="context-menu-item primary" type="button" data-action="copy_to_custom">
+        <div class="context-menu-item-left">
+          ${CTX_PLUS_SVG}
+          <span>${escapeHtml(t('hosts.ctxCopyToCustom'))}</span>
+        </div>
+      </button>
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item" type="button" data-action="copy_line">
+        <div class="context-menu-item-left">${CTX_COPY_SVG}<span>${escapeHtml(t('hosts.ctxCopyLine'))}</span></div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="copy_domain">
+        <div class="context-menu-item-left">${CTX_COPY_SVG}<span>${escapeHtml(t('hosts.ctxCopyDomain'))}</span></div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="copy_ip">
+        <div class="context-menu-item-left">${CTX_COPY_SVG}<span>${escapeHtml(t('hosts.ctxCopyIp'))}</span></div>
+      </button>
+    `;
+
+    positionAndShowContextMenu(x, y, false, null);
+
+    menu.querySelectorAll('.context-menu-item').forEach((item) => {
+      item.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (item.disabled) return;
+        const action = item.dataset.action;
+        hideContextMenu();
+        if (!state.hostsDraft) return;
+        const liveSrc = (state.hostsDraft.sources || []).find((s) => s.id === src.id);
+        const liveSec = (liveSrc?.sections || []).find((s) => s.id === sec.id);
+        const liveEntry = (liveSec?.entries || []).find((x) => x.domain === entry.domain);
+        if (!liveEntry) return;
+
+        if (action === 'toggle') {
+          liveEntry.enabled = !liveEntry.enabled;
+          renderHostsTab();
+        } else if (action === 'copy_to_custom') {
+          state.hostsDraft.custom_entries.unshift({
+            id: `hc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            ip: liveEntry.ip,
+            domain: liveEntry.domain,
+            comment: liveEntry.comment || liveSec.name || '',
+            enabled: true,
+          });
+          showToast(t('hosts.toastCopiedToCustom'), 'success');
+          renderHostsTab();
+        } else if (action === 'copy_line') {
+          const line = liveEntry.comment
+            ? `${liveEntry.ip} ${liveEntry.domain} # ${liveEntry.comment}`
+            : `${liveEntry.ip} ${liveEntry.domain}`;
+          if (await copyTextQuiet(line)) showToast(t('hosts.toastLineCopied'), 'success');
+        } else if (action === 'copy_domain') {
+          if (await copyTextQuiet(liveEntry.domain)) {
+            showToast(t('toasts.domainCopied', { domain: liveEntry.domain }), 'success');
+          }
+        } else if (action === 'copy_ip') {
+          if (await copyTextQuiet(liveEntry.ip)) {
+            showToast(t('hosts.toastIpCopied', { ip: liveEntry.ip }), 'success');
+          }
+        }
+      });
+    });
+  }
+
+  function showHostsCustomContextMenu(entry, x, y) {
+    const menu = document.getElementById('app-context-menu');
+    if (!menu || !entry) return;
+    hideContextMenu();
+
+    const managed = Boolean(state.hostsDraft?.hosts_managed_enabled);
+
+    menu.innerHTML = `
+      <div class="context-menu-header">
+        <div class="context-menu-header-icon" aria-hidden="true">${SVG_BRAND.userSite}</div>
+        <div class="context-menu-header-info">
+          <span class="context-menu-header-name">${escapeHtml(entry.domain)}</span>
+          <div class="context-menu-header-meta">
+            <span>${escapeHtml(entry.ip)}</span>
+            <span class="context-menu-header-badge">${escapeHtml(entry.enabled ? t('ctx.statusEnabled') : t('ctx.statusDisabled'))}</span>
+          </div>
+        </div>
+      </div>
+      <button class="context-menu-item" type="button" data-action="edit">
+        <div class="context-menu-item-left">${EDIT_PEN_SVG}<span>${escapeHtml(t('hosts.editEntry'))}</span></div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="toggle" ${managed ? '' : 'disabled'}>
+        <div class="context-menu-item-left">${CTX_POWER_SVG}<span>${escapeHtml(entry.enabled ? t('ctx.disable') : t('ctx.enable'))}</span></div>
+      </button>
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item" type="button" data-action="copy_line">
+        <div class="context-menu-item-left">${CTX_COPY_SVG}<span>${escapeHtml(t('hosts.ctxCopyLine'))}</span></div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="copy_domain">
+        <div class="context-menu-item-left">${CTX_COPY_SVG}<span>${escapeHtml(t('hosts.ctxCopyDomain'))}</span></div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="copy_ip">
+        <div class="context-menu-item-left">${CTX_COPY_SVG}<span>${escapeHtml(t('hosts.ctxCopyIp'))}</span></div>
+      </button>
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item danger" type="button" data-action="delete">
+        <div class="context-menu-item-left">${TRASH_SVG}<span>${escapeHtml(t('ctx.delete'))}</span></div>
+      </button>
+    `;
+
+    positionAndShowContextMenu(x, y, false, null);
+
+    menu.querySelectorAll('.context-menu-item').forEach((item) => {
+      item.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (item.disabled) return;
+        const action = item.dataset.action;
+        hideContextMenu();
+        if (!state.hostsDraft) return;
+        const target = (state.hostsDraft.custom_entries || []).find((x) => x.id === entry.id);
+        if (!target) return;
+
+        if (action === 'edit') {
+          state.hostsEditingCustomId = target.id;
+          const ipEl = document.getElementById('input-hosts-custom-ip');
+          const domEl = document.getElementById('input-hosts-custom-domain');
+          const comEl = document.getElementById('input-hosts-custom-comment');
+          if (ipEl) ipEl.value = target.ip || '';
+          if (domEl) domEl.value = target.domain || '';
+          if (comEl) comEl.value = target.comment || '';
+          renderHostsCustomEditControls();
+          ipEl?.focus();
+        } else if (action === 'toggle') {
+          target.enabled = !target.enabled;
+          renderHostsTab();
+        } else if (action === 'copy_line') {
+          const line = target.comment ? `${target.ip} ${target.domain} # ${target.comment}` : `${target.ip} ${target.domain}`;
+          if (await copyTextQuiet(line)) showToast(t('hosts.toastLineCopied'), 'success');
+        } else if (action === 'copy_domain') {
+          if (await copyTextQuiet(target.domain)) {
+            showToast(t('toasts.domainCopied', { domain: target.domain }), 'success');
+          }
+        } else if (action === 'copy_ip') {
+          if (await copyTextQuiet(target.ip)) showToast(t('hosts.toastIpCopied', { ip: target.ip }), 'success');
+        } else if (action === 'delete') {
+          state.hostsDraft.custom_entries = (state.hostsDraft.custom_entries || []).filter((x) => x.id !== target.id);
+          if (state.hostsEditingCustomId === target.id) state.hostsEditingCustomId = null;
+          renderHostsTab();
+        }
+      });
+    });
+  }
+
+  function showHostsSystemContextMenu(entry, x, y) {
+    const menu = document.getElementById('app-context-menu');
+    if (!menu || !entry) return;
+    hideContextMenu();
+
+    menu.innerHTML = `
+      <div class="context-menu-header">
+        <div class="context-menu-header-icon" aria-hidden="true">${SVG_BRAND.listFile}</div>
+        <div class="context-menu-header-info">
+          <span class="context-menu-header-name">${escapeHtml(entry.domain)}</span>
+          <div class="context-menu-header-meta">
+            <span>${escapeHtml(entry.ip)}</span>
+            <span class="context-menu-header-badge">${escapeHtml(entry.enabled ? t('ctx.statusEnabled') : t('hosts.commentedOutBadge'))}</span>
+          </div>
+        </div>
+      </div>
+      <button class="context-menu-item primary" type="button" data-action="move_custom">
+        <div class="context-menu-item-left">${CTX_PLUS_SVG}<span>${escapeHtml(t('hosts.moveToCustom'))}</span></div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="toggle">
+        <div class="context-menu-item-left">${CTX_POWER_SVG}<span>${escapeHtml(entry.enabled ? t('hosts.ctxCommentOut') : t('hosts.ctxUncomment'))}</span></div>
+      </button>
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item" type="button" data-action="copy_line">
+        <div class="context-menu-item-left">${CTX_COPY_SVG}<span>${escapeHtml(t('hosts.ctxCopyLine'))}</span></div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="copy_domain">
+        <div class="context-menu-item-left">${CTX_COPY_SVG}<span>${escapeHtml(t('hosts.ctxCopyDomain'))}</span></div>
+      </button>
+      <button class="context-menu-item" type="button" data-action="copy_ip">
+        <div class="context-menu-item-left">${CTX_COPY_SVG}<span>${escapeHtml(t('hosts.ctxCopyIp'))}</span></div>
+      </button>
+      <div class="context-menu-divider"></div>
+      <button class="context-menu-item danger" type="button" data-action="delete">
+        <div class="context-menu-item-left">${TRASH_SVG}<span>${escapeHtml(t('ctx.delete'))}</span></div>
+      </button>
+    `;
+
+    positionAndShowContextMenu(x, y, false, null);
+
+    menu.querySelectorAll('.context-menu-item').forEach((item) => {
+      item.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (item.disabled) return;
+        const action = item.dataset.action;
+        hideContextMenu();
+        if (!state.hostsDraft) return;
+        const idx = (state.hostsDraft.system_entries || []).findIndex((x) => x.id === entry.id);
+        if (idx === -1) return;
+        const target = state.hostsDraft.system_entries[idx];
+
+        if (action === 'move_custom') {
+          state.hostsDraft.system_entries.splice(idx, 1);
+          state.hostsDraft.custom_entries.unshift({
+            id: `hc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            ip: target.ip,
+            domain: target.domain,
+            comment: target.comment || target.section || '',
+            enabled: target.enabled,
+          });
+          showToast(t('hosts.toastMovedToCustom'), 'success');
+          renderHostsTab();
+        } else if (action === 'toggle') {
+          target.enabled = !target.enabled;
+          renderHostsTab();
+        } else if (action === 'copy_line') {
+          const line = target.comment ? `${target.ip} ${target.domain} # ${target.comment}` : `${target.ip} ${target.domain}`;
+          if (await copyTextQuiet(line)) showToast(t('hosts.toastLineCopied'), 'success');
+        } else if (action === 'copy_domain') {
+          if (await copyTextQuiet(target.domain)) {
+            showToast(t('toasts.domainCopied', { domain: target.domain }), 'success');
+          }
+        } else if (action === 'copy_ip') {
+          if (await copyTextQuiet(target.ip)) showToast(t('hosts.toastIpCopied', { ip: target.ip }), 'success');
+        } else if (action === 'delete') {
+          state.hostsDraft.system_entries.splice(idx, 1);
+          renderHostsTab();
+        }
+      });
+    });
+  }
+
+  function updateHostsSearchClearVisibility() {
+    const input = document.getElementById('input-hosts-search');
+    const clearBtn = document.getElementById('btn-clear-hosts-search');
+    if (input && clearBtn) {
+      clearBtn.classList.toggle('hidden', input.value.length === 0);
+    }
+  }
+
+  function renderHostsCustomEditControls() {
+    const cancelBtn = document.getElementById('btn-cancel-hosts-custom-edit');
+    const addLbl = document.getElementById('btn-add-hosts-custom-label');
+    const isEditing = Boolean(state.hostsEditingCustomId);
+    if (cancelBtn) cancelBtn.classList.toggle('hidden', !isEditing);
+    if (addLbl) {
+      addLbl.textContent = isEditing ? t('hosts.saveEntryBtn') : t('hosts.addEntryBtn');
+    }
+  }
+
+  function renderHostsTab() {
+    if (!state.hostsDraft) {
+      if (invoke && !state.hostsEditorLoaded) {
+        void loadHostsEditorState(true);
+      }
+      return;
+    }
+
+    const draft = state.hostsDraft;
+    const managed = Boolean(draft.hosts_managed_enabled);
+
+    document.querySelectorAll('#hosts-view-tabs .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.hostsView === state.hostsView);
+    });
+    document.getElementById('hosts-pane-sources')?.classList.toggle('hidden', state.hostsView !== 'sources');
+    document.getElementById('hosts-pane-custom')?.classList.toggle('hidden', state.hostsView !== 'custom');
+    document.getElementById('hosts-pane-system')?.classList.toggle('hidden', state.hostsView !== 'system');
+
+    updateHostsHeaderAndBar();
+    renderHostsCustomEditControls();
+
+    if (state.hostsView === 'sources') {
+      const searchWrap = document.getElementById('hosts-sources-search-wrap');
+      const sources = draft.sources || [];
+      if (searchWrap) searchWrap.classList.toggle('hidden', sources.length === 0);
+      updateHostsSearchClearVisibility();
+
+      const listEl = document.getElementById('hosts-sources-list');
+      if (!listEl) return;
+      listEl.innerHTML = '';
+
+      if (sources.length === 0) {
+        listEl.innerHTML = `<div class="card empty-state">${escapeHtml(t('hosts.emptySources'))}</div>`;
+        return;
+      }
+
+      const query = String(state.hostsSearch || '').trim().toLowerCase();
+      let renderedAny = false;
+
+      sources.forEach((src) => {
+        const allSections = src.sections || [];
+        let totalEntries = 0;
+        let activeEntries = 0;
+        allSections.forEach((sec) => {
+          (sec.entries || []).forEach((e) => {
+            totalEntries += 1;
+            if (src.enabled && sec.enabled && e.enabled) activeEntries += 1;
+          });
+        });
+
+        const matchingSections = allSections
+          .map((sec) => {
+            const secMatch = !query || String(sec.name || '').toLowerCase().includes(query);
+            const entries = (sec.entries || []).filter((e) => {
+              if (secMatch) return true;
+              return (
+                String(e.domain || '').toLowerCase().includes(query) ||
+                String(e.ip || '').toLowerCase().includes(query) ||
+                String(e.comment || '').toLowerCase().includes(query)
+              );
+            });
+            if (!secMatch && entries.length === 0) return null;
+            return { sec, entries };
+          })
+          .filter(Boolean);
+
+        const srcNameMatch = !query || String(src.name || '').toLowerCase().includes(query);
+        if (query && !srcNameMatch && matchingSections.length === 0) return;
+
+        renderedAny = true;
+        const expanded = query ? true : state.hostsExpandedSources.has(src.id);
+        const refreshing = state.hostsRefreshingIds.has(src.id);
+        const syncMeta = src.last_updated
+          ? t('sources.updatedAt', { time: src.last_updated })
+          : t('sources.neverUpdated');
+
+        const sectionsToRender = query && !srcNameMatch
+          ? matchingSections
+          : allSections.map((sec) => ({ sec, entries: sec.entries || [] }));
+
+        const sectionsHtml = sectionsToRender
+          .map(({ sec, entries }) => {
+            const secKey = `${src.id}::${sec.id}`;
+            const secOpen = query ? true : state.hostsExpandedSections.has(secKey);
+            const secTotal = (sec.entries || []).length;
+            const secActive = (sec.entries || []).filter((e) => sec.enabled && e.enabled).length;
+            const hasBypassOverlap = (sec.entries || []).some(
+              (e) => e.enabled && sec.enabled && src.enabled && isDomainInHostsBypass(e.domain)
+            );
+
+            const entriesHtml = entries
+              .map((entry) => {
+                const isBypass = isDomainInHostsBypass(entry.domain);
+                const rowDisabled = !src.enabled || !sec.enabled || !entry.enabled;
+                return `
+                  <div class="hosts-entry-row${rowDisabled ? ' is-disabled' : ''}" data-hosts-entry-row="${escapeHtml(src.id)}||${escapeHtml(sec.id)}||${escapeHtml(entry.domain)}">
+                    <div class="hosts-entry-main">
+                      <span class="hosts-ip-pill">${escapeHtml(entry.ip)}</span>
+                      <span class="hosts-domain-text">${escapeHtml(entry.domain)}</span>
+                      ${entry.comment ? `<span class="hosts-comment-text" title="${escapeHtml(entry.comment)}"># ${escapeHtml(entry.comment)}</span>` : ''}
+                      ${isBypass && !rowDisabled ? `<span class="badge" data-tooltip="${escapeHtml(t('hosts.dpiSkippedTooltip'))}">${escapeHtml(t('hosts.dpiSkippedBadge'))}</span>` : ''}
+                    </div>
+                    <label class="toggle-switch">
+                      <input type="checkbox" data-hosts-toggle-entry="${escapeHtml(src.id)}||${escapeHtml(sec.id)}||${escapeHtml(entry.domain)}" ${entry.enabled ? 'checked' : ''} ${managed && src.enabled && sec.enabled ? '' : 'disabled'} />
+                      <span class="toggle-slider"></span>
+                    </label>
+                  </div>
+                `;
+              })
+              .join('');
+
+            return `
+              <div class="hosts-sec-card${secOpen ? ' is-open' : ''}${sec.enabled && src.enabled ? '' : ' is-disabled'}" data-hosts-sec-card="${escapeHtml(src.id)}||${escapeHtml(sec.id)}">
+                <div class="hosts-sec-head">
+                  <button class="hosts-sec-toggle-btn" type="button" data-hosts-expand-sec="${escapeHtml(secKey)}">
+                    <span class="hosts-sec-chevron">${CHEVRON_DOWN_SVG}</span>
+                    <span class="hosts-sec-title"><span class="hosts-sec-hash">#</span> ${escapeHtml(sec.name)}</span>
+                    <span class="badge">${escapeHtml(t('hosts.activeOfTotal', { active: secActive, total: secTotal }))}</span>
+                    ${hasBypassOverlap ? `<span class="badge" data-tooltip="${escapeHtml(t('hosts.dpiSkippedTooltip'))}">${escapeHtml(t('hosts.dpiSkippedBadge'))}</span>` : ''}
+                  </button>
+                  <label class="toggle-switch">
+                    <input type="checkbox" data-hosts-toggle-sec="${escapeHtml(src.id)}||${escapeHtml(sec.id)}" ${sec.enabled ? 'checked' : ''} ${managed && src.enabled ? '' : 'disabled'} />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+                <div class="hosts-sec-body">${entriesHtml}</div>
+              </div>
+            `;
+          })
+          .join('');
+
+        const card = document.createElement('div');
+        card.className = `site-card${src.enabled ? '' : ' is-disabled'}${expanded ? ' is-expanded' : ''}`;
+        card.dataset.hostsSrcCard = src.id;
+        card.innerHTML = `
+          <div class="site-card-top">
+            <div class="site-card-left is-clickable" data-hosts-expand-src="${escapeHtml(src.id)}">
+              <div class="site-icon-box tone-hosts" aria-hidden="true">${SVG_BRAND.listFile}</div>
+              <div class="site-info">
+                <div class="site-title-row">
+                  <span class="site-title">${escapeHtml(src.name)}</span>
+                  <span class="badge badge-primary">${escapeHtml(t('hosts.activeOfTotal', { active: activeEntries, total: totalEntries }))}</span>
+                  <span class="badge">${escapeHtml(t('hosts.sectionsBadge', { count: allSections.length }))}</span>
+                  ${src.filtered_sinkhole_count > 0 ? `<span class="badge">${escapeHtml(t('hosts.filteredSinkholeBadge', { count: src.filtered_sinkhole_count }))}</span>` : ''}
+                </div>
+                <div class="site-sub">${escapeHtml(src.url)} · ${escapeHtml(syncMeta)}</div>
+                ${src.last_error ? `<div class="site-sub" style="color: hsl(var(--destructive-text));">${escapeHtml(src.last_error)}</div>` : ''}
+              </div>
+            </div>
+            <div class="site-card-controls">
+              <button class="btn-secondary btn-sm expand-btn${expanded ? ' is-open' : ''}" data-hosts-expand-src="${escapeHtml(src.id)}" type="button">
+                <span>${escapeHtml(expanded ? t('hosts.collapseSections') : t('hosts.expandSections'))}</span>
+                ${CHEVRON_DOWN_SVG}
+              </button>
+              <button class="btn-secondary btn-sm" data-hosts-refresh-src="${escapeHtml(src.id)}" type="button" ${refreshing ? 'disabled' : ''}>${escapeHtml(t('sources.refreshOne'))}</button>
+              <label class="toggle-switch">
+                <input type="checkbox" data-hosts-toggle-src="${escapeHtml(src.id)}" ${src.enabled ? 'checked' : ''} ${managed ? '' : 'disabled'} />
+                <span class="toggle-slider"></span>
+              </label>
+              <button class="btn-icon danger" data-hosts-del-src="${escapeHtml(src.id)}" type="button" data-tooltip="${escapeHtml(t('sources.deleteSource'))}">
+                ${TRASH_SVG}
+              </button>
+            </div>
+          </div>
+          <div class="card-drawer-collapse">
+            <div class="card-drawer-inner">
+              <div class="hosts-sections-list">${sectionsHtml}</div>
+            </div>
+          </div>
+        `;
+        listEl.appendChild(card);
+      });
+
+      if (!renderedAny) {
+        listEl.innerHTML = `<div class="card empty-state">${escapeHtml(t('hosts.emptySearch'))}</div>`;
+      }
+      return;
+    }
+
+    if (state.hostsView === 'custom') {
+      const listEl = document.getElementById('hosts-custom-list');
+      if (!listEl) return;
+      listEl.innerHTML = '';
+      const entries = draft.custom_entries || [];
+      if (entries.length === 0) {
+        listEl.innerHTML = `<div class="card empty-state">${escapeHtml(t('hosts.emptyCustom'))}</div>`;
+        return;
+      }
+
+      entries.forEach((entry) => {
+        const isBypass = !isLocalOrSinkholeIpStr(entry.ip) && isDomainInHostsBypass(entry.domain);
+        const card = document.createElement('div');
+        card.className = `site-card${entry.enabled ? '' : ' is-disabled'}`;
+        card.dataset.hostsCustomCard = entry.id;
+        card.innerHTML = `
+          <div class="site-card-top">
+            <div class="site-card-left">
+              <div class="hosts-entry-main">
+                <span class="hosts-ip-pill">${escapeHtml(entry.ip)}</span>
+                <span class="hosts-domain-text">${escapeHtml(entry.domain)}</span>
+                ${entry.comment ? `<span class="hosts-comment-text" title="${escapeHtml(entry.comment)}"># ${escapeHtml(entry.comment)}</span>` : ''}
+                ${isBypass && entry.enabled && managed ? `<span class="badge" data-tooltip="${escapeHtml(t('hosts.dpiSkippedTooltip'))}">${escapeHtml(t('hosts.dpiSkippedBadge'))}</span>` : ''}
+              </div>
+            </div>
+            <div class="site-card-controls">
+              <button class="btn-icon" data-hosts-edit-custom="${escapeHtml(entry.id)}" type="button" data-tooltip="${escapeHtml(t('hosts.editEntry'))}">
+                ${EDIT_PEN_SVG}
+              </button>
+              <label class="toggle-switch">
+                <input type="checkbox" data-hosts-toggle-custom="${escapeHtml(entry.id)}" ${entry.enabled ? 'checked' : ''} ${managed ? '' : 'disabled'} />
+                <span class="toggle-slider"></span>
+              </label>
+              <button class="btn-icon danger" data-hosts-del-custom="${escapeHtml(entry.id)}" type="button" data-tooltip="${escapeHtml(t('hosts.deleteEntry'))}">
+                ${TRASH_SVG}
+              </button>
+            </div>
+          </div>
+        `;
+        listEl.appendChild(card);
+      });
+      return;
+    }
+
+    if (state.hostsView === 'system') {
+      const sysEntries = draft.system_entries || [];
+      const countEl = document.getElementById('hosts-system-count');
+      if (countEl) countEl.textContent = String(sysEntries.length);
+
+      const sysList = document.getElementById('hosts-system-list');
+      if (sysList) {
+        sysList.innerHTML = '';
+        if (sysEntries.length === 0) {
+          sysList.innerHTML = `<div class="card empty-state">${escapeHtml(t('hosts.emptySystem'))}</div>`;
+        } else {
+          sysEntries.forEach((entry) => {
+            const card = document.createElement('div');
+            card.className = `site-card${entry.enabled ? '' : ' is-disabled'}`;
+            card.dataset.hostsSysCard = entry.id;
+            card.innerHTML = `
+              <div class="site-card-top">
+                <div class="site-card-left">
+                  <div class="hosts-entry-main">
+                    ${entry.section ? `<span class="badge"># ${escapeHtml(entry.section)}</span>` : ''}
+                    <span class="hosts-ip-pill">${escapeHtml(entry.ip)}</span>
+                    <span class="hosts-domain-text">${escapeHtml(entry.domain)}</span>
+                    ${entry.comment ? `<span class="hosts-comment-text" title="${escapeHtml(entry.comment)}"># ${escapeHtml(entry.comment)}</span>` : ''}
+                    ${!entry.enabled ? `<span class="badge">${escapeHtml(t('hosts.commentedOutBadge'))}</span>` : ''}
+                  </div>
+                </div>
+                <div class="site-card-controls">
+                  <button class="btn-secondary btn-sm" data-hosts-move-sys="${escapeHtml(entry.id)}" type="button">${escapeHtml(t('hosts.moveToCustom'))}</button>
+                  <label class="toggle-switch">
+                    <input type="checkbox" data-hosts-toggle-sys="${escapeHtml(entry.id)}" ${entry.enabled ? 'checked' : ''} />
+                    <span class="toggle-slider"></span>
+                  </label>
+                  <button class="btn-icon danger" data-hosts-del-sys="${escapeHtml(entry.id)}" type="button" data-tooltip="${escapeHtml(t('hosts.deleteEntry'))}">
+                    ${TRASH_SVG}
+                  </button>
+                </div>
+              </div>
+            `;
+            sysList.appendChild(card);
+          });
+        }
+      }
+      void refreshHostsFilePreview();
+    }
+  }
+
   function renderSourcesTab() {
     if (!state.config) return;
 
@@ -7100,6 +8539,7 @@
     document.getElementById('set-game-ports').value = state.config.game_filter_ports || '1024-65535';
     const setTgPort = document.getElementById('set-tg-proxy-port');
     if (setTgPort) setTgPort.value = String(state.config.tg_proxy_port || 1080);
+    renderWarpSettingsBlock();
 
     syncSettingsPaneHeading();
 
@@ -7203,6 +8643,11 @@
         const el = document.getElementById(id);
         if (el) el.innerHTML = '';
       });
+    } else if (tab === 'hosts') {
+      ['hosts-sources-list', 'hosts-custom-list', 'hosts-system-list'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = '';
+      });
     } else if (tab === 'sources') {
       const el = document.getElementById('sources-list');
       if (el) el.innerHTML = '';
@@ -7229,6 +8674,12 @@
       renderListsTab();
     } else if (tab === 'adblock') {
       renderAdblockTab();
+    } else if (tab === 'hosts') {
+      if (!state.hostsEditorLoaded) {
+        void loadHostsEditorState(true);
+      } else {
+        renderHostsTab();
+      }
     } else if (tab === 'sources') {
       renderSourcesTab();
     } else if (tab === 'diagnostics') {
@@ -7237,6 +8688,7 @@
   }
 
   function renderAll() {
+    updateVersionBadges();
     renderActiveTab({ diagForce: true });
     if (isModalVisible('modal-help')) {
       renderHelpTab();
@@ -7751,6 +9203,9 @@
       checkClipboardForSiteSuggestion();
     } else if (tab === 'adblock') {
       renderAdblockTab();
+    } else if (tab === 'hosts') {
+      await loadHostsEditorState(false);
+      renderHostsTab();
     } else if (tab === 'sources') {
       renderSourcesTab();
     } else if (tab === 'diagnostics') {
@@ -7766,6 +9221,10 @@
     if (state.testingStrategyId || state.benchmarkRunning || state.driverInstalling) return;
     if (!state.driverStatus?.installed) {
       showToast(t('home.statusDriverMissing'), 'info');
+      return;
+    }
+    if (isWarpActiveOrConnecting()) {
+      showToast(t('home.warpBlocksBypassToast'), 'info');
       return;
     }
 
@@ -7812,7 +9271,7 @@
   }
 
   function prefersReducedMotion() {
-    if (window.ThemeManager?.getReduceMotion?.()) return true;
+    if (window.ThemeManager?.isReducedMotion?.()) return true;
     if (state.config?.reduce_motion) return true;
     return Boolean(
       typeof window !== 'undefined' &&
@@ -8084,6 +9543,26 @@
       document.getElementById('btn-welcome-power')?.classList.remove('is-igniting');
       state.welcomeOpen = false;
       state.welcomeMorphing = false;
+      if (state.pendingUpdateModalAfterWelcome) {
+        const shouldAutoStart = state.pendingUpdateAutoStartAfterWelcome;
+        state.pendingUpdateModalAfterWelcome = false;
+        state.pendingUpdateAutoStartAfterWelcome = false;
+        if (state.updateInfo?.has_update) {
+          closeModal('modal-settings');
+          openUpdateModal(true);
+          if (shouldAutoStart && !state.updateInstalling) {
+            startAppUpdate();
+          }
+        }
+      } else if (state.pendingWarpActionAfterWelcome) {
+        const action = state.pendingWarpActionAfterWelcome;
+        state.pendingWarpActionAfterWelcome = null;
+        if (action === 'install') {
+          promptWarpInstall();
+        } else if (action === 'tos') {
+          promptWarpTosAndConnect();
+        }
+      }
     };
 
     if (fast || prefersReducedMotion()) {
@@ -8116,6 +9595,11 @@
 
   function morphWelcomeIntoMainAndTune() {
     if (state.welcomeMorphing) return;
+    if (isWarpActiveOrConnecting()) {
+      closeWelcomeOnboarding({ save: true });
+      showToast(t('home.warpBlocksBypassToast'), 'info');
+      return;
+    }
     const modal = document.getElementById('modal-welcome');
     const welcomePowerBtn = document.getElementById('btn-welcome-power');
     const realPowerBtn = document.getElementById('btn-power');
@@ -8382,6 +9866,10 @@
     ) {
       return;
     }
+    if (!state.snapshot?.running && isWarpActiveOrConnecting()) {
+      showToast(t('home.warpBlocksBypassToast'), 'info');
+      return;
+    }
     state.powerToggling = true;
     renderHomeTab();
     try {
@@ -8438,29 +9926,33 @@
     } catch (_) {}
   }
 
-  async function resetHostsFlow() {
+  async function resetHostsFlow(options = {}) {
+    const retune = options.retune !== false;
     if (!invoke || state.hostsResetting || state.benchmarkRunning) return;
     state.hostsResetting = true;
     renderHostsBanner();
     renderVpnBanner();
+    if (state.activeTab === 'hosts') updateHostsHeaderAndBar();
     try {
       const res = await invoke('reset_hosts_to_default_cmd');
       state.hostsStatus = res.status;
       renderHostsBanner();
-    renderVpnBanner();
+      renderVpnBanner();
       const fileName = String(res.backup_path || '').split(/[\\/]/).pop() || 'hosts_backup.txt';
       showToast(t('toasts.hostsResetDone', { file: fileName }), 'success');
       state.hostsResetting = false;
       renderHostsBanner();
-    renderVpnBanner();
-      if (state.driverStatus?.installed && !state.driverInstalling) {
+      renderVpnBanner();
+      await loadHostsEditorState(true);
+      if (retune && state.driverStatus?.installed && !state.driverInstalling) {
         await runAutoBenchmark();
       }
       refreshDiagnostics(false);
     } catch (err) {
       state.hostsResetting = false;
       renderHostsBanner();
-    renderVpnBanner();
+      renderVpnBanner();
+      if (state.activeTab === 'hosts') updateHostsHeaderAndBar();
       showToast(formatUserError(err), 'error');
     }
   }
@@ -8487,7 +9979,17 @@
   }
 
   async function runAutoBenchmark() {
-    if (!invoke || state.benchmarkRunning || !state.driverStatus?.installed || state.driverInstalling) {
+    if (
+      !invoke ||
+      state.benchmarkRunning ||
+      state.testingStrategyId ||
+      !state.driverStatus?.installed ||
+      state.driverInstalling
+    ) {
+      return;
+    }
+    if (isWarpActiveOrConnecting()) {
+      showToast(t('home.warpBlocksBypassToast'), 'info');
       return;
     }
 
@@ -8602,14 +10104,30 @@
       }
     }
     const tgStatusEl = document.getElementById('home-tg-proxy-status');
+    const tgConnectBtn = document.getElementById('btn-home-tg-connect');
     if (tgStatusEl && state.tgProxy) {
-      const tgText = state.tgProxy.running
-        ? t('home.tgProxyRunning', { port: state.tgProxy.port })
-        : t('home.tgProxyStopped');
+      const tgEnabled = Boolean(state.config?.tg_proxy_enabled);
+      const tgPort = state.tgProxy.port || state.config?.tg_proxy_port || 1080;
+      const tgActive = Boolean(state.tgProxy.running && tgEnabled);
+      let tgText;
+      if (tgActive) {
+        tgText = t('home.tgProxyRunning');
+        tgStatusEl.dataset.tooltip = t('home.tgProxyRunningTooltip', { port: tgPort });
+      } else {
+        delete tgStatusEl.dataset.tooltip;
+        tgText =
+          tgEnabled && state.tgProxy.last_error
+            ? formatUserError(state.tgProxy.last_error)
+            : t('home.tgProxyStopped');
+      }
       if (tgStatusEl.textContent !== tgText) {
         tgStatusEl.textContent = tgText;
       }
+      if (tgConnectBtn) {
+        tgConnectBtn.disabled = !tgActive;
+      }
     }
+    renderWarpHomeRow();
   }
 
   async function pollRuntimeTelemetry() {
@@ -8618,24 +10136,35 @@
       const prevRunning = state.wasBypassRunning;
       const prevStratId = state.snapshot?.active_strategy_id || null;
       const prevTgRunning = Boolean(state.tgProxy?.running);
+      const prevWarpState = state.warp?.state || null;
       const onHome = state.activeTab === 'home';
+      state.warpPollTicks = (state.warpPollTicks + 1) % 10;
+      const refreshWarpLive = onHome && !state.warpToggling && state.warpPollTicks === 0 && Boolean(state.warp?.installed);
 
-      const [nextSnap, nextTg] = await Promise.all([
+      const [nextSnap, nextTg, nextWarp] = await Promise.all([
         invoke('get_engine_snapshot'),
         onHome ? invoke('get_tg_proxy_snapshot_cmd') : Promise.resolve(state.tgProxy),
+        onHome
+          ? invoke('get_warp_snapshot_cmd', { refresh: refreshWarpLive }).catch(() => state.warp)
+          : Promise.resolve(state.warp),
       ]);
       state.snapshot = nextSnap;
-      if (onHome) state.tgProxy = nextTg;
+      if (onHome) {
+        state.tgProxy = nextTg;
+        if (nextWarp) state.warp = nextWarp;
+      }
 
       const nowRunning = Boolean(state.snapshot?.running);
       const nowStratId = state.snapshot?.active_strategy_id || null;
       const nowTgRunning = Boolean(state.tgProxy?.running);
+      const nowWarpState = state.warp?.state || null;
       state.wasBypassRunning = nowRunning;
 
       const stateChanged =
         prevRunning !== nowRunning ||
         prevStratId !== nowStratId ||
-        prevTgRunning !== nowTgRunning;
+        prevTgRunning !== nowTgRunning ||
+        prevWarpState !== nowWarpState;
 
       if (onHome) {
         if (stateChanged) {
@@ -8681,7 +10210,12 @@
       if (maxBtn) {
         maxBtn.querySelector('.icon-maximize')?.classList.toggle('hidden', isMax);
         maxBtn.querySelector('.icon-restore')?.classList.toggle('hidden', !isMax);
-        maxBtn.setAttribute('data-tooltip', isMax ? t('titlebar.restore') : t('titlebar.maximize'));
+        const key = isMax ? 'titlebar.restore' : 'titlebar.maximize';
+        const label = t(key);
+        maxBtn.setAttribute('data-i18n-tooltip', key);
+        maxBtn.setAttribute('data-i18n-aria', key);
+        maxBtn.setAttribute('data-tooltip', label);
+        maxBtn.setAttribute('aria-label', label);
       }
     } catch (_) {}
   }
@@ -8953,6 +10487,27 @@
       }
     });
 
+    document.getElementById('toggle-home-warp')?.addEventListener('change', async (e) => {
+      await executeWarpToggle(Boolean(e.target.checked));
+    });
+    document.getElementById('btn-home-warp-install')?.addEventListener('click', () => {
+      promptWarpInstall();
+    });
+    document.getElementById('btn-settings-warp-install')?.addEventListener('click', () => {
+      promptWarpInstall();
+    });
+    document.getElementById('btn-settings-warp-show')?.addEventListener('click', async () => {
+      if (!invoke) return;
+      try {
+        await invoke('show_warp_client_cmd');
+      } catch (err) {
+        showToast(formatUserError(err), 'error');
+      }
+    });
+    document.getElementById('btn-settings-warp-uninstall')?.addEventListener('click', () => {
+      promptWarpUninstall();
+    });
+
     document.getElementById('btn-strat-retune-required')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('btn-strat-benchmark')?.addEventListener('click', runAutoBenchmark);
 
@@ -9103,8 +10658,11 @@
       }
     }
 
+    let sitePreviewSeq = 0;
+
     async function updateSitePreview() {
       if (!urlInput || !previewEl) return;
+      const seq = ++sitePreviewSeq;
       const val = urlInput.value.trim();
       const listKind = state.listView === 'exclude' ? 'exclude' : 'include';
       if (!val || !invoke || state.listView === 'ip') {
@@ -9117,6 +10675,9 @@
       if (isBulkSiteInput(val)) {
         try {
           const bulk = await invoke('preview_bulk_sites_cmd', { rawInput: val, listKind });
+          if (seq !== sitePreviewSeq || urlInput.value.trim() !== val || state.listView === 'ip') {
+            return;
+          }
           syncBulkInputUi(bulk.valid_count);
           if (bulk.valid_count === 0) {
             previewEl.classList.remove('hidden', 'is-warn');
@@ -9155,6 +10716,9 @@
             t('lists.bulkPreview', { count: bulk.valid_count })
           )}</span>${badges.join('')}`;
         } catch (err) {
+          if (seq !== sitePreviewSeq || urlInput.value.trim() !== val || state.listView === 'ip') {
+            return;
+          }
           syncBulkInputUi(0);
           previewEl.classList.remove('hidden', 'is-warn');
           previewEl.classList.add('is-error');
@@ -9166,6 +10730,9 @@
       syncBulkInputUi(0);
       try {
         const info = await invoke('preview_site_input', { rawInput: val, listKind });
+        if (seq !== sitePreviewSeq || urlInput.value.trim() !== val || state.listView === 'ip') {
+          return;
+        }
         const cov = info.coverage || {};
         const relBadge =
           info.related_domains && info.related_domains.length > 0
@@ -9201,6 +10768,9 @@
           t('lists.previewMatched', { label: info.label, domain: info.domain })
         )}</span>${relBadge}${dupBadge}${abConflictBadge}`;
       } catch (err) {
+        if (seq !== sitePreviewSeq || urlInput.value.trim() !== val || state.listView === 'ip') {
+          return;
+        }
         previewEl.classList.remove('hidden', 'is-warn');
         previewEl.classList.add('is-error');
         previewEl.textContent = String(err);
@@ -9319,6 +10889,8 @@
           const res = await invoke('add_user_sites_bulk_cmd', { rawInput, listKind, groupId });
           state.config = await invoke('get_config');
           if (groupId) state.expandedUserGroups.add(groupId);
+          clearTimeout(state.previewTimer);
+          sitePreviewSeq += 1;
           urlInput.value = '';
           labelInput.value = '';
           autoResizeSiteInput();
@@ -9333,6 +10905,8 @@
         const entry = await invoke('add_user_site', { rawInput, customLabel, listKind, groupId });
         state.config = await invoke('get_config');
         if (groupId) state.expandedUserGroups.add(groupId);
+        clearTimeout(state.previewTimer);
+        sitePreviewSeq += 1;
         urlInput.value = '';
         labelInput.value = '';
         autoResizeSiteInput();
@@ -9852,20 +11426,28 @@
       }
     });
 
-    document.getElementById('btn-sources-refresh-all')?.addEventListener('click', async () => {
-      if (!invoke || !state.config?.sources.length) return;
-      for (const src of state.config.sources) {
-        if (state.pendingDeleteSources.has(src.id)) continue;
-        try {
-          await invoke('refresh_source_cmd', { sourceId: src.id });
-        } catch (_) {}
+    document.getElementById('btn-sources-refresh-all')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (!invoke || !state.config?.sources.length || btn?.disabled) return;
+      if (btn) btn.disabled = true;
+      try {
+        for (const src of state.config.sources) {
+          if (state.pendingDeleteSources.has(src.id)) continue;
+          try {
+            await invoke('refresh_source_cmd', { sourceId: src.id });
+          } catch (_) {}
+        }
+        state.sourcePreviewCache.clear();
+        state.config = await invoke('get_config');
+        showToast(t('toasts.saved'), 'success');
+        renderSourcesTab();
+        renderStrategiesTab();
+        renderHomeTab();
+      } catch (err) {
+        showToast(formatUserError(err), 'error');
+      } finally {
+        if (btn) btn.disabled = false;
       }
-      state.sourcePreviewCache.clear();
-      state.config = await invoke('get_config');
-      showToast(t('toasts.saved'), 'success');
-      renderSourcesTab();
-      renderStrategiesTab();
-      renderHomeTab();
     });
 
     const sourcesList = document.getElementById('sources-list');
@@ -10418,6 +12000,17 @@
     bindPortStepper('btn-tg-port-up', 1);
     bindPortStepper('btn-tg-port-down', -1);
 
+    document.getElementById('set-warp-exclude-ru')?.addEventListener('change', async (e) => {
+      if (!state.config) return;
+      state.config.warp_exclude_ru_tlds = Boolean(e.target.checked);
+      await saveCurrentConfig();
+    });
+    document.getElementById('set-warp-force-h2')?.addEventListener('change', async (e) => {
+      if (!state.config) return;
+      state.config.warp_force_masque_h2 = Boolean(e.target.checked);
+      await saveCurrentConfig();
+    });
+
     const runStopConflictFlow = async () => {
       if (!invoke) return;
       const btn = document.getElementById('btn-stop-dpi-conflict');
@@ -10607,8 +12200,11 @@
     const abPreview = document.getElementById('adblock-rule-preview');
     const abAddLbl = document.getElementById('btn-add-adblock-rule-label');
 
+    let adblockPreviewSeq = 0;
+
     async function triggerAdblockRulePreview() {
       if (!abInput || !abPreview || !invoke) return;
+      const seq = ++adblockPreviewSeq;
       const raw = abInput.value.trim();
       if (!raw) {
         abPreview.classList.add('hidden');
@@ -10629,6 +12225,9 @@
           rawInput: raw,
           allow: state.adblockAddAllow,
         });
+        if (seq !== adblockPreviewSeq || abInput.value.trim() !== raw) {
+          return;
+        }
         const cov = res.coverage || {};
         let badgeHtml = '';
         if (cov.already_in_user_rules) {
@@ -10662,6 +12261,7 @@
         abPreview.classList.remove('hidden');
         abPreview.innerHTML = badgeHtml + bypassConflictHtml;
       } catch (_) {
+        if (seq !== adblockPreviewSeq) return;
         abPreview.classList.add('hidden');
         abPreview.innerHTML = '';
       }
@@ -10702,6 +12302,8 @@
         });
         state.config = res.config;
         await refreshAdblockRuleCount();
+        clearTimeout(state.adblockPreviewTimer);
+        adblockPreviewSeq += 1;
         abInput.value = '';
         autoResizeAdblockInput();
         if (abPreview) {
@@ -10908,6 +12510,469 @@
       }
     });
 
+    document.querySelectorAll('#hosts-view-tabs .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        hideContextMenu();
+        state.hostsView = btn.dataset.hostsView || 'sources';
+        renderHostsTab();
+      });
+    });
+
+    document.getElementById('toggle-hosts-managed')?.addEventListener('change', (e) => {
+      if (!state.hostsDraft) return;
+      state.hostsDraft.hosts_managed_enabled = Boolean(e.target.checked);
+      renderHostsTab();
+    });
+
+    document.getElementById('btn-hosts-discard')?.addEventListener('click', () => {
+      hideContextMenu();
+      if (!state.hostsSavedSnapshot) return;
+      state.hostsDraft = cloneHostsData(state.hostsSavedSnapshot);
+      state.hostsEditingCustomId = null;
+      const ipEl = document.getElementById('input-hosts-custom-ip');
+      const domEl = document.getElementById('input-hosts-custom-domain');
+      const comEl = document.getElementById('input-hosts-custom-comment');
+      if (ipEl) ipEl.value = '';
+      if (domEl) domEl.value = '';
+      if (comEl) comEl.value = '';
+      showToast(t('hosts.toastDiscarded'), 'info');
+      renderHostsTab();
+    });
+
+    document.getElementById('btn-hosts-save')?.addEventListener('click', async () => {
+      hideContextMenu();
+      if (!invoke || !state.hostsDraft || state.hostsSaving) return;
+      state.hostsSaving = true;
+      updateHostsHeaderAndBar();
+      try {
+        const res = await invoke('apply_hosts_changes_cmd', { payload: state.hostsDraft });
+        state.config = res.config;
+        state.hostsStatus = res.editor.status;
+        state.hostsBypassSet = new Set(
+          (res.editor.bypass_domains || []).map((d) => String(d).trim().toLowerCase()).filter(Boolean)
+        );
+        const snap = buildHostsDraftPayload(res.editor);
+        state.hostsSavedSnapshot = cloneHostsData(snap);
+        state.hostsDraft = cloneHostsData(snap);
+        renderHostsBanner();
+        showToast(t('hosts.toastSaved', { count: res.active_entries }), 'success');
+      } catch (err) {
+        showToast(formatUserError(err), 'error');
+      } finally {
+        state.hostsSaving = false;
+        renderHostsTab();
+      }
+    });
+
+    document.getElementById('btn-hosts-reset-file')?.addEventListener('click', () => {
+      if (!invoke || state.hostsResetting || state.hostsSaving || state.benchmarkRunning) return;
+      openConfirmDialog({
+        title: t('confirm.hostsResetTitle'),
+        message: t('confirm.hostsResetQuestion'),
+        sub: t('confirm.hostsResetDesc'),
+        confirmText: t('confirm.confirmHostsReset'),
+        variant: 'danger',
+        icon: 'reset',
+        wide: false,
+        onConfirm: async () => {
+          closeModal('modal-confirm');
+          await resetHostsFlow({ retune: false });
+        },
+      });
+    });
+
+    document.getElementById('btn-hosts-refresh-all')?.addEventListener('click', async () => {
+      if (!invoke || !state.hostsDraft || state.hostsRefreshingAll) return;
+      const sources = state.hostsDraft.sources || [];
+      if (sources.length === 0) return;
+      state.hostsRefreshingAll = true;
+      updateHostsHeaderAndBar();
+      let updatedCount = 0;
+      try {
+        for (let i = 0; i < sources.length; i += 1) {
+          const src = sources[i];
+          try {
+            const res = await invoke('fetch_hosts_source_cmd', {
+              name: src.name,
+              url: src.url,
+              existingSourceId: src.id,
+            });
+            const prevSecEnabled = new Map(
+              (src.sections || []).map((s) => [String(s.name || '').trim().toLowerCase(), Boolean(s.enabled)])
+            );
+            const prevDomEnabled = new Map();
+            (src.sections || []).forEach((s) => {
+              (s.entries || []).forEach((e) => {
+                prevDomEnabled.set(String(e.domain || '').toLowerCase(), Boolean(e.enabled));
+              });
+            });
+            const nextSrc = res.source;
+            nextSrc.id = src.id;
+            nextSrc.enabled = src.enabled;
+            (nextSrc.sections || []).forEach((s) => {
+              const key = String(s.name || '').trim().toLowerCase();
+              if (prevSecEnabled.has(key)) s.enabled = prevSecEnabled.get(key);
+              (s.entries || []).forEach((e) => {
+                const dk = String(e.domain || '').toLowerCase();
+                if (prevDomEnabled.has(dk)) e.enabled = prevDomEnabled.get(dk);
+              });
+            });
+            sources[i] = nextSrc;
+            updatedCount += 1;
+          } catch (err) {
+            sources[i].last_error = formatUserError(err);
+          }
+        }
+        if (updatedCount > 0) {
+          showToast(t('hosts.toastAllRefreshed', { count: updatedCount }), 'success');
+        }
+      } finally {
+        state.hostsRefreshingAll = false;
+        renderHostsTab();
+      }
+    });
+
+    document.getElementById('btn-add-hosts-source')?.addEventListener('click', async () => {
+      if (!invoke || !state.hostsDraft || state.hostsFetching) return;
+      const nameEl = document.getElementById('input-hosts-source-name');
+      const urlEl = document.getElementById('input-hosts-source-url');
+      const btn = document.getElementById('btn-add-hosts-source');
+      const url = (urlEl?.value || '').trim();
+      if (!url) return;
+
+      state.hostsFetching = true;
+      if (btn) {
+        btn.disabled = true;
+        const sp = btn.querySelector('span');
+        if (sp) sp.textContent = t('hosts.loadingSourceBtn');
+      }
+      try {
+        const res = await invoke('fetch_hosts_source_cmd', {
+          name: (nameEl?.value || '').trim(),
+          url,
+          existingSourceId: null,
+        });
+        const dup = (state.hostsDraft.sources || []).some(
+          (s) => String(s.url || '').toLowerCase() === String(res.source.url || '').toLowerCase()
+        );
+        if (dup) {
+          showToast(t('hosts.toastSourceDuplicate'), 'info');
+          return;
+        }
+        state.hostsDraft.sources.unshift(res.source);
+        state.hostsExpandedSources.add(res.source.id);
+        if (nameEl) nameEl.value = '';
+        if (urlEl) urlEl.value = '';
+        if (res.filtered_sinkhole_count > 0) {
+          showToast(
+            t('hosts.toastSourceLoadedFiltered', {
+              count: res.entry_count,
+              filtered: res.filtered_sinkhole_count,
+            }),
+            'success'
+          );
+        } else {
+          showToast(t('hosts.toastSourceLoaded', { count: res.entry_count }), 'success');
+        }
+        renderHostsTab();
+      } catch (err) {
+        showToast(formatUserError(err), 'error');
+      } finally {
+        state.hostsFetching = false;
+        if (btn) {
+          btn.disabled = false;
+          const sp = btn.querySelector('span');
+          if (sp) sp.textContent = t('hosts.addSourceBtn');
+        }
+      }
+    });
+
+    document.getElementById('input-hosts-source-url')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('btn-add-hosts-source')?.click();
+      }
+    });
+
+    const hostsSearchEl = document.getElementById('input-hosts-search');
+    hostsSearchEl?.addEventListener('input', (e) => {
+      hideContextMenu();
+      state.hostsSearch = e.target.value || '';
+      updateHostsSearchClearVisibility();
+      renderHostsTab();
+    });
+
+    document.getElementById('btn-clear-hosts-search')?.addEventListener('click', () => {
+      if (!hostsSearchEl) return;
+      hideContextMenu();
+      hostsSearchEl.value = '';
+      state.hostsSearch = '';
+      updateHostsSearchClearVisibility();
+      renderHostsTab();
+      hostsSearchEl.focus();
+    });
+
+    document.getElementById('hosts-sources-list')?.addEventListener('click', async (e) => {
+      if (!state.hostsDraft) return;
+      const expandSrcBtn = e.target.closest('[data-hosts-expand-src]');
+      if (expandSrcBtn) {
+        const sid = expandSrcBtn.dataset.hostsExpandSrc;
+        if (state.hostsExpandedSources.has(sid)) state.hostsExpandedSources.delete(sid);
+        else state.hostsExpandedSources.add(sid);
+        renderHostsTab();
+        return;
+      }
+
+      const expandSecBtn = e.target.closest('[data-hosts-expand-sec]');
+      if (expandSecBtn) {
+        const key = expandSecBtn.dataset.hostsExpandSec;
+        if (state.hostsExpandedSections.has(key)) state.hostsExpandedSections.delete(key);
+        else state.hostsExpandedSections.add(key);
+        renderHostsTab();
+        return;
+      }
+
+      const refreshBtn = e.target.closest('[data-hosts-refresh-src]');
+      if (refreshBtn && invoke) {
+        const sid = refreshBtn.dataset.hostsRefreshSrc;
+        await refreshSingleHostsSource(sid);
+        return;
+      }
+
+      const delBtn = e.target.closest('[data-hosts-del-src]');
+      if (delBtn) {
+        const sid = delBtn.dataset.hostsDelSrc;
+        state.hostsDraft.sources = (state.hostsDraft.sources || []).filter((s) => s.id !== sid);
+        state.hostsExpandedSources.delete(sid);
+        renderHostsTab();
+      }
+    });
+
+    document.getElementById('hosts-sources-list')?.addEventListener('change', (e) => {
+      if (!state.hostsDraft) return;
+      const input = e.target;
+      if (input.dataset.hostsToggleSrc) {
+        const src = (state.hostsDraft.sources || []).find((s) => s.id === input.dataset.hostsToggleSrc);
+        if (src) {
+          src.enabled = Boolean(input.checked);
+          renderHostsTab();
+        }
+        return;
+      }
+      if (input.dataset.hostsToggleSec) {
+        const [sid, secId] = input.dataset.hostsToggleSec.split('||');
+        const src = (state.hostsDraft.sources || []).find((s) => s.id === sid);
+        const sec = (src?.sections || []).find((s) => s.id === secId);
+        if (sec) {
+          sec.enabled = Boolean(input.checked);
+          renderHostsTab();
+        }
+        return;
+      }
+      if (input.dataset.hostsToggleEntry) {
+        const [sid, secId, dom] = input.dataset.hostsToggleEntry.split('||');
+        const src = (state.hostsDraft.sources || []).find((s) => s.id === sid);
+        const sec = (src?.sections || []).find((s) => s.id === secId);
+        const item = (sec?.entries || []).find((x) => x.domain === dom);
+        if (item) {
+          item.enabled = Boolean(input.checked);
+          renderHostsTab();
+        }
+      }
+    });
+
+    const trySmartSplitHostsPaste = (rawText) => {
+      const clean = String(rawText || '').trim();
+      const m = clean.match(/^(\S+)\s+(\S+)(?:\s+#\s*(.+))?$/);
+      if (!m) return false;
+      const [, maybeIp, maybeDom, maybeComment] = m;
+      if (!/^[0-9a-fA-F:.]+$/.test(maybeIp) || !maybeDom.includes('.')) return false;
+      const ipEl = document.getElementById('input-hosts-custom-ip');
+      const domEl = document.getElementById('input-hosts-custom-domain');
+      const comEl = document.getElementById('input-hosts-custom-comment');
+      if (ipEl) ipEl.value = maybeIp;
+      if (domEl) domEl.value = maybeDom;
+      if (comEl && maybeComment) comEl.value = maybeComment.trim();
+      return true;
+    };
+
+    ['input-hosts-custom-ip', 'input-hosts-custom-domain'].forEach((id) => {
+      const el = document.getElementById(id);
+      el?.addEventListener('paste', (e) => {
+        const pasted = e.clipboardData?.getData('text') || '';
+        if (trySmartSplitHostsPaste(pasted)) {
+          e.preventDefault();
+        }
+      });
+      el?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          document.getElementById('btn-add-hosts-custom')?.click();
+        }
+      });
+    });
+
+    document.getElementById('input-hosts-custom-comment')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('btn-add-hosts-custom')?.click();
+      }
+    });
+
+    document.getElementById('btn-cancel-hosts-custom-edit')?.addEventListener('click', () => {
+      state.hostsEditingCustomId = null;
+      const ipEl = document.getElementById('input-hosts-custom-ip');
+      const domEl = document.getElementById('input-hosts-custom-domain');
+      const comEl = document.getElementById('input-hosts-custom-comment');
+      if (ipEl) ipEl.value = '';
+      if (domEl) domEl.value = '';
+      if (comEl) comEl.value = '';
+      renderHostsCustomEditControls();
+    });
+
+    document.getElementById('btn-add-hosts-custom')?.addEventListener('click', async () => {
+      if (!invoke || !state.hostsDraft) return;
+      const ipEl = document.getElementById('input-hosts-custom-ip');
+      const domEl = document.getElementById('input-hosts-custom-domain');
+      const comEl = document.getElementById('input-hosts-custom-comment');
+      const ipRaw = (ipEl?.value || '').trim();
+      const domRaw = (domEl?.value || '').trim();
+      const comRaw = (comEl?.value || '').trim();
+      try {
+        const [ip, domain, comment] = await invoke('validate_hosts_custom_entry_cmd', {
+          ip: ipRaw,
+          domain: domRaw,
+          comment: comRaw,
+        });
+        if (state.hostsEditingCustomId) {
+          const target = (state.hostsDraft.custom_entries || []).find(
+            (x) => x.id === state.hostsEditingCustomId
+          );
+          if (target) {
+            target.ip = ip;
+            target.domain = domain;
+            target.comment = comment;
+          }
+          state.hostsEditingCustomId = null;
+          showToast(t('hosts.toastEntryUpdated'), 'success');
+        } else {
+          state.hostsDraft.custom_entries.unshift({
+            id: `hc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            ip,
+            domain,
+            comment,
+            enabled: true,
+          });
+          showToast(t('hosts.toastEntryAdded'), 'success');
+        }
+        if (ipEl) ipEl.value = '';
+        if (domEl) domEl.value = '';
+        if (comEl) comEl.value = '';
+        renderHostsTab();
+      } catch (err) {
+        showToast(formatUserError(err), 'error');
+      }
+    });
+
+    document.getElementById('hosts-custom-list')?.addEventListener('click', (e) => {
+      if (!state.hostsDraft) return;
+      const editBtn = e.target.closest('[data-hosts-edit-custom]');
+      if (editBtn) {
+        const cid = editBtn.dataset.hostsEditCustom;
+        const entry = (state.hostsDraft.custom_entries || []).find((x) => x.id === cid);
+        if (!entry) return;
+        state.hostsEditingCustomId = cid;
+        const ipEl = document.getElementById('input-hosts-custom-ip');
+        const domEl = document.getElementById('input-hosts-custom-domain');
+        const comEl = document.getElementById('input-hosts-custom-comment');
+        if (ipEl) ipEl.value = entry.ip || '';
+        if (domEl) domEl.value = entry.domain || '';
+        if (comEl) comEl.value = entry.comment || '';
+        renderHostsCustomEditControls();
+        ipEl?.focus();
+        return;
+      }
+      const delBtn = e.target.closest('[data-hosts-del-custom]');
+      if (delBtn) {
+        const cid = delBtn.dataset.hostsDelCustom;
+        state.hostsDraft.custom_entries = (state.hostsDraft.custom_entries || []).filter(
+          (x) => x.id !== cid
+        );
+        if (state.hostsEditingCustomId === cid) {
+          state.hostsEditingCustomId = null;
+        }
+        renderHostsTab();
+      }
+    });
+
+    document.getElementById('hosts-custom-list')?.addEventListener('change', (e) => {
+      if (!state.hostsDraft) return;
+      const cid = e.target.dataset?.hostsToggleCustom;
+      if (!cid) return;
+      const entry = (state.hostsDraft.custom_entries || []).find((x) => x.id === cid);
+      if (entry) {
+        entry.enabled = Boolean(e.target.checked);
+        renderHostsTab();
+      }
+    });
+
+    document.getElementById('hosts-system-list')?.addEventListener('click', (e) => {
+      if (!state.hostsDraft) return;
+      const moveBtn = e.target.closest('[data-hosts-move-sys]');
+      if (moveBtn) {
+        const sid = moveBtn.dataset.hostsMoveSys;
+        const idx = (state.hostsDraft.system_entries || []).findIndex((x) => x.id === sid);
+        if (idx === -1) return;
+        const [entry] = state.hostsDraft.system_entries.splice(idx, 1);
+        state.hostsDraft.custom_entries.unshift({
+          id: `hc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          ip: entry.ip,
+          domain: entry.domain,
+          comment: entry.comment || entry.section || '',
+          enabled: entry.enabled,
+        });
+        showToast(t('hosts.toastMovedToCustom'), 'success');
+        renderHostsTab();
+        return;
+      }
+      const delBtn = e.target.closest('[data-hosts-del-sys]');
+      if (delBtn) {
+        const sid = delBtn.dataset.hostsDelSys;
+        state.hostsDraft.system_entries = (state.hostsDraft.system_entries || []).filter(
+          (x) => x.id !== sid
+        );
+        renderHostsTab();
+      }
+    });
+
+    document.getElementById('hosts-system-list')?.addEventListener('change', (e) => {
+      if (!state.hostsDraft) return;
+      const sid = e.target.dataset?.hostsToggleSys;
+      if (!sid) return;
+      const entry = (state.hostsDraft.system_entries || []).find((x) => x.id === sid);
+      if (entry) {
+        entry.enabled = Boolean(e.target.checked);
+        renderHostsTab();
+      }
+    });
+
+    document.getElementById('btn-hosts-reload-file')?.addEventListener('click', async () => {
+      hideContextMenu();
+      state.hostsEditingCustomId = null;
+      await loadHostsEditorState(true);
+      showToast(t('hosts.toastReloaded'), 'info');
+    });
+
+    document.getElementById('btn-hosts-copy-preview')?.addEventListener('click', async () => {
+      const pre = document.getElementById('hosts-file-preview');
+      const text = pre?.textContent || '';
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(t('hosts.toastCopied'), 'success');
+      } catch (_) {}
+    });
+
     document.querySelectorAll('.foidy-link[data-external-url]').forEach((link) => {
       link.addEventListener('click', (e) => {
         e.preventDefault();
@@ -10983,6 +13048,9 @@
             const res = await invoke('apply_import_profile_cmd', { path: picked.path });
             state.config = res.config;
             state.lastProbesSig = null;
+            state.hostsEditorLoaded = false;
+            state.hostsDraft = null;
+            state.hostsSavedSnapshot = null;
             await refreshAdblockRuleCount();
             applyConfigAppearanceToUi(state.config, { animate: true, type: 'crossfade' });
             closeModal('modal-confirm');
@@ -11211,6 +13279,7 @@
           driverInst,
           snap,
           tgSnap,
+          warpSnap,
           lastTab,
         ] = await Promise.all([
           invoke('is_win11_cmd'),
@@ -11221,6 +13290,7 @@
           invoke('is_driver_installing'),
           invoke('get_engine_snapshot'),
           invoke('get_tg_proxy_snapshot_cmd'),
+          invoke('get_warp_snapshot_cmd', { refresh: true }).catch(() => null),
           invoke('get_last_active_tab_cmd').catch(() => 'home'),
         ]);
         document.documentElement.classList.add(win11 ? 'win11' : 'win10');
@@ -11240,6 +13310,7 @@
         state.driverInstalling = Boolean(driverInst);
         state.snapshot = snap;
         state.tgProxy = tgSnap;
+        state.warp = warpSnap;
         state.wasBypassRunning = Boolean(state.snapshot?.running);
         if (typeof lastTab === 'string' && lastTab) {
           restoredTab = lastTab;
@@ -11268,9 +13339,32 @@
             state.config = await invoke('get_config');
             state.snapshot = await invoke('get_engine_snapshot');
             state.tgProxy = await invoke('get_tg_proxy_snapshot_cmd');
+            state.warp = await invoke('get_warp_snapshot_cmd', { refresh: false }).catch(() => state.warp);
             state.wasBypassRunning = Boolean(state.snapshot?.running);
             renderAll();
           } catch (_) {}
+        });
+
+        listen('warp-status-changed', (event) => {
+          if (!event.payload) return;
+          state.warp = event.payload;
+          renderHomeTab();
+          renderWarpSettingsBlock();
+          if (state.activeTab === 'strategies') renderStrategiesTab();
+        });
+
+        listen('warp-action-required', (event) => {
+          const action = event.payload;
+          if (action !== 'install' && action !== 'tos') return;
+          if (isModalVisible('modal-welcome')) {
+            state.pendingWarpActionAfterWelcome = action;
+            return;
+          }
+          if (action === 'install') {
+            promptWarpInstall();
+          } else {
+            promptWarpTosAndConnect();
+          }
         });
 
         listen('retune-required', () => {
@@ -11415,6 +13509,19 @@
         const justUpdated = await invoke('was_just_updated_cmd');
         if (justUpdated) {
           showToast(t('update.updatedToast', { version: state.appVersion }), 'success');
+        }
+      } catch (_) {}
+
+      try {
+        const pendingWarpAction = await invoke('take_pending_warp_action_cmd');
+        if (pendingWarpAction === 'install' || pendingWarpAction === 'tos') {
+          if (isModalVisible('modal-welcome')) {
+            state.pendingWarpActionAfterWelcome = pendingWarpAction;
+          } else if (pendingWarpAction === 'install') {
+            promptWarpInstall();
+          } else {
+            promptWarpTosAndConnect();
+          }
         }
       } catch (_) {}
     }

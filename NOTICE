@@ -48,6 +48,24 @@ Third-Party Components & Licenses:
   Supports Google Public DNS, Cloudflare, Quad9, AdGuard DNS, and Control D
   fallback endpoints when DNS protection is enabled by the user.
 
+- Optional Cloudflare WARP client integration (external third-party software):
+  Cloudflare and Cloudflare WARP are trademarks of Cloudflare, Inc.
+  Foidy OpenWay is an independent project and is not affiliated with, endorsed
+  by, or sponsored by Cloudflare, Inc. No Cloudflare WARP binaries, libraries,
+  or installers are bundled or redistributed with Foidy OpenWay. If the user
+  chooses to install or control the official Cloudflare WARP client, it is
+  obtained directly from official Cloudflare / Microsoft Winget distribution
+  channels and is governed exclusively by Cloudflare's Application Terms of
+  Service (https://www.cloudflare.com/application/terms/).
+
+- User-configured external hosts lists (optional):
+  Foidy OpenWay does not bundle or pre-configure any third-party hosts lists.
+  Any external hosts URLs or custom entries are fetched and written to the
+  Windows system hosts file only upon explicit user action. Foidy OpenWay is
+  not affiliated with third-party list maintainers and is not responsible for
+  the availability, accuracy, or security of external hosts sources or the IP
+  addresses they contain.
+
 Disclaimer & Intended Use:
 
 Foidy OpenWay is provided "AS IS", without warranty of any kind, express or
