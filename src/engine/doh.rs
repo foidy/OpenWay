@@ -677,6 +677,18 @@ pub fn encode_dot_frame(wire_query: &[u8]) -> Option<Vec<u8>> {
     Some(framed)
 }
 
+#[inline]
+fn is_valid_dns_response(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || bytes.len() > 1400 || (bytes[2] & 0x80) == 0 {
+        return false;
+    }
+    let rcode = bytes[3] & 0x0F;
+    // Reject server/protocol error RCODEs (FORMERR=1, SERVFAIL=2, NOTIMP=4, REFUSED=5)
+    // so upstream failover runs and transient failures are never cached.
+    // Keep NOERROR (0) and NXDOMAIN (3) valid.
+    !matches!(rcode, 1 | 2 | 4 | 5)
+}
+
 pub async fn query_dot_upstream_with_list(
     wire_query: &[u8],
     endpoints: &[(&str, &str)],
@@ -706,7 +718,7 @@ pub async fn query_dot_upstream_with_list(
             }
             let mut resp = vec![0u8; resp_len];
             tls.read_exact(&mut resp).await.ok()?;
-            if (resp[2] & 0x80) != 0 {
+            if is_valid_dns_response(&resp) {
                 Some(resp)
             } else {
                 None
@@ -739,39 +751,34 @@ async fn query_single_doh_endpoint(
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    if bytes.len() >= 12 && bytes.len() <= 1400 && (bytes[2] & 0x80) != 0 {
+    if is_valid_dns_response(&bytes) {
         Some(bytes.to_vec())
     } else {
         None
     }
 }
 
-fn resolve_doh_profile(provider: &str) -> ([&'static str; 3], &'static [(&'static str, &'static str)], bool) {
+fn resolve_doh_profile(provider: &str) -> ([&'static str; 3], &'static [(&'static str, &'static str)]) {
     match provider {
         "auto" => (
             [DOH_GOOGLE, DOH_CLOUDFLARE, DOH_QUAD9],
             DOT_ENDPOINTS_GOOGLE_FIRST,
-            true,
         ),
         "cloudflare" => (
             [DOH_CLOUDFLARE, DOH_GOOGLE, DOH_QUAD9],
             DOT_ENDPOINTS_CF_FIRST,
-            false,
         ),
         "quad9" => (
             [DOH_QUAD9, DOH_GOOGLE, DOH_CLOUDFLARE],
             DOT_ENDPOINTS_GOOGLE_FIRST,
-            false,
         ),
         "adguard" => (
             [DOH_ADGUARD, DOH_GOOGLE, DOH_CLOUDFLARE],
             DOT_ENDPOINTS_GOOGLE_FIRST,
-            false,
         ),
         _ => (
             [DOH_GOOGLE, DOH_CLOUDFLARE, DOH_QUAD9],
             DOT_ENDPOINTS_GOOGLE_FIRST,
-            false,
         ),
     }
 }
@@ -823,52 +830,32 @@ pub async fn query_doh_upstream_with_provider(
         return None;
     }
 
-    let ([primary, secondary, tertiary], dot_endpoints, race_immediately) =
-        resolve_doh_profile(provider);
+    let ([primary, secondary, tertiary], dot_endpoints) = resolve_doh_profile(provider);
 
-    if race_immediately {
-        let f1 = query_single_doh_endpoint(client, primary, wire_query);
-        let f2 = query_single_doh_endpoint(client, secondary, wire_query);
-        tokio::pin!(f1);
-        tokio::pin!(f2);
-        let first_res = tokio::select! {
-            r = &mut f1 => {
-                if r.is_some() { r } else { f2.await }
-            }
-            r = &mut f2 => {
-                if r.is_some() { r } else { f1.await }
-            }
-        };
-        if let Some(bytes) = first_res {
+    let f1 = query_single_doh_endpoint(client, primary, wire_query);
+    tokio::pin!(f1);
+    match tokio::time::timeout(DOH_HEDGE_DELAY, &mut f1).await {
+        Ok(Some(bytes)) => {
             return Some(heal_empty_cname_a_reply(client, wire_query, bytes).await);
         }
-    } else {
-        let f1 = query_single_doh_endpoint(client, primary, wire_query);
-        tokio::pin!(f1);
-        match tokio::time::timeout(DOH_HEDGE_DELAY, &mut f1).await {
-            Ok(Some(bytes)) => {
+        Ok(None) => {
+            if let Some(bytes) = query_single_doh_endpoint(client, secondary, wire_query).await {
                 return Some(heal_empty_cname_a_reply(client, wire_query, bytes).await);
             }
-            Ok(None) => {
-                if let Some(bytes) = query_single_doh_endpoint(client, secondary, wire_query).await
-                {
-                    return Some(heal_empty_cname_a_reply(client, wire_query, bytes).await);
+        }
+        Err(_) => {
+            let f2 = query_single_doh_endpoint(client, secondary, wire_query);
+            tokio::pin!(f2);
+            let raced = tokio::select! {
+                r = &mut f1 => {
+                    if r.is_some() { r } else { f2.await }
                 }
-            }
-            Err(_) => {
-                let f2 = query_single_doh_endpoint(client, secondary, wire_query);
-                tokio::pin!(f2);
-                let raced = tokio::select! {
-                    r = &mut f1 => {
-                        if r.is_some() { r } else { f2.await }
-                    }
-                    r = &mut f2 => {
-                        if r.is_some() { r } else { f1.await }
-                    }
-                };
-                if let Some(bytes) = raced {
-                    return Some(heal_empty_cname_a_reply(client, wire_query, bytes).await);
+                r = &mut f2 => {
+                    if r.is_some() { r } else { f1.await }
                 }
+            };
+            if let Some(bytes) = raced {
+                return Some(heal_empty_cname_a_reply(client, wire_query, bytes).await);
             }
         }
     }
@@ -1075,5 +1062,36 @@ mod tests {
             0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 2, 19, 183, 164,
         ]);
         assert!(!needs_empty_cname_a_fallback(&q_tr, &with_a_reply));
+    }
+
+    #[test]
+    fn dns_response_validator_rejects_server_errors_and_auto_hedges_google_first() {
+        let mut pkt = vec![0u8; 16];
+        pkt[2] = 0x81; // QR=1
+
+        // NOERROR (0) and NXDOMAIN (3) are valid DNS responses
+        pkt[3] = 0x80;
+        assert!(is_valid_dns_response(&pkt));
+        pkt[3] = 0x83;
+        assert!(is_valid_dns_response(&pkt));
+
+        // FORMERR (1), SERVFAIL (2), NOTIMP (4), REFUSED (5) must be rejected for failover
+        for err_rcode in [1u8, 2, 4, 5] {
+            pkt[3] = 0x80 | err_rcode;
+            assert!(
+                !is_valid_dns_response(&pkt),
+                "RCODE {err_rcode} must not be accepted/cached"
+            );
+        }
+
+        // QR=0 (query, not response) must be rejected
+        pkt[2] = 0x01;
+        pkt[3] = 0x80;
+        assert!(!is_valid_dns_response(&pkt));
+
+        // "auto" profile must prefer Google 8.8.8.8 with hedged Cloudflare 1.1.1.1 fallback
+        let (endpoints, _) = resolve_doh_profile("auto");
+        assert_eq!(endpoints[0], DOH_GOOGLE);
+        assert_eq!(endpoints[1], DOH_CLOUDFLARE);
     }
 }

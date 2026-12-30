@@ -17,7 +17,7 @@
       <div class="titlebar-brand" data-tauri-drag-region>
         <img src="icon.png" alt="" class="titlebar-icon" draggable="false" data-tauri-drag-region />
         <span class="titlebar-title" data-i18n="app.name" data-tauri-drag-region>Foidy OpenWay</span>
-        <span id="titlebar-version-tag" class="titlebar-version-tag" data-i18n="app.version" data-tauri-drag-region>v1.0.5</span>
+        <span id="titlebar-version-tag" class="titlebar-version-tag" data-i18n="app.version" data-tauri-drag-region>v1.0.6</span>
       </div>
 
       <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
@@ -459,6 +459,7 @@
             </div>
             <button id="btn-probe-retune" class="btn-primary btn-xs" type="button" data-i18n="home.retuneBtn">Подобрать</button>
           </div>
+          <div id="service-issue-hint" class="service-issue-hint hidden" role="status"></div>
           <div id="services-grid" class="services-grid"></div>
         </div>
       </section>
@@ -1063,14 +1064,90 @@
               <div class="section-heading-group">
                 <h3 class="section-heading" data-i18n="diagnostics.sectionRecent">Сетевая активность</h3>
                 <span id="recent-domains-count" class="badge hidden">0</span>
+                <span id="recent-paused-badge" class="badge badge-warn hidden" data-i18n="diagnostics.pausedBadge">Пауза</span>
               </div>
               <div class="page-actions">
+                <button
+                  id="btn-recent-pause"
+                  class="btn-secondary btn-sm recent-pause-btn"
+                  type="button"
+                  aria-pressed="false"
+                  data-i18n-tooltip="diagnostics.pauseRecentTooltip"
+                >
+                  <svg class="icon-pause" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+                    <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+                  </svg>
+                  <svg class="icon-play hidden" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                  </svg>
+                  <span id="btn-recent-pause-label" data-i18n="diagnostics.pauseRecent">Пауза</span>
+                </button>
                 <button id="btn-recent-copy" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.copyRecent">Копировать</button>
                 <button id="btn-recent-save" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.saveRecent">Сохранить .txt</button>
                 <button id="btn-recent-clear" class="btn-secondary btn-sm" type="button" data-i18n="diagnostics.clearRecent">Очистить</button>
               </div>
             </div>
             <div class="card scroll-card">
+              <div class="recent-toolbar">
+                <div class="search-wrap recent-search-wrap" data-i18n-tooltip="diagnostics.quickSearch" data-tooltip-hotkey="Ctrl + F">
+                  <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                  </svg>
+                  <input
+                    type="text"
+                    id="input-recent-search"
+                    class="text-input search-input recent-search-input"
+                    data-i18n-placeholder="diagnostics.searchRecentPlaceholder"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <button
+                    id="btn-clear-recent-search"
+                    class="search-clear-btn hidden"
+                    type="button"
+                    data-i18n-tooltip="lists.clearSearch"
+                    data-tooltip-hotkey="Esc"
+                    data-i18n-aria="lists.clearSearch"
+                  >
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="18" y1="6" x2="6" y2="18"></line>
+                      <line x1="6" y1="6" x2="18" y2="18"></line>
+                    </svg>
+                  </button>
+                </div>
+                <div class="recent-filter-pills" id="recent-filter-pills" role="tablist" data-i18n-aria="diagnostics.filterAria">
+                  <button class="tag-filter-pill active" data-recent-filter="all" type="button" role="tab" aria-selected="true">
+                    <span data-i18n="diagnostics.filterAll">Все</span>
+                    <span class="tag-filter-count" data-recent-filter-count="all">0</span>
+                  </button>
+                  <button class="tag-filter-pill" data-recent-filter="bypass" type="button" role="tab" aria-selected="false">
+                    <span data-i18n="diagnostics.badgeBypassed">Обход</span>
+                    <span class="tag-filter-count" data-recent-filter-count="bypass">0</span>
+                  </button>
+                  <button class="tag-filter-pill" data-recent-filter="direct" type="button" role="tab" aria-selected="false">
+                    <span data-i18n="diagnostics.badgeDirect">Напрямую</span>
+                    <span class="tag-filter-count" data-recent-filter-count="direct">0</span>
+                  </button>
+                  <button class="tag-filter-pill" data-recent-filter="adblock" type="button" role="tab" aria-selected="false">
+                    <span data-i18n="diagnostics.badgeAdblock">Реклама</span>
+                    <span class="tag-filter-count" data-recent-filter-count="adblock">0</span>
+                  </button>
+                  <button class="tag-filter-pill" data-recent-filter="rst" type="button" role="tab" aria-selected="false">
+                    <span data-i18n="diagnostics.badgeRst">RST</span>
+                    <span class="tag-filter-count" data-recent-filter-count="rst">0</span>
+                  </button>
+                  <button class="tag-filter-pill" data-recent-filter="quic" type="button" role="tab" aria-selected="false">
+                    <span data-i18n="diagnostics.badgeQuicDrop">QUIC→TCP</span>
+                    <span class="tag-filter-count" data-recent-filter-count="quic">0</span>
+                  </button>
+                  <button class="tag-filter-pill" data-recent-filter="dns" type="button" role="tab" aria-selected="false">
+                    <span data-i18n="diagnostics.badgeDns">DNS</span>
+                    <span class="tag-filter-count" data-recent-filter-count="dns">0</span>
+                  </button>
+                </div>
+              </div>
               <div id="diag-recent-domains" class="recent-domains-box"></div>
             </div>
           </div>
@@ -1214,6 +1291,8 @@
               data-tooltip="Закрыть"
               data-i18n-tooltip="titlebar.close"
               data-tooltip-hotkey="Esc"
+              aria-label="Закрыть"
+              data-i18n-aria="titlebar.close"
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                 <path d="M18 6 6 18M6 6l12 12" />
@@ -1303,7 +1382,6 @@
                 <div class="setting-row" id="row-appearance-hc">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.highContrast">Высокий контраст</span>
-                    <span class="setting-subtext" data-i18n="settings.highContrastDesc">Усиленная контрастность текста и границ</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-high-contrast" />
@@ -1329,7 +1407,7 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.autoUpdate">Автоматическое обновление</span>
-                    <span class="setting-subtext" data-i18n="settings.autoUpdateDesc">Самостоятельно скачивать и устанавливать новые версии при запуске</span>
+                    <span class="setting-subtext" data-i18n="settings.autoUpdateDesc">Скачивать и устанавливать обновления при запуске</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-auto-update" />
@@ -1350,7 +1428,7 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.autoStartBypass">Автозапуск обхода при старте</span>
-                    <span class="setting-subtext" data-i18n="settings.autoStartBypassDesc">Сразу включать выбранную стратегию при запуске OpenWay</span>
+                    <span class="setting-subtext" data-i18n="settings.autoStartBypassDesc">Включать выбранную стратегию при запуске</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-auto-start-bypass" />
@@ -1361,7 +1439,7 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.autoPauseOnVpn">Автопауза при включении VPN</span>
-                    <span class="setting-subtext" data-i18n="settings.autoPauseOnVpnDesc">Ставить обход на паузу, пока активен VPN</span>
+                    <span class="setting-subtext" data-i18n="settings.autoPauseOnVpnDesc">Приостанавливать обход, пока активен VPN</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-auto-pause-on-vpn" />
@@ -1374,6 +1452,7 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.minimizeToTray">Сворачивать в трей</span>
+                    <span class="setting-subtext" data-i18n="settings.minimizeToTrayDesc">Не закрывать приложение по крестику</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-minimize-to-tray" />
@@ -1381,20 +1460,24 @@
                   </label>
                 </div>
 
-                <div class="setting-row" id="row-start-minimized">
+                <div class="setting-row" id="row-start-in-tray-mode">
                   <div class="setting-info">
-                    <span class="setting-label" data-i18n="settings.startMinimized">Запускать свёрнутым в трей</span>
+                    <span class="setting-label" data-i18n="settings.startInTrayMode">Запуск в трее</span>
                   </div>
-                  <label class="toggle-switch" id="toggle-wrap-start-minimized">
-                    <input type="checkbox" id="set-start-minimized" />
-                    <span class="toggle-slider"></span>
-                  </label>
+                  <div class="custom-dropdown custom-dropdown-compact" id="dd-start-in-tray-mode">
+                    <button class="dropdown-trigger" type="button">
+                      <span class="dropdown-label" id="dd-start-in-tray-mode-label" data-i18n="settings.startInTrayAutostart">Только с Windows</span>
+                      <svg class="dropdown-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="m6 9 6 6 6-6" />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
 
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.trayStatusIcon">Статус на иконке в трее</span>
-                    <span class="setting-subtext" data-i18n="settings.trayStatusIconDesc">Показывать индикатор работы обхода на значке в трее</span>
+                    <span class="setting-subtext" data-i18n="settings.trayStatusIconDesc">Индикатор активности обхода на значке</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-tray-status-icon" />
@@ -1409,7 +1492,7 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.dohEnabled">Защита DNS</span>
-                    <span class="setting-subtext" data-i18n="settings.dohEnabledDesc">Ускоряет и защищает открытие сайтов без смены настроек Windows</span>
+                    <span class="setting-subtext" data-i18n="settings.dohEnabledDesc">Шифрованный DNS без смены настроек Windows</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-doh-enabled" />
@@ -1420,7 +1503,7 @@
                 <div class="setting-row" id="row-doh-provider">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.dohProvider">Сервер DNS</span>
-                    <span class="setting-subtext" data-i18n="settings.dohProviderDesc">Выбор DNS для зарубежных сайтов</span>
+                    <span class="setting-subtext" data-i18n="settings.dohProviderDesc">Для зарубежных сайтов</span>
                   </div>
                   <div class="custom-dropdown custom-dropdown-compact" id="dd-doh-provider">
                     <button class="dropdown-trigger" type="button">
@@ -1457,7 +1540,7 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.autoSyncSources">Обновление списков и баз</span>
-                    <span class="setting-subtext" data-i18n="settings.autoSyncSourcesDesc">Обновлять включённые внешние списки и базы антирекламы</span>
+                    <span class="setting-subtext" data-i18n="settings.autoSyncSourcesDesc">Внешние списки и базы антирекламы</span>
                   </div>
                   <div class="custom-dropdown custom-dropdown-compact" id="dd-auto-sync-sources">
                     <button class="dropdown-trigger" type="button">
@@ -1486,7 +1569,7 @@
                 <div class="setting-row" id="row-warp-routing-mode">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.warpRoutingMode">Маршрутизация</span>
-                    <span class="setting-subtext" data-i18n="settings.warpRoutingModeDesc">Учитывать исключения OpenWay или направлять весь трафик через WARP</span>
+                    <span class="setting-subtext" data-i18n="settings.warpRoutingModeDesc">Какой трафик направлять через WARP</span>
                   </div>
                   <div class="custom-dropdown custom-dropdown-compact" id="dd-warp-routing-mode">
                     <button class="dropdown-trigger" type="button">
@@ -1512,7 +1595,7 @@
                 <div class="setting-row" id="row-warp-force-h2">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.warpForceH2">Режим повышенной совместимости</span>
-                    <span class="setting-subtext" data-i18n="settings.warpForceH2Desc">Повышает стабильность подключения при ограничениях провайдера</span>
+                    <span class="setting-subtext" data-i18n="settings.warpForceH2Desc">Стабильнее при ограничениях провайдера</span>
                   </div>
                   <label class="toggle-switch">
                     <input type="checkbox" id="set-warp-force-h2" />
@@ -1541,7 +1624,7 @@
                       <div class="setting-row">
                         <div class="setting-info">
                           <span class="setting-label" data-i18n="settings.quicMode">Режим QUIC</span>
-                          <span class="setting-subtext" data-i18n="settings.quicModeDesc">Рекомендуется «Переключать в TCP» для стабильного видео и звонков</span>
+                          <span class="setting-subtext" data-i18n="settings.quicModeDesc">Рекомендуется «Переключать в TCP»</span>
                         </div>
                         <div class="custom-dropdown custom-dropdown-compact" id="dd-quic-mode">
                           <button class="dropdown-trigger" type="button">
@@ -1556,7 +1639,7 @@
                       <div class="setting-row">
                         <div class="setting-info">
                           <span class="setting-label" data-i18n="settings.gamePorts">Игровые порты</span>
-                          <span class="setting-subtext" data-i18n="settings.gamePortsDesc">Диапазон портов для режима «Игровой фильтр»</span>
+                          <span class="setting-subtext" data-i18n="settings.gamePortsDesc">Диапазон для «Игрового фильтра»</span>
                         </div>
                         <input type="text" id="set-game-ports" class="text-input input-ports" value="1024-65535" spellcheck="false" />
                       </div>
@@ -1564,7 +1647,7 @@
                       <div class="setting-row">
                         <div class="setting-info">
                           <span class="setting-label" data-i18n="settings.tgProxyPort">Порт Telegram-прокси</span>
-                          <span class="setting-subtext" data-i18n="settings.tgProxyPortDesc">Если порт занят, OpenWay сам выберет свободный</span>
+                          <span class="setting-subtext" data-i18n="settings.tgProxyPortDesc">При занятом порте выберется свободный</span>
                         </div>
                         <div class="custom-spin-wrap num-port">
                           <input type="number" id="set-tg-proxy-port" class="text-input" min="1024" max="65535" value="1080" />
@@ -1619,7 +1702,7 @@
                 <div class="setting-row">
                   <div class="setting-info">
                     <span class="setting-label" data-i18n="settings.resetLabel">Сброс настроек по умолчанию</span>
-                    <span class="setting-subtext" data-i18n="settings.resetDesc">Восстановить параметры настроек и режим работы (пользовательские данные сохранятся)</span>
+                    <span class="setting-subtext" data-i18n="settings.resetDesc">Свои списки и правила сохранятся</span>
                   </div>
                   <button id="btn-request-reset" class="btn-reset-action" type="button" data-i18n-tooltip="settings.resetTooltip">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -1636,7 +1719,7 @@
               <div class="about-container">
                 <img src="icon.png" alt="Foidy OpenWay" class="about-logo" draggable="false" />
                 <h3 class="about-title" data-i18n="app.name">Foidy OpenWay</h3>
-                <span id="about-version-tag" class="about-ver">Версия 1.0.5</span>
+                <span id="about-version-tag" class="about-ver">Версия 1.0.6</span>
                 <p class="about-desc" data-i18n="settings.aboutDesc"></p>
 
                 <div class="about-actions-row">
@@ -1707,6 +1790,8 @@
             data-tooltip="Закрыть"
             data-i18n-tooltip="titlebar.close"
             data-tooltip-hotkey="Esc"
+            aria-label="Закрыть"
+            data-i18n-aria="titlebar.close"
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
               <path d="M18 6 6 18M6 6l12 12" />
@@ -1824,12 +1909,12 @@
         </div>
         <div class="update-modal-header-right">
           <div class="update-version-row">
-            <span id="update-cur-ver" class="update-ver-pill current">v1.0.5</span>
+            <span id="update-cur-ver" class="update-ver-pill current">v1.0.6</span>
             <svg class="update-ver-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
               <line x1="5" y1="12" x2="19" y2="12"></line>
               <polyline points="12 5 19 12 12 19"></polyline>
             </svg>
-            <span id="update-new-ver" class="update-ver-pill latest">v1.0.5</span>
+            <span id="update-new-ver" class="update-ver-pill latest">v1.0.6</span>
           </div>
           <button
             id="btn-close-update-modal"
@@ -2392,6 +2477,8 @@
   </div>
 
   <div id="app-context-menu" class="context-menu-popup hidden" role="menu" aria-hidden="true"></div>
+
+  <div id="service-route-popover" class="service-route-popover hidden" role="dialog" aria-hidden="true"></div>
 
   <div id="dropdown-portal"></div>
 

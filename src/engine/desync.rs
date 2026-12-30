@@ -247,7 +247,7 @@ fn resolve_position(
     if payload_len < 2 {
         return None;
     }
-    let clean = token.trim().to_ascii_lowercase();
+    let clean = token.trim();
     if clean.is_empty() {
         return None;
     }
@@ -260,48 +260,45 @@ fn resolve_position(
         let delta = clean[idx..].parse::<isize>().ok()?;
         (base, delta)
     } else {
-        (clean.as_str(), 0)
+        (clean, 0)
     };
 
-    let base_pos: usize = match base_tok {
-        "midsld" => {
-            if let Some(t) = tls {
-                t.midsld_offset
-            } else if let Some(h) = http {
-                h.midsld_offset
-            } else {
-                payload_len / 2
-            }
+    let base_pos: usize = if base_tok.eq_ignore_ascii_case("midsld") {
+        if let Some(t) = tls {
+            t.midsld_offset
+        } else if let Some(h) = http {
+            h.midsld_offset
+        } else {
+            payload_len / 2
         }
-        "sld" => {
-            if let Some(t) = tls {
-                t.sld_offset
-            } else if let Some(h) = http {
-                h.sld_offset
-            } else {
-                payload_len / 2
-            }
+    } else if base_tok.eq_ignore_ascii_case("sld") {
+        if let Some(t) = tls {
+            t.sld_offset
+        } else if let Some(h) = http {
+            h.sld_offset
+        } else {
+            payload_len / 2
         }
-        "sniext" => tls.map(|t| t.sni_ext_offset).unwrap_or(2),
-        "host" => {
-            if let Some(t) = tls {
-                t.sni_offset
-            } else if let Some(h) = http {
-                h.host_value_offset
-            } else {
-                2
-            }
+    } else if base_tok.eq_ignore_ascii_case("sniext") {
+        tls.map(|t| t.sni_ext_offset).unwrap_or(2)
+    } else if base_tok.eq_ignore_ascii_case("host") {
+        if let Some(t) = tls {
+            t.sni_offset
+        } else if let Some(h) = http {
+            h.host_value_offset
+        } else {
+            2
         }
-        "endhost" => {
-            if let Some(t) = tls {
-                t.endhost_offset
-            } else if let Some(h) = http {
-                h.endhost_offset
-            } else {
-                payload_len.saturating_sub(1)
-            }
+    } else if base_tok.eq_ignore_ascii_case("endhost") {
+        if let Some(t) = tls {
+            t.endhost_offset
+        } else if let Some(h) = http {
+            h.endhost_offset
+        } else {
+            payload_len.saturating_sub(1)
         }
-        numeric => numeric.parse::<usize>().ok()?,
+    } else {
+        base_tok.parse::<usize>().ok()?
     };
 
     let pos = if signed_delta >= 0 {
@@ -401,7 +398,10 @@ fn resolve_fake_fooling(
                         None
                     }
                 }
-                None => Some(strategy.fake_ttl.clamp(3, 12)),
+                None => {
+                    autottl_unsafe_for_close_host = true;
+                    None
+                }
             }
         }
     } else if use_lowttl {
@@ -3741,5 +3741,110 @@ mod tests {
         assert_eq!(&wire_bytes[..tls.midsld_offset], &ch[..tls.midsld_offset]);
         assert_eq!(wire_bytes[tls.midsld_offset], 0x00);
         assert_eq!(&wire_bytes[tls.midsld_offset + 1..], &ch[tls.midsld_offset..]);
+    }
+
+    #[test]
+    fn all_default_strategies_reassemble_tls13_hrr_ccs_client_hello_cleanly() {
+        let ch = build_fake_tls_client_hello("rr3---sn-example.googlevideo.com");
+        let mut hrr = Vec::with_capacity(6 + ch.len());
+        hrr.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        hrr.extend_from_slice(&ch);
+        let tls = crate::engine::proto::parse_tls_client_hello(&hrr).expect("HRR CH must parse");
+
+        let base_seq = 500_000u32;
+        let base_ack = 90_000u32;
+        let pkt = make_ipv4_tcp_ts_pkt(base_seq, base_ack, &hrr);
+        let parsed = parse_packet(&pkt).unwrap();
+
+        let mut arena = DesyncArena::new();
+        for strat in default_strategies() {
+            let fakes = PrebuiltFakes::from_strategy(&strat);
+            // Note: on a post-HRR second ClientHello, allow_tlsrec is false if flow was already shifted
+            // (and TlsRecSplit skips 0x14 anyway). Verify clean byte-for-byte reassembly on all strategies.
+            let outcome = apply_tcp_desync_into(
+                &pkt,
+                &parsed,
+                &strat,
+                &fakes,
+                Some(&tls),
+                None,
+                Some(5),
+                Some(1340),
+                true,
+                false,
+                &mut arena,
+            )
+            .unwrap_or_else(|| panic!("strategy {} failed on HRR CCS+CH", strat.id));
+            assert!(outcome.packet_count > 0);
+            assert!(outcome.tlsrec_shift.is_none());
+
+            let mut real = vec![0u8; hrr.len()];
+            let mut covered = vec![false; hrr.len()];
+            for &e in &arena.entries {
+                let slice = arena.packet_slice(e);
+                let sp = parse_packet(slice).unwrap();
+                let TransportKind::Tcp { seq, ack, header_len, flags, .. } = sp.transport else {
+                    panic!("tcp");
+                };
+                let is_bad_ts = slice.len() >= 48
+                    && header_len >= 32
+                    && u32::from_be_bytes([slice[44], slice[45], slice[46], slice[47]]) != 1_000_000;
+                let is_md5 = crate::engine::packet::packet_has_tcp_md5_or_ao(slice, &sp);
+                let is_fooled = sp.ttl < 5
+                    || ack != base_ack
+                    || e.keep_bad_checksum
+                    || is_bad_ts
+                    || is_md5
+                    || (flags & TCP_FLAG_ACK) == 0;
+                if is_fooled {
+                    continue;
+                }
+                let rel = seq.wrapping_sub(base_seq) as i32;
+                let payload = &slice[sp.payload_offset..sp.payload_offset + sp.payload_len];
+                for (i, &b) in payload.iter().enumerate() {
+                    let dst = rel + i as i32;
+                    if dst >= 0 && (dst as usize) < hrr.len() {
+                        let d = dst as usize;
+                        real[d] = b;
+                        covered[d] = true;
+                    }
+                }
+            }
+            assert!(
+                covered.iter().all(|&c| c),
+                "strategy {} left uncovered bytes on HRR CCS+CH",
+                strat.id
+            );
+            assert_eq!(
+                real, hrr,
+                "strategy {} corrupted HRR CCS+CH bytes",
+                strat.id
+            );
+        }
+    }
+
+    #[test]
+    fn autottl_cold_cache_without_calibrated_floor_falls_back_safely_without_raw_ttl5() {
+        let ch = build_fake_tls_client_hello("rr1---sn.googlevideo.com");
+        let pkt_no_ts = make_ipv4_tcp_pkt(1000, 2000, &ch);
+        let parsed_no_ts = parse_packet(&pkt_no_ts).unwrap();
+        let pkt_ts = make_ipv6_tcp_ts_pkt(1000, 2000, &ch, TCP_FLAG_PSH | TCP_FLAG_ACK);
+        let parsed_ts = parse_packet(&pkt_ts).unwrap();
+
+        let mut strat = default_strategies()
+            .into_iter()
+            .find(|s| s.id == "ow-autottl")
+            .unwrap();
+        strat.tspu_hop_ttl = None;
+
+        // Without observed hops and without calibrated floor, must NOT send raw TTL=5 seq_delta=0 fakes.
+        let f_no_ts = resolve_fake_fooling(&pkt_no_ts, &parsed_no_ts, &strat, None);
+        assert_eq!(f_no_ts.ttl_override, None);
+        assert_ne!(f_no_ts.seq_delta, 0);
+        assert_ne!(f_no_ts.ack_delta, 0);
+
+        let f_ts = resolve_fake_fooling(&pkt_ts, &parsed_ts, &strat, None);
+        assert_eq!(f_ts.ttl_override, None);
+        assert!(f_ts.bad_ts);
     }
 }

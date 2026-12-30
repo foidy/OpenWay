@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpStream;
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -61,13 +62,32 @@ fn get_cached_youtube_ggc_url() -> Option<String> {
     None
 }
 
-async fn discover_youtube_ggc_url(client: &reqwest::Client) -> String {
+fn build_ggc_discovery_client(force_ipv4: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .http1_only()
+        .timeout(Duration::from_millis(5000))
+        .connect_timeout(Duration::from_millis(3000))
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    if force_ipv4 {
+        builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    builder.build()
+}
+
+async fn discover_youtube_ggc_url_detailed(force_ipv4: bool) -> (String, bool) {
     if let Some(url) = get_cached_youtube_ggc_url() {
-        return url;
+        return (url, true);
     }
 
+    let Ok(client) = build_ggc_discovery_client(force_ipv4) else {
+        return (FALLBACK_YOUTUBE_GGC_URL.to_string(), false);
+    };
+
+    let overall_deadline = Instant::now() + Duration::from_millis(5000);
     let fetched = tokio::time::timeout(
-        Duration::from_millis(3000),
+        Duration::from_millis(3500),
         client
             .get("https://www.youtube.com/watch?v=jNQXAC9IVRw")
             .header("Cookie", "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg")
@@ -76,10 +96,9 @@ async fn discover_youtube_ggc_url(client: &reqwest::Client) -> String {
     .await;
 
     if let Ok(Ok(mut resp)) = fetched {
-        let deadline = Instant::now() + Duration::from_millis(3000);
         let mut body = String::with_capacity(64 * 1024);
         while body.len() < 1_500_000 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = overall_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
@@ -97,7 +116,7 @@ async fn discover_youtube_ggc_url(client: &reqwest::Client) -> String {
                         if let Ok(mut guard) = cache.lock() {
                             *guard = Some((Instant::now(), url.clone()));
                         }
-                        return url;
+                        return (url, true);
                     }
                 }
                 _ => break,
@@ -105,16 +124,19 @@ async fn discover_youtube_ggc_url(client: &reqwest::Client) -> String {
         }
     }
 
-    FALLBACK_YOUTUBE_GGC_URL.to_string()
+    (FALLBACK_YOUTUBE_GGC_URL.to_string(), false)
+}
+
+async fn discover_youtube_ggc_url(force_ipv4: bool) -> String {
+    discover_youtube_ggc_url_detailed(force_ipv4).await.0
 }
 
 async fn try_warm_youtube_ggc_cache(
     engine: &Arc<EngineBridge>,
     bench_cfg: &AppConfig,
     base_strategies: &[StrategyProfile],
-    client: &reqwest::Client,
 ) {
-    let _ = discover_youtube_ggc_url(client).await;
+    let _ = discover_youtube_ggc_url(true).await;
     if get_cached_youtube_ggc_url().is_some() {
         return;
     }
@@ -125,14 +147,15 @@ async fn try_warm_youtube_ggc_cache(
     {
         if engine.hot_swap_strategy(bench_cfg, tcp_strat.clone()).is_ok() {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let _ = discover_youtube_ggc_url(client).await;
+            let _ = discover_youtube_ggc_url(true).await;
         }
     }
 }
 
 use crate::config::{
-    parse_site_input, AppConfig, FoolingMode, ProbeTarget, ServiceRouteOverride, SiteListKind,
-    StrategyProfile, TcpDesyncMethod, UserSiteEntry,
+    default_probe_targets, parse_site_input, AppConfig, FoolingMode, ProbeTarget,
+    ServiceRouteOverride, ServiceStrategyCheck, SiteListKind, StrategyProfile, TcpDesyncMethod,
+    UserSiteEntry,
 };
 use crate::ecosystem::{flush_windows_dns_quiet, is_english, loc};
 use crate::service::EngineBridge;
@@ -183,8 +206,83 @@ pub struct SingleStrategyTestResult {
     pub probes: Vec<ServiceProbeResult>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceTuneProgress {
+    pub service_key: String,
+    pub strategy_id: String,
+    pub strategy_name: String,
+    pub index: usize,
+    pub total: usize,
+    pub phase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceTuneResult {
+    pub applied: bool,
+    pub cancelled: bool,
+    pub service_key: String,
+    pub active_strategy_id: String,
+    pub override_strategy_id: Option<String>,
+    pub override_strategy_name: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub used_real_ggc: bool,
+    pub tested_count: usize,
+    pub probe_result: Option<ServiceProbeResult>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tested_results: BTreeMap<String, ServiceStrategyCheck>,
+}
+
 static STRATEGY_TEST_BUSY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+static SERVICE_TUNE_CANCEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn cancel_service_tune() {
+    SERVICE_TUNE_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn service_key_to_probe_id(service_key: &str) -> Option<&'static str> {
+    match service_key {
+        "youtube" => Some("probe-youtube"),
+        "discord" => Some("probe-discord"),
+        "cloudflare" => Some("probe-cloudflare"),
+        "spotify" => Some("probe-spotify"),
+        _ => None,
+    }
+}
+
+pub fn probe_id_to_service_key(probe_id: &str) -> Option<&'static str> {
+    match probe_id {
+        "probe-youtube" => Some("youtube"),
+        "probe-discord" => Some("discord"),
+        "probe-cloudflare" => Some("cloudflare"),
+        "probe-spotify" => Some("spotify"),
+        _ => None,
+    }
+}
+
+pub fn extract_service_results_from_probes(
+    probes: &[ServiceProbeResult],
+) -> BTreeMap<String, ServiceStrategyCheck> {
+    let mut out = BTreeMap::new();
+    for p in probes {
+        if let Some(key) = probe_id_to_service_key(&p.id) {
+            out.insert(
+                key.to_string(),
+                ServiceStrategyCheck {
+                    reachable: p.reachable,
+                    latency_ms: if p.reachable {
+                        p.tcp_rtt_ms.or(p.latency_ms)
+                    } else {
+                        None
+                    },
+                },
+            );
+        }
+    }
+    out
+}
 
 pub fn is_strategy_test_busy() -> bool {
     STRATEGY_TEST_BUSY.load(std::sync::atomic::Ordering::SeqCst)
@@ -323,20 +421,28 @@ async fn probe_single_url(
     url: &str,
     chunk_timeout_ms: u64,
 ) -> Result<(u16, u64), String> {
-    let started = Instant::now();
-    let first = client
+    let range_header = format!("bytes=0-{}", PROBE_STALL_READ_TARGET - 1);
+    let mut started = Instant::now();
+    let mut resp_res = client
         .get(url)
-        .header("Range", format!("bytes=0-{}", PROBE_STALL_READ_TARGET - 1))
+        .header("Range", &range_header)
         .send()
         .await;
-    let resp_res = match first {
-        Ok(resp) => Ok(resp),
-        Err(err) if err.is_timeout() => Err(err),
-        Err(_) => {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            client.get(url).send().await
+    for _ in 0..2 {
+        match &resp_res {
+            Ok(_) => break,
+            Err(err) if err.is_timeout() => break,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                started = Instant::now();
+                resp_res = client
+                    .get(url)
+                    .header("Range", &range_header)
+                    .send()
+                    .await;
+            }
         }
-    };
+    }
 
     match resp_res {
         Ok(mut resp) => {
@@ -379,7 +485,7 @@ pub async fn probe_services_with_warp(
     targets: &[ProbeTarget],
     warp_active: bool,
 ) -> Vec<ServiceProbeResult> {
-    probe_services_inner_mode(targets, true, None, !warp_active, warp_active).await
+    probe_services_inner_mode(targets, true, None, !warp_active, warp_active, None).await
 }
 
 async fn probe_services_inner(
@@ -387,7 +493,24 @@ async fn probe_services_inner(
     use_true_rtt: bool,
     shared_client: Option<&reqwest::Client>,
 ) -> Vec<ServiceProbeResult> {
-    probe_services_inner_mode(targets, use_true_rtt, shared_client, true, false).await
+    probe_services_inner_mode(targets, use_true_rtt, shared_client, true, false, None).await
+}
+
+async fn probe_services_inner_pinned(
+    targets: &[ProbeTarget],
+    use_true_rtt: bool,
+    shared_client: Option<&reqwest::Client>,
+    pinned_ggc_url: Option<String>,
+) -> Vec<ServiceProbeResult> {
+    probe_services_inner_mode(
+        targets,
+        use_true_rtt,
+        shared_client,
+        true,
+        false,
+        pinned_ggc_url,
+    )
+    .await
 }
 
 async fn probe_services_inner_mode(
@@ -396,6 +519,7 @@ async fn probe_services_inner_mode(
     shared_client: Option<&reqwest::Client>,
     force_ipv4: bool,
     warp_active: bool,
+    pinned_ggc_url: Option<String>,
 ) -> Vec<ServiceProbeResult> {
     let owned_client;
     let client = if let Some(c) = shared_client {
@@ -440,28 +564,31 @@ async fn probe_services_inner_mode(
         1800
     };
     let active_targets: Vec<ProbeTarget> = targets.iter().filter(|t| t.enabled).cloned().collect();
-    let yt_ggc_url = if active_targets.iter().any(|t| t.id == "probe-youtube") {
-        if use_true_rtt {
-            Some(discover_youtube_ggc_url(client).await)
-        } else {
-            Some(
-                get_cached_youtube_ggc_url()
-                    .unwrap_or_else(|| FALLBACK_YOUTUBE_GGC_URL.to_string()),
-            )
-        }
-    } else {
-        None
-    };
     let mut handles = Vec::with_capacity(active_targets.len());
 
     for target in active_targets {
         let client_c = client.clone();
-        let extra_ggc = if target.id == "probe-youtube" {
-            yt_ggc_url.clone()
+        let pinned_for_target = if target.id == "probe-youtube" {
+            pinned_ggc_url.clone()
         } else {
             None
         };
         handles.push(tokio::spawn(async move {
+            let extra_ggc = if target.id == "probe-youtube" {
+                if let Some(pinned) = pinned_for_target {
+                    Some(pinned)
+                } else if use_true_rtt {
+                    Some(discover_youtube_ggc_url(force_ipv4).await)
+                } else {
+                    Some(
+                        get_cached_youtube_ggc_url()
+                            .unwrap_or_else(|| FALLBACK_YOUTUBE_GGC_URL.to_string()),
+                    )
+                }
+            } else {
+                None
+            };
+
             let mut urls = Vec::with_capacity(1 + target.extra_urls.len() + 1);
             urls.push(target.url.clone());
             urls.extend(target.extra_urls.iter().cloned());
@@ -495,9 +622,6 @@ async fn probe_services_inner_mode(
                         ttfbs.push(ttfb);
                     }
                     Ok(Err(e)) => {
-                        if idx > 0 && target.id == "probe-youtube" {
-                            clear_youtube_ggc_cache();
-                        }
                         if first_err.is_none() {
                             first_err = Some(if idx > 0 {
                                 format!("cdn:{e}")
@@ -1185,6 +1309,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
             fake_stutter: false,
             tcpseg_repeats: 0,
             route_overrides: Vec::new(),
+            service_results: BTreeMap::new(),
             last_score: None,
             last_latency_ms: None,
         })
@@ -1231,6 +1356,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
                 fake_stutter: false,
                 tcpseg_repeats: 0,
                 route_overrides: Vec::new(),
+                service_results: BTreeMap::new(),
                 last_score: None,
                 last_latency_ms: None,
             },
@@ -1280,6 +1406,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
                 fake_stutter: false,
                 tcpseg_repeats: 4,
                 route_overrides: Vec::new(),
+                service_results: BTreeMap::new(),
                 last_score: None,
                 last_latency_ms: None,
             },
@@ -1328,6 +1455,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
                 fake_stutter: false,
                 tcpseg_repeats: 0,
                 route_overrides: Vec::new(),
+                service_results: BTreeMap::new(),
                 last_score: None,
                 last_latency_ms: None,
             },
@@ -1371,6 +1499,7 @@ fn build_isp_synthesis_candidates() -> Vec<StrategyProfile> {
                 fake_stutter: true,
                 tcpseg_repeats: 6,
                 route_overrides: Vec::new(),
+                service_results: BTreeMap::new(),
                 last_score: None,
                 last_latency_ms: None,
             },
@@ -1391,6 +1520,20 @@ fn trimmed_mean(values: &mut [u64]) -> Option<u64> {
     }
 }
 
+fn summarize_probe_batch(probes: &[ServiceProbeResult]) -> (u8, Option<u64>, Option<u64>) {
+    let total = probes.len().max(1);
+    let reachable_count = probes.iter().filter(|p| p.reachable).count();
+    let score = ((reachable_count * 100) / total) as u8;
+
+    let mut ttfb_vals: Vec<u64> = probes.iter().filter_map(|p| p.latency_ms).collect();
+    let avg_ttfb = trimmed_mean(&mut ttfb_vals);
+
+    let mut tcp_vals: Vec<u64> = probes.iter().filter_map(|p| p.tcp_rtt_ms).collect();
+    let display_tcp_ping = trimmed_mean(&mut tcp_vals).or(avg_ttfb);
+
+    (score, avg_ttfb, display_tcp_ping)
+}
+
 async fn evaluate_strategy(
     engine: &Arc<EngineBridge>,
     cfg: &AppConfig,
@@ -1404,13 +1547,7 @@ async fn evaluate_strategy(
     let probes = probe_services_inner(targets, false, bench_client).await;
     let total = probes.len().max(1);
     let reachable_count = probes.iter().filter(|p| p.reachable).count();
-    let score = ((reachable_count * 100) / total) as u8;
-
-    let mut ttfb_vals: Vec<u64> = probes.iter().filter_map(|p| p.latency_ms).collect();
-    let avg_ttfb = trimmed_mean(&mut ttfb_vals);
-
-    let mut tcp_vals: Vec<u64> = probes.iter().filter_map(|p| p.tcp_rtt_ms).collect();
-    let display_tcp_ping = trimmed_mean(&mut tcp_vals).or(avg_ttfb);
+    let (score, avg_ttfb, display_tcp_ping) = summarize_probe_batch(&probes);
 
     Ok((score, reachable_count, total, avg_ttfb, display_tcp_ping, probes))
 }
@@ -1491,6 +1628,7 @@ fn build_ttl_probe_profile(ttl: u8) -> StrategyProfile {
         fake_stutter: false,
         tcpseg_repeats: 0,
         route_overrides: Vec::new(),
+        service_results: BTreeMap::new(),
         last_score: None,
         last_latency_ms: None,
     }
@@ -1863,7 +2001,6 @@ fn probe_saw_youtube_cdn_only_failure(probes: &[ServiceProbeResult]) -> bool {
 async fn maybe_discover_ggc_on_hit(
     has_youtube_target: bool,
     probes: &[ServiceProbeResult],
-    client: Option<&reqwest::Client>,
 ) -> bool {
     if !has_youtube_target || get_cached_youtube_ggc_url().is_some() {
         return false;
@@ -1875,9 +2012,7 @@ async fn maybe_discover_ggc_on_hit(
     if !yt_main_ok {
         return false;
     }
-    if let Some(c) = client {
-        let _ = discover_youtube_ggc_url(c).await;
-    }
+    let _ = discover_youtube_ggc_url(true).await;
     get_cached_youtube_ggc_url().is_some()
 }
 
@@ -2016,14 +2151,10 @@ pub async fn run_strategy_benchmark(
     let bench_client = build_probe_client(2500, 2000).ok();
     let has_youtube_target = targets.iter().any(|t| t.id == "probe-youtube");
     if has_youtube_target {
-        if let Some(client) = bench_client.as_ref() {
-            tokio::join!(
-                warmup_probe_dns(&targets),
-                try_warm_youtube_ggc_cache(&engine, &bench_cfg, &base_strategies, client),
-            );
-        } else {
-            warmup_probe_dns(&targets).await;
-        }
+        tokio::join!(
+            warmup_probe_dns(&targets),
+            try_warm_youtube_ggc_cache(&engine, &bench_cfg, &base_strategies),
+        );
     } else {
         warmup_probe_dns(&targets).await;
     }
@@ -2038,10 +2169,13 @@ pub async fn run_strategy_benchmark(
     let mut winner_yt_lat: Option<u64> = None;
     let mut winner_dc_lat: Option<u64> = None;
     let mut winner_cf_lat: Option<u64> = None;
+    let mut winner_sp_lat: Option<u64> = None;
+    let mut winner_service_results: BTreeMap<String, ServiceStrategyCheck> = BTreeMap::new();
     let mut best_youtube: Option<ServiceOverrideCandidate> = None;
     let mut best_discord: Option<ServiceOverrideCandidate> = None;
     let mut best_cloudflare: Option<ServiceOverrideCandidate> = None;
-    let mut yt_verified_pool: Vec<(BestCandidate, bool, bool)> = Vec::new();
+    let mut best_spotify: Option<ServiceOverrideCandidate> = None;
+    let mut yt_verified_pool: Vec<(BestCandidate, bool, bool, bool)> = Vec::new();
     let mut finalist_pool: Vec<BestCandidate> = Vec::new();
     let mut saw_yt_cdn_only_fail = false;
 
@@ -2097,19 +2231,23 @@ pub async fn run_strategy_benchmark(
         if probe_saw_youtube_cdn_only_failure(&probes) {
             saw_yt_cdn_only_fail = true;
         }
-        let _ = maybe_discover_ggc_on_hit(has_youtube_target, &probes, bench_client.as_ref()).await;
+        let _ = maybe_discover_ggc_on_hit(has_youtube_target, &probes).await;
 
+        let svc_results = extract_service_results_from_probes(&probes);
         if let Some(slot) = cfg.strategies.iter_mut().find(|s| s.id == strat.id) {
             slot.last_score = Some(score);
             slot.last_latency_ms = display_ping;
+            slot.service_results.extend(svc_results.clone());
         }
 
-        let yt_eval = evaluate_service_subset(&probes, &["probe-youtube", "probe-google"]);
+        let yt_eval = evaluate_service_subset(&probes, &["probe-youtube"]);
         let dc_eval = evaluate_service_subset(&probes, &["probe-discord"]);
         let cf_eval = evaluate_service_subset(&probes, &["probe-cloudflare"]);
+        let sp_eval = evaluate_service_subset(&probes, &["probe-spotify"]);
         let priority_key = compute_priority_metrics_from_probes(&probes);
         let dc_ok = dc_eval.is_some_and(|(ok, _)| ok);
         let cf_ok = cf_eval.is_some_and(|(ok, _)| ok);
+        let sp_ok = sp_eval.is_some_and(|(ok, _)| ok);
 
         if score > 0 {
             upsert_finalist(
@@ -2125,14 +2263,16 @@ pub async fn run_strategy_benchmark(
         }
 
         if let Some((true, lat)) = yt_eval {
-            let tier = strategy_stability_tier(strat);
-            if is_better_service_override(tier, lat, &best_youtube) {
-                best_youtube = Some(ServiceOverrideCandidate {
-                    id: strat.id.clone(),
-                    name: strat.name.clone(),
-                    tier,
-                    latency_ms: lat,
-                });
+            if !strat.syndata_enabled {
+                let tier = strategy_stability_tier(strat);
+                if is_better_service_override(tier, lat, &best_youtube) {
+                    best_youtube = Some(ServiceOverrideCandidate {
+                        id: strat.id.clone(),
+                        name: strat.name.clone(),
+                        tier,
+                        latency_ms: lat,
+                    });
+                }
             }
             yt_verified_pool.push((
                 BestCandidate {
@@ -2144,9 +2284,11 @@ pub async fn run_strategy_benchmark(
                 },
                 dc_ok,
                 cf_ok,
+                sp_ok,
             ));
         }
-        if strat.tcp_method != TcpDesyncMethod::SeqOvlSplit
+        if !strat.syndata_enabled
+            && strat.tcp_method != TcpDesyncMethod::SeqOvlSplit
             && !strat.tcp_method.uses_tlsrec()
         {
             if let Some((true, lat)) = dc_eval {
@@ -2161,15 +2303,28 @@ pub async fn run_strategy_benchmark(
                 }
             }
         }
-        if let Some((true, lat)) = cf_eval {
-            let tier = strategy_stability_tier(strat);
-            if is_better_service_override(tier, lat, &best_cloudflare) {
-                best_cloudflare = Some(ServiceOverrideCandidate {
-                    id: strat.id.clone(),
-                    name: strat.name.clone(),
-                    tier,
-                    latency_ms: lat,
-                });
+        if !strat.syndata_enabled {
+            if let Some((true, lat)) = cf_eval {
+                let tier = strategy_stability_tier(strat);
+                if is_better_service_override(tier, lat, &best_cloudflare) {
+                    best_cloudflare = Some(ServiceOverrideCandidate {
+                        id: strat.id.clone(),
+                        name: strat.name.clone(),
+                        tier,
+                        latency_ms: lat,
+                    });
+                }
+            }
+            if let Some((true, lat)) = sp_eval {
+                let tier = strategy_stability_tier(strat);
+                if is_better_service_override(tier, lat, &best_spotify) {
+                    best_spotify = Some(ServiceOverrideCandidate {
+                        id: strat.id.clone(),
+                        name: strat.name.clone(),
+                        tier,
+                        latency_ms: lat,
+                    });
+                }
             }
         }
 
@@ -2198,6 +2353,8 @@ pub async fn run_strategy_benchmark(
             winner_yt_lat = yt_eval.and_then(|(ok, lat)| ok.then_some(lat));
             winner_dc_lat = dc_eval.and_then(|(ok, lat)| ok.then_some(lat));
             winner_cf_lat = cf_eval.and_then(|(ok, lat)| ok.then_some(lat));
+            winner_sp_lat = sp_eval.and_then(|(ok, lat)| ok.then_some(lat));
+            winner_service_results = svc_results;
         }
         if strategy_uses_fake_sni(strat)
             && is_better(strat, score, priority_key, avg_latency, &best_fake_profile)
@@ -2254,15 +2411,16 @@ pub async fn run_strategy_benchmark(
             if probe_saw_youtube_cdn_only_failure(&probes) {
                 saw_yt_cdn_only_fail = true;
             }
-            let _ =
-                maybe_discover_ggc_on_hit(has_youtube_target, &probes, bench_client.as_ref()).await;
+            let _ = maybe_discover_ggc_on_hit(has_youtube_target, &probes).await;
 
-            let yt_eval = evaluate_service_subset(&probes, &["probe-youtube", "probe-google"]);
+            let yt_eval = evaluate_service_subset(&probes, &["probe-youtube"]);
             let dc_eval = evaluate_service_subset(&probes, &["probe-discord"]);
             let cf_eval = evaluate_service_subset(&probes, &["probe-cloudflare"]);
+            let sp_eval = evaluate_service_subset(&probes, &["probe-spotify"]);
             let yt_ok = yt_eval.is_some_and(|(ok, _)| ok);
             let dc_ok = dc_eval.is_some_and(|(ok, _)| ok);
             let cf_ok = cf_eval.is_some_and(|(ok, _)| ok);
+            let sp_ok = sp_eval.is_some_and(|(ok, _)| ok);
 
             let item = StrategyBenchmarkItem {
                 strategy_id: cand.id.clone(),
@@ -2302,6 +2460,7 @@ pub async fn run_strategy_benchmark(
                     },
                     dc_ok,
                     cf_ok,
+                    sp_ok,
                 ));
             }
             if is_better(cand, score, priority_key, avg_latency, &best_profile) {
@@ -2315,6 +2474,8 @@ pub async fn run_strategy_benchmark(
                 winner_yt_lat = yt_eval.and_then(|(ok, lat)| ok.then_some(lat));
                 winner_dc_lat = dc_eval.and_then(|(ok, lat)| ok.then_some(lat));
                 winner_cf_lat = cf_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                winner_sp_lat = sp_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                winner_service_results = extract_service_results_from_probes(&probes);
             }
             if strategy_uses_fake_sni(cand)
                 && is_better(cand, score, priority_key, avg_latency, &best_fake_profile)
@@ -2374,20 +2535,16 @@ pub async fn run_strategy_benchmark(
                     if probe_saw_youtube_cdn_only_failure(&probes) {
                         saw_yt_cdn_only_fail = true;
                     }
-                    let _ = maybe_discover_ggc_on_hit(
-                        has_youtube_target,
-                        &probes,
-                        bench_client.as_ref(),
-                    )
-                    .await;
+                    let _ = maybe_discover_ggc_on_hit(has_youtube_target, &probes).await;
 
-                    let yt_eval =
-                        evaluate_service_subset(&probes, &["probe-youtube", "probe-google"]);
+                    let yt_eval = evaluate_service_subset(&probes, &["probe-youtube"]);
                     let dc_eval = evaluate_service_subset(&probes, &["probe-discord"]);
                     let cf_eval = evaluate_service_subset(&probes, &["probe-cloudflare"]);
+                    let sp_eval = evaluate_service_subset(&probes, &["probe-spotify"]);
                     let yt_ok = yt_eval.is_some_and(|(ok, _)| ok);
                     let dc_ok = dc_eval.is_some_and(|(ok, _)| ok);
                     let cf_ok = cf_eval.is_some_and(|(ok, _)| ok);
+                    let sp_ok = sp_eval.is_some_and(|(ok, _)| ok);
 
                     let item = StrategyBenchmarkItem {
                         strategy_id: cand.id.clone(),
@@ -2427,6 +2584,7 @@ pub async fn run_strategy_benchmark(
                             },
                             dc_ok,
                             cf_ok,
+                            sp_ok,
                         ));
                     }
                     if is_better(cand, score, priority_key, avg_latency, &best_profile) {
@@ -2458,6 +2616,8 @@ pub async fn run_strategy_benchmark(
                         winner_yt_lat = yt_eval.and_then(|(ok, lat)| ok.then_some(lat));
                         winner_dc_lat = dc_eval.and_then(|(ok, lat)| ok.then_some(lat));
                         winner_cf_lat = cf_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                        winner_sp_lat = sp_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                        winner_service_results = extract_service_results_from_probes(&probes);
                     }
                     if score == 100 {
                         break;
@@ -2527,20 +2687,16 @@ pub async fn run_strategy_benchmark(
                 if probe_saw_youtube_cdn_only_failure(&probes) {
                     saw_yt_cdn_only_fail = true;
                 }
-                let _ = maybe_discover_ggc_on_hit(
-                    has_youtube_target,
-                    &probes,
-                    bench_client.as_ref(),
-                )
-                .await;
+                let _ = maybe_discover_ggc_on_hit(has_youtube_target, &probes).await;
 
-                let yt_eval =
-                    evaluate_service_subset(&probes, &["probe-youtube", "probe-google"]);
+                let yt_eval = evaluate_service_subset(&probes, &["probe-youtube"]);
                 let dc_eval = evaluate_service_subset(&probes, &["probe-discord"]);
                 let cf_eval = evaluate_service_subset(&probes, &["probe-cloudflare"]);
+                let sp_eval = evaluate_service_subset(&probes, &["probe-spotify"]);
                 let yt_ok = yt_eval.is_some_and(|(ok, _)| ok);
                 let dc_ok = dc_eval.is_some_and(|(ok, _)| ok);
                 let cf_ok = cf_eval.is_some_and(|(ok, _)| ok);
+                let sp_ok = sp_eval.is_some_and(|(ok, _)| ok);
 
                 let item = StrategyBenchmarkItem {
                     strategy_id: cand.id.clone(),
@@ -2580,6 +2736,7 @@ pub async fn run_strategy_benchmark(
                         },
                         dc_ok,
                         cf_ok,
+                        sp_ok,
                     ));
                 }
                 if is_better(cand, score, priority_key, avg_latency, &best_profile) {
@@ -2593,6 +2750,8 @@ pub async fn run_strategy_benchmark(
                     winner_yt_lat = yt_eval.and_then(|(ok, lat)| ok.then_some(lat));
                     winner_dc_lat = dc_eval.and_then(|(ok, lat)| ok.then_some(lat));
                     winner_cf_lat = cf_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                    winner_sp_lat = sp_eval.and_then(|(ok, lat)| ok.then_some(lat));
+                    winner_service_results = extract_service_results_from_probes(&probes);
                 }
                 if score == 100 {
                     break;
@@ -2617,6 +2776,8 @@ pub async fn run_strategy_benchmark(
             let mut confirmed_yt_lat: Option<u64> = None;
             let mut confirmed_dc_lat: Option<u64> = None;
             let mut confirmed_cf_lat: Option<u64> = None;
+            let mut confirmed_sp_lat: Option<u64> = None;
+            let mut confirmed_svc_results: BTreeMap<String, ServiceStrategyCheck> = BTreeMap::new();
 
             for (v_idx, fin) in top_finalists.iter().enumerate() {
                 let strat = &fin.strategy;
@@ -2637,10 +2798,11 @@ pub async fn run_strategy_benchmark(
                     saw_yt_cdn_only_fail = true;
                 }
                 let p2_prio = compute_priority_metrics_from_probes(&p2_probes);
-                let p2_yt =
-                    evaluate_service_subset(&p2_probes, &["probe-youtube", "probe-google"]);
+                let p2_yt = evaluate_service_subset(&p2_probes, &["probe-youtube"]);
                 let p2_dc = evaluate_service_subset(&p2_probes, &["probe-discord"]);
                 let p2_cf = evaluate_service_subset(&p2_probes, &["probe-cloudflare"]);
+                let p2_sp = evaluate_service_subset(&p2_probes, &["probe-spotify"]);
+                let p2_svc_results = extract_service_results_from_probes(&p2_probes);
                 let (comb_score, comb_prio, comb_avg, comb_ping) = combine_confirmation_metrics(
                     fin,
                     p2_score,
@@ -2652,6 +2814,7 @@ pub async fn run_strategy_benchmark(
                 if let Some(slot) = cfg.strategies.iter_mut().find(|s| s.id == strat.id) {
                     slot.last_score = Some(comb_score);
                     slot.last_latency_ms = comb_ping;
+                    slot.service_results.extend(p2_svc_results.clone());
                 }
 
                 let item = StrategyBenchmarkItem {
@@ -2678,6 +2841,8 @@ pub async fn run_strategy_benchmark(
                     confirmed_yt_lat = p2_yt.and_then(|(ok, lat)| ok.then_some(lat));
                     confirmed_dc_lat = p2_dc.and_then(|(ok, lat)| ok.then_some(lat));
                     confirmed_cf_lat = p2_cf.and_then(|(ok, lat)| ok.then_some(lat));
+                    confirmed_sp_lat = p2_sp.and_then(|(ok, lat)| ok.then_some(lat));
+                    confirmed_svc_results = p2_svc_results;
                     verified_winner_yt_ok = p2_yt.is_some_and(|(ok, _)| ok);
                 }
             }
@@ -2687,6 +2852,8 @@ pub async fn run_strategy_benchmark(
                 winner_yt_lat = confirmed_yt_lat;
                 winner_dc_lat = confirmed_dc_lat;
                 winner_cf_lat = confirmed_cf_lat;
+                winner_sp_lat = confirmed_sp_lat;
+                winner_service_results = confirmed_svc_results;
             }
         }
     }
@@ -2706,94 +2873,128 @@ pub async fn run_strategy_benchmark(
             (winner_yt_lat.is_some(), best_youtube.as_ref()),
             (winner_dc_lat.is_some(), best_discord.as_ref()),
             (winner_cf_lat.is_some(), best_cloudflare.as_ref()),
+            (winner_sp_lat.is_some(), best_spotify.as_ref()),
             &cfg.strategies,
         );
         winner.route_overrides = route_overrides;
 
         let mut final_yt_ok = verified_winner_yt_ok;
-        if has_youtube_target && !final_yt_ok {
-            if let Some(yt_target) = targets.iter().find(|t| t.id == "probe-youtube").cloned() {
-                if engine.hot_swap_strategy(&bench_cfg, winner.clone()).is_ok() {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    let verify_client = build_probe_client(3200, 2400).ok();
-                    if get_cached_youtube_ggc_url().is_none() {
-                        if let Some(vc) = verify_client.as_ref() {
-                            let _ = discover_youtube_ggc_url(vc).await;
+        let need_final_composite_verify =
+            !winner.route_overrides.is_empty() || (has_youtube_target && !final_yt_ok);
+        if need_final_composite_verify
+            && engine.hot_swap_strategy(&bench_cfg, winner.clone()).is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let verify_client = build_probe_client(3200, 2400).ok();
+            if has_youtube_target && get_cached_youtube_ggc_url().is_none() {
+                let _ = discover_youtube_ggc_url(true).await;
+            }
+            let final_probes =
+                probe_services_inner(&targets, true, verify_client.as_ref()).await;
+            if has_youtube_target {
+                if probe_saw_youtube_cdn_only_failure(&final_probes) {
+                    saw_yt_cdn_only_fail = true;
+                }
+                final_yt_ok = final_probes
+                    .iter()
+                    .find(|p| p.id == "probe-youtube")
+                    .is_some_and(|p| p.reachable);
+            }
+            if !has_youtube_target || final_yt_ok {
+                let (final_score, final_ttfb, final_ping) =
+                    summarize_probe_batch(&final_probes);
+                score = final_score;
+                if let Some(lat) = final_ping.or(final_ttfb) {
+                    latency = Some(lat);
+                }
+                winner_service_results = extract_service_results_from_probes(&final_probes);
+            }
+            if has_youtube_target && !final_yt_ok {
+                if let Some(yt_target) =
+                    targets.iter().find(|t| t.id == "probe-youtube").cloned()
+                {
+                    yt_verified_pool.sort_by_key(|(c, _, _, _)| {
+                        (
+                            std::cmp::Reverse(c.priority.weighted_score),
+                            std::cmp::Reverse(c.score),
+                            std::cmp::Reverse(c.priority.core_ok_count),
+                            std::cmp::Reverse(strategy_stability_tier(&c.strategy)),
+                            c.priority.core_latency_ms,
+                        )
+                    });
+                    let mut seen_niches = std::collections::HashSet::new();
+                    let mut fallback_order: Vec<usize> = Vec::with_capacity(4);
+                    for (i, (c, _, _, _)) in yt_verified_pool.iter().enumerate() {
+                        if c.strategy.id == winner_orig_id {
+                            continue;
                         }
-                    }
-                    let yt_check = probe_services_inner(
-                        std::slice::from_ref(&yt_target),
-                        false,
-                        verify_client.as_ref(),
-                    )
-                    .await;
-                    if probe_saw_youtube_cdn_only_failure(&yt_check) {
-                        saw_yt_cdn_only_fail = true;
-                    }
-                    final_yt_ok = yt_check.first().is_some_and(|p| p.reachable);
-                    if !final_yt_ok {
-                        yt_verified_pool.sort_by_key(|(c, _, _)| {
-                            (
-                                std::cmp::Reverse(c.priority.weighted_score),
-                                std::cmp::Reverse(c.score),
-                                std::cmp::Reverse(c.priority.core_ok_count),
-                                std::cmp::Reverse(strategy_stability_tier(&c.strategy)),
-                                c.priority.core_latency_ms,
-                            )
-                        });
-                        let mut seen_niches = std::collections::HashSet::new();
-                        let mut fallback_order: Vec<usize> = Vec::with_capacity(4);
-                        for (i, (c, _, _)) in yt_verified_pool.iter().enumerate() {
-                            if c.strategy.id == winner_orig_id {
-                                continue;
-                            }
-                            if seen_niches.insert(classify_strategy_niche(&c.strategy)) {
-                                fallback_order.push(i);
-                                if fallback_order.len() == 4 {
-                                    break;
-                                }
-                            }
-                        }
-                        if fallback_order.len() < 4 {
-                            for (i, (c, _, _)) in yt_verified_pool.iter().enumerate() {
-                                if c.strategy.id == winner_orig_id || fallback_order.contains(&i) {
-                                    continue;
-                                }
-                                fallback_order.push(i);
-                                if fallback_order.len() == 4 {
-                                    break;
-                                }
-                            }
-                        }
-                        for idx in fallback_order {
-                            let (alt, alt_dc_ok, alt_cf_ok) = &yt_verified_pool[idx];
-                            if engine
-                                .hot_swap_strategy(&bench_cfg, alt.strategy.clone())
-                                .is_err()
-                            {
-                                continue;
-                            }
-                            tokio::time::sleep(Duration::from_millis(40)).await;
-                            let alt_yt = probe_services_inner(
-                                std::slice::from_ref(&yt_target),
-                                false,
-                                verify_client.as_ref(),
-                            )
-                            .await;
-                            if alt_yt.first().is_some_and(|p| p.reachable) {
-                                winner = alt.strategy.clone();
-                                winner.route_overrides = build_rescue_route_overrides(
-                                    &winner.id,
-                                    (true, None),
-                                    (*alt_dc_ok, best_discord.as_ref()),
-                                    (*alt_cf_ok, best_cloudflare.as_ref()),
-                                    &cfg.strategies,
-                                );
-                                score = alt.score;
-                                latency = alt.display_ping_ms.or(alt.avg_latency);
-                                final_yt_ok = true;
+                        if seen_niches.insert(classify_strategy_niche(&c.strategy)) {
+                            fallback_order.push(i);
+                            if fallback_order.len() == 4 {
                                 break;
                             }
+                        }
+                    }
+                    if fallback_order.len() < 4 {
+                        for (i, (c, _, _, _)) in yt_verified_pool.iter().enumerate() {
+                            if c.strategy.id == winner_orig_id || fallback_order.contains(&i) {
+                                continue;
+                            }
+                            fallback_order.push(i);
+                            if fallback_order.len() == 4 {
+                                break;
+                            }
+                        }
+                    }
+                    for idx in fallback_order {
+                        let (alt, alt_dc_ok, alt_cf_ok, alt_sp_ok) = &yt_verified_pool[idx];
+                        if engine
+                            .hot_swap_strategy(&bench_cfg, alt.strategy.clone())
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let alt_yt = probe_services_inner(
+                            std::slice::from_ref(&yt_target),
+                            false,
+                            verify_client.as_ref(),
+                        )
+                        .await;
+                        if alt_yt.first().is_some_and(|p| p.reachable) {
+                            winner = alt.strategy.clone();
+                            winner.route_overrides = build_rescue_route_overrides(
+                                &winner.id,
+                                (true, None),
+                                (*alt_dc_ok, best_discord.as_ref()),
+                                (*alt_cf_ok, best_cloudflare.as_ref()),
+                                (*alt_sp_ok, best_spotify.as_ref()),
+                                &cfg.strategies,
+                            );
+                            score = alt.score;
+                            latency = alt.display_ping_ms.or(alt.avg_latency);
+                            winner_service_results = extract_service_results_from_probes(&alt_yt);
+                            if !winner.route_overrides.is_empty()
+                                && engine.hot_swap_strategy(&bench_cfg, winner.clone()).is_ok()
+                            {
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                let alt_final_probes = probe_services_inner(
+                                    &targets,
+                                    true,
+                                    verify_client.as_ref(),
+                                )
+                                .await;
+                                let (alt_score, alt_ttfb, alt_ping) =
+                                    summarize_probe_batch(&alt_final_probes);
+                                score = alt_score;
+                                if let Some(lat) = alt_ping.or(alt_ttfb) {
+                                    latency = Some(lat);
+                                }
+                                winner_service_results =
+                                    extract_service_results_from_probes(&alt_final_probes);
+                            }
+                            final_yt_ok = true;
+                            break;
                         }
                     }
                 }
@@ -2825,6 +3026,7 @@ pub async fn run_strategy_benchmark(
         winner.builtin = false;
         winner.last_score = Some(score);
         winner.last_latency_ms = latency;
+        winner.service_results = winner_service_results;
 
         cfg.strategies.retain(|s| s.id != "ow-auto-isp");
         cfg.strategies.insert(0, winner.clone());
@@ -2949,7 +3151,14 @@ pub async fn test_single_strategy(
             }
         }
 
-        engine.hot_swap_strategy(&bench_cfg, target_strat.clone())?;
+        if let Err(err) = engine.hot_swap_strategy(&bench_cfg, target_strat.clone()) {
+            if was_running {
+                let _ = engine.start(cfg, None);
+            } else {
+                let _ = engine.stop();
+            }
+            return Err(err);
+        }
         tokio::time::sleep(Duration::from_millis(60)).await;
         let res = probe_services_inner(&targets, true, None).await;
 
@@ -3017,6 +3226,465 @@ pub async fn test_single_strategy(
         avg_latency_ms,
         probes,
     })
+}
+
+fn service_tune_candidate_rank(
+    s: &StrategyProfile,
+    service_key: &str,
+    current_override_id: Option<&str>,
+) -> (u8, u8, usize) {
+    // If the user is re-tuning away from a failing current override, test fresh candidates first.
+    if current_override_id == Some(s.id.as_str()) {
+        return (4, 0, 0);
+    }
+    if s.tcp_method.uses_tlsrec() {
+        let tls_ord = if s.id == "ow-tlsrec" { 0 } else { 1 };
+        return (3, 0, tls_ord);
+    }
+    if strategy_has_risky_gcp_fooling(s) {
+        let risky_ord = if s.id == "ow-turbo-disorder" { 0 } else { 1 };
+        return (2, 0, risky_ord);
+    }
+    if service_key == "discord" && s.tcp_method == TcpDesyncMethod::SeqOvlSplit {
+        return (2, 1, 0);
+    }
+
+    const FAST_ORDER_DEFAULT: &[&str] = &[
+        "ow-disorder2",
+        "ow-fakedsplit-tcp",
+        "ow-fakedsplit-ts",
+        "ow-fakeddisorder-ts",
+        "ow-multisplit",
+        "ow-disorder",
+        "ow-seqovl",
+        "ow-fake-only-ts",
+    ];
+    const FAST_ORDER_DISCORD: &[&str] = &[
+        "ow-fakedsplit-tcp",
+        "ow-fakedsplit-ts",
+        "ow-fakeddisorder-ts",
+        "ow-disorder2",
+        "ow-multisplit",
+        "ow-disorder",
+        "ow-fake-only-ts",
+    ];
+
+    let fast_order = if service_key == "discord" {
+        FAST_ORDER_DISCORD
+    } else {
+        FAST_ORDER_DEFAULT
+    };
+    if let Some(pos) = fast_order.iter().position(|&id| id == s.id.as_str()) {
+        return (0, 0, pos);
+    }
+
+    let tier_inv = 5u8.saturating_sub(strategy_stability_tier(s));
+    (1, tier_inv, 0)
+}
+
+pub(crate) fn build_service_tune_candidates(
+    strategies: &[StrategyProfile],
+    active_id: &str,
+    service_key: &str,
+) -> Vec<StrategyProfile> {
+    let current_override_id = strategies
+        .iter()
+        .find(|s| s.id == active_id)
+        .and_then(|s| {
+            s.route_overrides
+                .iter()
+                .find(|ov| ov.service_key == service_key)
+                .map(|ov| ov.strategy_id.as_str())
+        });
+
+    let mut cands: Vec<StrategyProfile> = strategies
+        .iter()
+        .filter(|s| s.builtin && s.id != active_id && !s.syndata_enabled)
+        .cloned()
+        .collect();
+
+    cands.sort_by_key(|s| service_tune_candidate_rank(s, service_key, current_override_id));
+    cands
+}
+
+fn restore_engine_after_tune(
+    engine: &Arc<EngineBridge>,
+    cfg: &AppConfig,
+    orig_active: &StrategyProfile,
+    was_running: bool,
+) {
+    if was_running {
+        if engine.hot_swap_strategy(cfg, orig_active.clone()).is_err() {
+            let _ = engine.start(cfg, None);
+        }
+    } else {
+        let _ = engine.stop();
+    }
+}
+
+pub async fn tune_service_strategy(
+    app: &AppHandle,
+    engine: Arc<EngineBridge>,
+    cfg: &AppConfig,
+    service_key: &str,
+) -> Result<(ServiceTuneResult, bool), String> {
+    let probe_id = service_key_to_probe_id(service_key).ok_or_else(|| {
+        loc(
+            "Неподдерживаемый сервис для подбора маршрута",
+            "Unsupported service for route tuning",
+        )
+        .to_string()
+    })?;
+
+    let _busy = StrategyTestBusyGuard::acquire().ok_or_else(|| {
+        loc(
+            "Проверка стратегии уже выполняется – дождитесь завершения",
+            "A strategy test is already in progress – please wait",
+        )
+        .to_string()
+    })?;
+
+    SERVICE_TUNE_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let active_strat = cfg
+        .strategies
+        .iter()
+        .find(|s| s.id == cfg.active_strategy_id)
+        .cloned()
+        .ok_or_else(|| {
+            loc(
+                "Активная стратегия не найдена",
+                "Active strategy was not found",
+            )
+            .to_string()
+        })?;
+
+    let mut probe_target = cfg
+        .probe_targets
+        .iter()
+        .find(|t| t.id == probe_id)
+        .cloned()
+        .or_else(|| {
+            default_probe_targets()
+                .into_iter()
+                .find(|t| t.id == probe_id)
+        })
+        .ok_or_else(|| {
+            loc(
+                "Цель проверки сервиса не найдена",
+                "Service probe target was not found",
+            )
+            .to_string()
+        })?;
+    probe_target.enabled = true;
+
+    let candidates = build_service_tune_candidates(&cfg.strategies, &active_strat.id, service_key);
+    let was_running = engine.is_running();
+    if candidates.is_empty() {
+        return Ok((
+            ServiceTuneResult {
+                applied: false,
+                cancelled: false,
+                service_key: service_key.to_string(),
+                active_strategy_id: active_strat.id,
+                override_strategy_id: None,
+                override_strategy_name: None,
+                latency_ms: None,
+                used_real_ggc: false,
+                tested_count: 0,
+                probe_result: None,
+                tested_results: BTreeMap::new(),
+            },
+            was_running,
+        ));
+    }
+
+    let mut bench_cfg = cfg.clone();
+    bench_cfg.user_include_enabled = true;
+    for (u_idx, raw_url) in std::iter::once(&probe_target.url)
+        .chain(probe_target.extra_urls.iter())
+        .enumerate()
+    {
+        if let Ok(info) = parse_site_input(raw_url) {
+            bench_cfg.user_sites.push(UserSiteEntry {
+                id: format!("svc-tune-{service_key}-{u_idx}"),
+                label: info.label,
+                domain: info.domain,
+                original_url: None,
+                related_domains: info.related_domains,
+                enabled: true,
+                list_kind: SiteListKind::Include,
+                group_id: None,
+                tags: Vec::new(),
+                note: String::new(),
+            });
+        }
+    }
+
+    let total = candidates.len();
+    let (pinned_ggc, used_real_ggc) = if service_key == "youtube" {
+        let _ = app.emit(
+            "service-tune-progress",
+            &ServiceTuneProgress {
+                service_key: service_key.to_string(),
+                strategy_id: active_strat.id.clone(),
+                strategy_name: active_strat.name.clone(),
+                index: 0,
+                total,
+                phase: "discovering".to_string(),
+            },
+        );
+        if SERVICE_TUNE_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok((
+                ServiceTuneResult {
+                    applied: false,
+                    cancelled: true,
+                    service_key: service_key.to_string(),
+                    active_strategy_id: active_strat.id,
+                    override_strategy_id: None,
+                    override_strategy_name: None,
+                    latency_ms: None,
+                    used_real_ggc: false,
+                    tested_count: 0,
+                    probe_result: None,
+                    tested_results: BTreeMap::new(),
+                },
+                was_running,
+            ));
+        }
+        if !was_running {
+            if let Err(err) = engine.hot_swap_strategy(&bench_cfg, active_strat.clone()) {
+                let _ = engine.stop();
+                return Err(err);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (ggc_url, is_real) = discover_youtube_ggc_url_detailed(true).await;
+        if let Ok(info) = parse_site_input(&ggc_url) {
+            bench_cfg.user_sites.push(UserSiteEntry {
+                id: "svc-tune-youtube-ggc".to_string(),
+                label: info.label,
+                domain: info.domain,
+                original_url: None,
+                related_domains: info.related_domains,
+                enabled: true,
+                list_kind: SiteListKind::Include,
+                group_id: None,
+                tags: Vec::new(),
+                note: String::new(),
+            });
+        }
+        (Some(ggc_url), is_real)
+    } else {
+        (None, false)
+    };
+
+    let probe_client = build_probe_client(2800, 2200).ok();
+    let single_target_slice = [probe_target];
+    let mut best_confirmed: Option<(StrategyProfile, ServiceOverrideCandidate, ServiceProbeResult)> =
+        None;
+    let mut tested_results: BTreeMap<String, ServiceStrategyCheck> = BTreeMap::new();
+    let mut tested_count = 0usize;
+    let mut cancelled = false;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        if SERVICE_TUNE_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+
+        let _ = app.emit(
+            "service-tune-progress",
+            &ServiceTuneProgress {
+                service_key: service_key.to_string(),
+                strategy_id: cand.id.clone(),
+                strategy_name: cand.name.clone(),
+                index: idx + 1,
+                total,
+                phase: "testing".to_string(),
+            },
+        );
+
+        let mut probe_strat = active_strat.clone();
+        probe_strat
+            .route_overrides
+            .retain(|ov| ov.service_key != service_key);
+        probe_strat.route_overrides.push(ServiceRouteOverride {
+            service_key: service_key.to_string(),
+            strategy_id: cand.id.clone(),
+            strategy_name: cand.name.clone(),
+        });
+
+        if engine.hot_swap_strategy(&bench_cfg, probe_strat).is_err() {
+            continue;
+        }
+        tested_count += 1;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let pass1 = probe_services_inner_pinned(
+            &single_target_slice,
+            true,
+            probe_client.as_ref(),
+            pinned_ggc.clone(),
+        )
+        .await;
+        let Some(p1) = pass1.into_iter().next() else {
+            continue;
+        };
+        if !p1.reachable {
+            tested_results.insert(
+                cand.id.clone(),
+                ServiceStrategyCheck {
+                    reachable: false,
+                    latency_ms: None,
+                },
+            );
+            continue;
+        }
+
+        if SERVICE_TUNE_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+
+        let _ = app.emit(
+            "service-tune-progress",
+            &ServiceTuneProgress {
+                service_key: service_key.to_string(),
+                strategy_id: cand.id.clone(),
+                strategy_name: cand.name.clone(),
+                index: idx + 1,
+                total,
+                phase: "confirming".to_string(),
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let pass2 = probe_services_inner_pinned(
+            &single_target_slice,
+            true,
+            probe_client.as_ref(),
+            pinned_ggc.clone(),
+        )
+        .await;
+        let Some(p2) = pass2.into_iter().next() else {
+            continue;
+        };
+        if !p2.reachable {
+            tested_results.insert(
+                cand.id.clone(),
+                ServiceStrategyCheck {
+                    reachable: false,
+                    latency_ms: None,
+                },
+            );
+            continue;
+        }
+
+        let lat_opt = p2
+            .tcp_rtt_ms
+            .or(p2.latency_ms)
+            .or(p1.tcp_rtt_ms)
+            .or(p1.latency_ms);
+        tested_results.insert(
+            cand.id.clone(),
+            ServiceStrategyCheck {
+                reachable: true,
+                latency_ms: lat_opt,
+            },
+        );
+
+        let tier = strategy_stability_tier(cand);
+        let lat = lat_opt.unwrap_or(u64::MAX);
+        let current_ref = best_confirmed.as_ref().map(|(_, ov, _)| ov.clone());
+        if is_better_service_override(tier, lat, &current_ref) {
+            best_confirmed = Some((
+                cand.clone(),
+                ServiceOverrideCandidate {
+                    id: cand.id.clone(),
+                    name: cand.name.clone(),
+                    tier,
+                    latency_ms: lat,
+                },
+                p2,
+            ));
+        }
+
+        if tier >= 4 && !cand.tcp_method.uses_tlsrec() && !strategy_has_risky_gcp_fooling(cand) {
+            break;
+        }
+    }
+
+    if cancelled {
+        restore_engine_after_tune(&engine, cfg, &active_strat, was_running);
+        return Ok((
+            ServiceTuneResult {
+                applied: false,
+                cancelled: true,
+                service_key: service_key.to_string(),
+                active_strategy_id: active_strat.id,
+                override_strategy_id: None,
+                override_strategy_name: None,
+                latency_ms: None,
+                used_real_ggc,
+                tested_count,
+                probe_result: None,
+                tested_results,
+            },
+            was_running,
+        ));
+    }
+
+    if let Some((winner, _ov, probe_res)) = best_confirmed {
+        let _ = app.emit(
+            "service-tune-progress",
+            &ServiceTuneProgress {
+                service_key: service_key.to_string(),
+                strategy_id: winner.id.clone(),
+                strategy_name: winner.name.clone(),
+                index: tested_count,
+                total,
+                phase: "applying".to_string(),
+            },
+        );
+        if !was_running {
+            let _ = engine.stop();
+        }
+        Ok((
+            ServiceTuneResult {
+                applied: true,
+                cancelled: false,
+                service_key: service_key.to_string(),
+                active_strategy_id: active_strat.id,
+                override_strategy_id: Some(winner.id),
+                override_strategy_name: Some(winner.name),
+                latency_ms: probe_res.tcp_rtt_ms.or(probe_res.latency_ms),
+                used_real_ggc,
+                tested_count,
+                probe_result: Some(probe_res),
+                tested_results,
+            },
+            was_running,
+        ))
+    } else {
+        restore_engine_after_tune(&engine, cfg, &active_strat, was_running);
+        Ok((
+            ServiceTuneResult {
+                applied: false,
+                cancelled: false,
+                service_key: service_key.to_string(),
+                active_strategy_id: active_strat.id,
+                override_strategy_id: None,
+                override_strategy_name: None,
+                latency_ms: None,
+                used_real_ggc,
+                tested_count,
+                probe_result: None,
+                tested_results,
+            },
+            was_running,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3199,11 +3867,13 @@ fn build_rescue_route_overrides(
     youtube: (bool, Option<&ServiceOverrideCandidate>),
     discord: (bool, Option<&ServiceOverrideCandidate>),
     cloudflare: (bool, Option<&ServiceOverrideCandidate>),
+    spotify: (bool, Option<&ServiceOverrideCandidate>),
     strategies: &[StrategyProfile],
 ) -> Vec<ServiceRouteOverride> {
     let (winner_yt_ok, best_youtube) = youtube;
     let (winner_dc_ok, best_discord) = discord;
     let (winner_cf_ok, best_cloudflare) = cloudflare;
+    let (winner_sp_ok, best_spotify) = spotify;
     let mut route_overrides = Vec::new();
     if !winner_yt_ok {
         if let Some(yt) = best_youtube {
@@ -3234,6 +3904,17 @@ fn build_rescue_route_overrides(
                     service_key: "cloudflare".to_string(),
                     strategy_id: cf.id.clone(),
                     strategy_name: cf.name.clone(),
+                });
+            }
+        }
+    }
+    if !winner_sp_ok {
+        if let Some(sp) = best_spotify {
+            if sp.id != winner_orig_id && strategies.iter().any(|s| s.id == sp.id) {
+                route_overrides.push(ServiceRouteOverride {
+                    service_key: "spotify".to_string(),
+                    strategy_id: sp.id.clone(),
+                    strategy_name: sp.name.clone(),
                 });
             }
         }
@@ -3298,8 +3979,30 @@ fn compute_priority_metrics_from_probes(probes: &[ServiceProbeResult]) -> Priori
     }
 }
 
+fn strategy_has_risky_gcp_fooling(s: &StrategyProfile) -> bool {
+    if !strategy_emits_decoys(s.tcp_method) || s.fake_repeats == 0 {
+        return false;
+    }
+    let bad_ack_only =
+        !s.fooling.is_empty() && s.fooling.iter().all(|f| *f == FoolingMode::BadAck);
+    let positive_bad_seq = s.bad_seq_delta > 0
+        && s.fooling.contains(&FoolingMode::BadSeq)
+        && !s.fooling.iter().any(|f| {
+            matches!(
+                f,
+                FoolingMode::BadTs
+                    | FoolingMode::BadSum
+                    | FoolingMode::Md5Sig
+                    | FoolingMode::LowTtl
+                    | FoolingMode::AutoTtl
+                    | FoolingMode::DataNoAck
+            )
+        });
+    bad_ack_only || positive_bad_seq
+}
+
 fn strategy_stability_tier(strategy: &StrategyProfile) -> u8 {
-    if strategy.syndata_enabled {
+    if strategy.syndata_enabled || strategy_has_risky_gcp_fooling(strategy) {
         return 1;
     }
     match strategy.tcp_method {
@@ -3578,6 +4281,7 @@ mod tests {
             (true, Some(&stable_yt)),
             (true, None),
             (true, None),
+            (true, None),
             &all,
         );
         assert!(none_needed.is_empty());
@@ -3585,6 +4289,7 @@ mod tests {
         let rescue_yt = build_rescue_route_overrides(
             "ow-fakedsplit-ts",
             (false, Some(&stable_yt)),
+            (true, None),
             (true, None),
             (true, None),
             &all,
@@ -3604,11 +4309,109 @@ mod tests {
             (true, None),
             (true, None),
             (false, Some(&stable_cf)),
+            (true, None),
             &all,
         );
         assert_eq!(rescue_cf.len(), 1);
         assert_eq!(rescue_cf[0].service_key, "cloudflare");
         assert_eq!(rescue_cf[0].strategy_id, "ow-md5sig");
+
+        let stable_sp = ServiceOverrideCandidate {
+            id: "ow-fakedsplit-tcp".to_string(),
+            name: "OpenWay Стабильный TCP".to_string(),
+            tier: 5,
+            latency_ms: 75,
+        };
+        let rescue_sp = build_rescue_route_overrides(
+            "ow-fakedsplit-ts",
+            (true, None),
+            (true, None),
+            (true, None),
+            (false, Some(&stable_sp)),
+            &all,
+        );
+        assert_eq!(rescue_sp.len(), 1);
+        assert_eq!(rescue_sp[0].service_key, "spotify");
+        assert_eq!(rescue_sp[0].strategy_id, "ow-fakedsplit-tcp");
+    }
+
+    #[test]
+    fn gcp_risky_strategies_are_demoted_and_service_tune_order_is_safe() {
+        let all = default_strategies();
+        let turbo = all.iter().find(|s| s.id == "ow-turbo-disorder").unwrap();
+        let seq2 = all.iter().find(|s| s.id == "ow-fakedsplit-seq2").unwrap();
+        let tcp = all.iter().find(|s| s.id == "ow-fakedsplit-tcp").unwrap();
+        let d2 = all.iter().find(|s| s.id == "ow-disorder2").unwrap();
+
+        assert!(strategy_has_risky_gcp_fooling(turbo));
+        assert!(strategy_has_risky_gcp_fooling(seq2));
+        assert!(!strategy_has_risky_gcp_fooling(tcp));
+        assert!(!strategy_has_risky_gcp_fooling(d2));
+        assert_eq!(strategy_stability_tier(turbo), 1);
+        assert_eq!(strategy_stability_tier(seq2), 1);
+        assert_eq!(strategy_stability_tier(tcp), 5);
+        assert_eq!(strategy_stability_tier(d2), 5);
+
+        let yt_cands = build_service_tune_candidates(&all, "ow-fakedsplit-ts", "youtube");
+        assert!(!yt_cands.iter().any(|s| s.id == "ow-fakedsplit-ts"));
+        assert!(!yt_cands.iter().any(|s| s.syndata_enabled));
+        assert_eq!(yt_cands[0].id, "ow-disorder2");
+        assert_eq!(yt_cands[1].id, "ow-fakedsplit-tcp");
+
+        let pos = |id: &str| yt_cands.iter().position(|s| s.id == id).unwrap();
+        assert!(pos("ow-fakedsplit-tcp") < pos("ow-turbo-disorder"));
+        assert!(pos("ow-fakedsplit-tcp") < pos("ow-fakedsplit-seq2"));
+        assert!(pos("ow-turbo-disorder") < pos("ow-tlsrec"));
+        assert!(pos("ow-fakedsplit-seq2") < pos("ow-oob"));
+    }
+
+    #[test]
+    fn extract_service_results_maps_supported_probes_and_clears_failed_latency() {
+        let mut yt = make_probe("probe-youtube", true, 120);
+        yt.tcp_rtt_ms = Some(24);
+        let mut failed_sp = make_probe("probe-spotify", false, 99);
+        failed_sp.latency_ms = Some(99);
+        let probes = vec![
+            yt,
+            make_probe("probe-discord", true, 31),
+            make_probe("probe-cloudflare", false, 0),
+            failed_sp,
+            make_probe("probe-google", true, 15),
+            make_probe("probe-roblox", true, 80),
+        ];
+
+        let map = extract_service_results_from_probes(&probes);
+        assert_eq!(map.len(), 4);
+        assert_eq!(
+            map.get("youtube"),
+            Some(&ServiceStrategyCheck {
+                reachable: true,
+                latency_ms: Some(24),
+            })
+        );
+        assert_eq!(
+            map.get("discord"),
+            Some(&ServiceStrategyCheck {
+                reachable: true,
+                latency_ms: Some(31),
+            })
+        );
+        assert_eq!(
+            map.get("cloudflare"),
+            Some(&ServiceStrategyCheck {
+                reachable: false,
+                latency_ms: None,
+            })
+        );
+        assert_eq!(
+            map.get("spotify"),
+            Some(&ServiceStrategyCheck {
+                reachable: false,
+                latency_ms: None,
+            })
+        );
+        assert!(!map.contains_key("google"));
+        assert!(!map.contains_key("roblox"));
     }
 
     #[test]
@@ -3749,11 +4552,32 @@ mod tests {
 
     #[test]
     fn extract_ggc_host_handles_multibyte_utf8_prefix() {
-        let html = "Привет — «rr3---sn-4g5e6nze.googlevideo.com» тест";
+        let html = "Привет — «rr3---sn-example.googlevideo.com» тест";
         assert_eq!(
             extract_ggc_host_from_html(html).as_deref(),
-            Some("rr3---sn-4g5e6nze.googlevideo.com")
+            Some("rr3---sn-example.googlevideo.com")
         );
         assert_eq!(extract_ggc_host_from_html("Доступ ограничен — .googlevideo.com"), None);
+    }
+
+    #[test]
+    fn summarize_probe_batch_computes_exact_score_and_latency_for_active_targets() {
+        let probes = vec![
+            make_probe("probe-youtube", true, 23),
+            make_probe("probe-google", true, 16),
+            make_probe("probe-cloudflare", true, 18),
+            make_probe("probe-spotify", true, 109),
+            make_probe("probe-roblox", true, 108),
+        ];
+        let (score, avg_ttfb, ping) = summarize_probe_batch(&probes);
+        assert_eq!(score, 100);
+        assert!(avg_ttfb.is_some());
+        assert_eq!(ping, avg_ttfb);
+
+        let mut partial = probes.clone();
+        partial[0].reachable = false;
+        partial[0].latency_ms = None;
+        let (p_score, _, _) = summarize_probe_batch(&partial);
+        assert_eq!(p_score, 80);
     }
 }

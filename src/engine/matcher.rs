@@ -511,7 +511,7 @@ fn compute_matcher_trie_fingerprint(cfg: &AppConfig, list_kind: SiteListKind) ->
 
 fn compute_adblock_trie_fingerprint(cfg: &AppConfig) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"OW_ADBLOCK_TRIE_V1");
+    h.update(b"OW_ADBLOCK_TRIE_V2");
     h.update([u8::from(cfg.user_include_enabled)]);
     if cfg.user_include_enabled {
         for site in &cfg.user_sites {
@@ -819,12 +819,12 @@ impl TrafficMatcher {
                     SiteListKind::Exclude => &mut exclude_domains,
                 };
                 for d in &group.domains {
-                    if let Some(norm) = normalize_domain_entry(d) {
+                    if let Some(norm) = normalize_domain_slice(d) {
                         if is_ru_clean_group {
-                            ru_exclude_domains.insert(&norm);
+                            ru_exclude_domains.insert(norm);
                         }
                         if fill_target {
-                            target.insert(&norm);
+                            target.insert(norm);
                         }
                     }
                 }
@@ -839,12 +839,12 @@ impl TrafficMatcher {
                         SiteListKind::Exclude => &mut exclude_domains,
                     };
                     for d in &sub.domains {
-                        if let Some(norm) = normalize_domain_entry(d) {
+                        if let Some(norm) = normalize_domain_slice(d) {
                             if is_ru_clean_group {
-                                ru_exclude_domains.insert(&norm);
+                                ru_exclude_domains.insert(norm);
                             }
                             if fill_target {
-                                target.insert(&norm);
+                                target.insert(norm);
                             }
                         }
                     }
@@ -876,12 +876,12 @@ impl TrafficMatcher {
                 SiteListKind::Include => &mut include_domains,
                 SiteListKind::Exclude => &mut exclude_domains,
             };
-            if let Some(norm) = normalize_domain_entry(&site.domain) {
-                target.insert(&norm);
+            if let Some(norm) = normalize_domain_slice(&site.domain) {
+                target.insert(norm);
             }
             for rel in &site.related_domains {
-                if let Some(norm) = normalize_domain_entry(rel) {
-                    target.insert(&norm);
+                if let Some(norm) = normalize_domain_slice(rel) {
+                    target.insert(norm);
                 }
             }
         }
@@ -945,8 +945,8 @@ impl TrafficMatcher {
                 SiteListKind::Include => {
                     if fill_domains {
                         for d in src_domains {
-                            if let Some(norm) = normalize_domain_entry(d) {
-                                include_domains.insert(&norm);
+                            if let Some(norm) = normalize_domain_slice(d) {
+                                include_domains.insert(norm);
                             }
                         }
                     }
@@ -959,8 +959,8 @@ impl TrafficMatcher {
                 SiteListKind::Exclude => {
                     if fill_domains {
                         for d in src_domains {
-                            if let Some(norm) = normalize_domain_entry(d) {
-                                exclude_domains.insert(&norm);
+                            if let Some(norm) = normalize_domain_slice(d) {
+                                exclude_domains.insert(norm);
                             }
                         }
                     }
@@ -975,8 +975,8 @@ impl TrafficMatcher {
 
         if need_build_exclude {
             for d in crate::hosts::collect_active_managed_hosts_domains(cfg) {
-                if let Some(norm) = normalize_domain_entry(&d) {
-                    exclude_domains.insert(&norm);
+                if let Some(norm) = normalize_domain_slice(&d) {
+                    exclude_domains.insert(norm);
                 }
             }
         }
@@ -1010,12 +1010,12 @@ impl TrafficMatcher {
     /// Inserts a domain into the runtime auto-hostlist without cloning `ActiveRuntime`
     /// or invalidating active TCP/UDP flow tables.
     pub fn add_auto_domain(&self, domain: &str) -> bool {
-        if let Some(norm) = normalize_domain_entry(domain) {
-            if !self.exclude_domains.matches_domain(&norm)
-                && !self.include_domains.matches_domain(&norm)
+        if let Some(norm) = normalize_domain_slice(domain) {
+            if !self.exclude_domains.matches_domain(norm)
+                && !self.include_domains.matches_domain(norm)
             {
                 if let Ok(mut trie) = self.auto_domains.write() {
-                    if trie.insert(&norm) {
+                    if trie.insert(norm) {
                         self.auto_domains_count.store(trie.len(), Ordering::Release);
                         return true;
                     }
@@ -1154,11 +1154,21 @@ impl TrafficMatcher {
         true
     }
 
+    #[inline]
+    pub fn filter_mode(&self) -> FilterMode {
+        self.mode
+    }
+
     pub fn stats(&self) -> (usize, usize) {
         (
             self.include_domains.len() + self.auto_domains_count.load(Ordering::Relaxed),
             self.exclude_domains.len(),
         )
+    }
+
+    #[inline]
+    pub fn should_desync_ip_only(&self, dst_ip: IpAddr) -> bool {
+        self.should_desync_syn_ip(dst_ip)
     }
 
     #[inline]
@@ -1205,6 +1215,9 @@ fn is_protected_external_adblock_root(domain: &str) -> bool {
             | "youtu.be"
             | "googlevideo.com"
             | "ytimg.com"
+            | "ggpht.com"
+            | "youtubei.googleapis.com"
+            | "jnn-pa.googleapis.com"
             | "discord.com"
             | "discord.gg"
             | "discordapp.com"
@@ -1222,6 +1235,9 @@ fn is_protected_external_adblock_root(domain: &str) -> bool {
             | "twimg.com"
             | "spotify.com"
             | "open.spotify.com"
+            | "scdn.co"
+            | "spotifycdn.com"
+            | "spotifycdn.net"
             | "instagram.com"
             | "soundcloud.com"
             | "chatgpt.com"
@@ -1292,7 +1308,7 @@ fn build_adblock_block_domains(cfg: &AppConfig) -> DomainTrie {
 
     // Protect exact domains explicitly added by the user to active Bypass sites
     // from being silently blocked by external AdBlock filter lists.
-    let mut protected_user_bypass = std::collections::HashSet::new();
+    let mut protected_user_bypass = crate::engine::fast_hash::FastHashSet::default();
     if cfg.user_include_enabled {
         for site in &cfg.user_sites {
             if site.list_kind == SiteListKind::Include && cfg.is_user_site_effectively_enabled(site) {
@@ -1313,37 +1329,41 @@ fn build_adblock_block_domains(cfg: &AppConfig) -> DomainTrie {
             continue;
         }
         for d in &group.domains {
-            if let Some(norm) = normalize_domain_entry(d) {
-                block_domains.insert(&norm);
+            if let Some(norm) = normalize_domain_slice(d) {
+                block_domains.insert(norm);
             }
         }
     }
+
+    let mut insert_ext_adblock = |domains: &[String]| {
+        for d in domains {
+            let Some(slice) = normalize_domain_slice(d) else {
+                continue;
+            };
+            if slice.bytes().any(|b| b.is_ascii_uppercase()) {
+                let lower = slice.to_ascii_lowercase();
+                if !is_protected_external_adblock_root(&lower)
+                    && !protected_user_bypass.contains(&lower)
+                {
+                    block_domains.insert(&lower);
+                }
+            } else if !is_protected_external_adblock_root(slice)
+                && !protected_user_bypass.contains(slice)
+            {
+                block_domains.insert(slice);
+            }
+        }
+    };
 
     for src in &cfg.adblock_sources {
         if !src.enabled {
             continue;
         }
         if !src.cached_domains.is_empty() {
-            for d in &src.cached_domains {
-                if let Some(norm) = normalize_domain_entry(d) {
-                    if !is_protected_external_adblock_root(&norm)
-                        && !protected_user_bypass.contains(&norm)
-                    {
-                        block_domains.insert(&norm);
-                    }
-                }
-            }
+            insert_ext_adblock(&src.cached_domains);
         } else {
             let cached = crate::sources::load_adblock_source_cache_arc(&src.id);
-            for d in cached.iter() {
-                if let Some(norm) = normalize_domain_entry(d) {
-                    if !is_protected_external_adblock_root(&norm)
-                        && !protected_user_bypass.contains(&norm)
-                    {
-                        block_domains.insert(&norm);
-                    }
-                }
-            }
+            insert_ext_adblock(&cached);
         }
     }
 
@@ -1351,8 +1371,8 @@ fn build_adblock_block_domains(cfg: &AppConfig) -> DomainTrie {
         if !rule.enabled || rule.allow {
             continue;
         }
-        if let Some(norm) = normalize_domain_entry(&rule.domain) {
-            block_domains.insert(&norm);
+        if let Some(norm) = normalize_domain_slice(&rule.domain) {
+            block_domains.insert(norm);
         }
     }
 
@@ -1374,9 +1394,14 @@ impl AdBlockMatcher {
         let block_domains = if cfg.adblock_enabled {
             for rule in &cfg.adblock_user_rules {
                 if rule.enabled && rule.allow {
-                    if let Some(norm) = normalize_domain_entry(&rule.domain) {
-                        allow_domains.insert(&norm);
+                    if let Some(norm) = normalize_domain_slice(&rule.domain) {
+                        allow_domains.insert(norm);
                     }
+                }
+            }
+            for d in crate::hosts::collect_active_managed_hosts_domains(cfg) {
+                if let Some(norm) = normalize_domain_slice(&d) {
+                    allow_domains.insert(norm);
                 }
             }
             build_adblock_block_domains(cfg)
@@ -1442,20 +1467,25 @@ fn ends_with_ascii_ci(haystack: &[u8], lowercase_suffix: &[u8]) -> bool {
         .all(|(&a, &b)| a.to_ascii_lowercase() == b)
 }
 
-pub fn normalize_domain_entry(raw: &str) -> Option<String> {
-    let mut s = raw.trim().to_ascii_lowercase();
+#[inline]
+fn normalize_domain_slice(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
     if s.is_empty() || s.starts_with('#') {
         return None;
     }
     if let Some(stripped) = s.strip_prefix("*.") {
-        s = stripped.to_string();
+        s = stripped;
     }
-    s = s.trim_matches('.').to_string();
+    s = s.trim_matches('.');
     if s.contains('.') && s.len() <= 253 {
         Some(s)
     } else {
         None
     }
+}
+
+pub fn normalize_domain_entry(raw: &str) -> Option<String> {
+    normalize_domain_slice(raw).map(str::to_ascii_lowercase)
 }
 
 pub fn is_valid_cidr_string(raw: &str) -> bool {
@@ -1758,5 +1788,73 @@ mod tests {
         let m_fp1 = compute_matcher_trie_fingerprint(&cfg, SiteListKind::Include);
         let m_fp2 = compute_matcher_trie_fingerprint(&cfg, SiteListKind::Exclude);
         assert_ne!(m_fp1, m_fp2);
+    }
+
+    #[test]
+    fn protected_external_adblock_roots_and_ip_only_filter_mode_behave_safely() {
+        for dom in [
+            "ggpht.com",
+            "youtubei.googleapis.com",
+            "jnn-pa.googleapis.com",
+            "scdn.co",
+            "spotifycdn.com",
+            "spotifycdn.net",
+        ] {
+            assert!(
+                is_protected_external_adblock_root(dom),
+                "{dom} must be protected from broad external adblock lists"
+            );
+        }
+
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(77, 88, 55, 88));
+        let cfg_inc = AppConfig {
+            filter_mode: FilterMode::IncludeLists,
+            ..Default::default()
+        };
+        let m_inc = TrafficMatcher::from_config(&cfg_inc);
+        assert!(
+            !m_inc.should_desync_ip_only(pub_ip),
+            "IncludeLists must not drop/desync cold non-CIDR IPs"
+        );
+
+        let cfg_all = AppConfig {
+            filter_mode: FilterMode::AllExceptExclude,
+            ..Default::default()
+        };
+        let m_all = TrafficMatcher::from_config(&cfg_all);
+        assert!(m_all.should_desync_ip_only(pub_ip));
+        assert!(!m_all.should_desync_ip_only(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+    }
+
+    #[test]
+    fn adblock_exempts_active_managed_hosts_domains() {
+        let mut cfg = AppConfig {
+            adblock_enabled: true,
+            hosts_managed_enabled: true,
+            ..Default::default()
+        };
+        cfg.adblock_user_rules.push(crate::config::AdBlockUserRule {
+            id: "ab-test-1".into(),
+            domain: "custom-service.example".into(),
+            enabled: true,
+            allow: false,
+        });
+        cfg.hosts_custom_entries.push(crate::config::HostsCustomEntry {
+            id: "h-test-1".into(),
+            ip: "1.2.3.4".into(),
+            domain: "custom-service.example".into(),
+            comment: String::new(),
+            enabled: true,
+        });
+
+        let ab_with_hosts = AdBlockMatcher::from_config(&cfg);
+        assert!(
+            !ab_with_hosts.should_block_domain("custom-service.example"),
+            "active managed hosts domain must not be sinkholed by AdBlock"
+        );
+
+        cfg.hosts_managed_enabled = false;
+        let ab_without_hosts = AdBlockMatcher::from_config(&cfg);
+        assert!(ab_without_hosts.should_block_domain("custom-service.example"));
     }
 }

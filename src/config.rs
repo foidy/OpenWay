@@ -17,6 +17,15 @@ pub enum CloseAction {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartInTrayMode {
+    #[default]
+    Autostart,
+    Always,
+    Never,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterMode {
@@ -64,12 +73,72 @@ impl TcpDesyncMethod {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceRouteOverride {
     pub service_key: String,
     pub strategy_id: String,
     #[serde(default)]
     pub strategy_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStrategyCheck {
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+pub const VALID_ROUTE_OVERRIDE_KEYS: [&str; 4] = ["youtube", "discord", "cloudflare", "spotify"];
+
+#[inline]
+pub fn is_valid_route_override_key(key: &str) -> bool {
+    VALID_ROUTE_OVERRIDE_KEYS.contains(&key)
+}
+
+pub(crate) fn sanitize_service_results(
+    raw: &std::collections::BTreeMap<String, ServiceStrategyCheck>,
+) -> std::collections::BTreeMap<String, ServiceStrategyCheck> {
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in raw {
+        let clean = k.trim().to_ascii_lowercase();
+        if is_valid_route_override_key(&clean) {
+            out.insert(clean, v.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn sanitize_route_overrides(
+    owner_id: &str,
+    overrides: &[ServiceRouteOverride],
+    builtins: &[StrategyProfile],
+) -> Vec<ServiceRouteOverride> {
+    let mut out = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    for ov in overrides {
+        let key = ov.service_key.trim().to_ascii_lowercase();
+        if !is_valid_route_override_key(&key) {
+            continue;
+        }
+        if ov.strategy_id == owner_id {
+            continue;
+        }
+        let Some(target) = builtins
+            .iter()
+            .find(|s| s.builtin && s.id == ov.strategy_id)
+        else {
+            continue;
+        };
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        out.push(ServiceRouteOverride {
+            service_key: key,
+            strategy_id: target.id.clone(),
+            strategy_name: target.name.clone(),
+        });
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +154,7 @@ pub enum FoolingMode {
     DataNoAck,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrategyProfile {
     pub id: String,
     pub name: String,
@@ -134,6 +203,8 @@ pub struct StrategyProfile {
     pub tcpseg_repeats: u8,
     #[serde(default)]
     pub route_overrides: Vec<ServiceRouteOverride>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub service_results: std::collections::BTreeMap<String, ServiceStrategyCheck>,
     pub last_score: Option<u8>,
     pub last_latency_ms: Option<u64>,
 }
@@ -145,7 +216,7 @@ pub enum SiteListKind {
     Exclude,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteSubgroup {
     pub id: String,
     pub name: String,
@@ -155,7 +226,7 @@ pub struct SiteSubgroup {
     pub cidrs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteGroup {
     pub id: String,
     pub name: String,
@@ -205,7 +276,7 @@ pub fn normalize_user_group_icon(raw: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSiteGroup {
     pub id: String,
     pub name: String,
@@ -218,7 +289,7 @@ pub struct UserSiteGroup {
     pub list_kind: SiteListKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSiteEntry {
     pub id: String,
     pub label: String,
@@ -235,7 +306,7 @@ pub struct UserSiteEntry {
     pub note: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpRuleEntry {
     pub id: String,
     pub cidr: String,
@@ -244,7 +315,7 @@ pub struct IpRuleEntry {
     pub list_kind: SiteListKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpSubgroup {
     pub id: String,
     pub name: String,
@@ -252,7 +323,7 @@ pub struct IpSubgroup {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpGroup {
     pub id: String,
     pub name: String,
@@ -277,7 +348,7 @@ pub enum SourceKind {
     MixedExclude,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalSource {
     pub id: String,
     pub name: String,
@@ -321,7 +392,7 @@ impl ExternalSource {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeTarget {
     pub id: String,
     pub name: String,
@@ -338,7 +409,7 @@ pub struct ProbeTarget {
     pub list_subgroup_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdBlockGroup {
     pub id: String,
     pub name: String,
@@ -348,7 +419,7 @@ pub struct AdBlockGroup {
     pub domains: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdBlockUserRule {
     pub id: String,
     pub domain: String,
@@ -357,7 +428,7 @@ pub struct AdBlockUserRule {
     pub allow: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdBlockSource {
     pub id: String,
     pub name: String,
@@ -386,7 +457,7 @@ pub struct AdBlockCoverageInfo {
     pub covered_by_bypass: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostsSourceEntry {
     pub ip: String,
     pub domain: String,
@@ -396,7 +467,7 @@ pub struct HostsSourceEntry {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostsSourceSection {
     pub id: String,
     pub name: String,
@@ -406,7 +477,7 @@ pub struct HostsSourceSection {
     pub entries: Vec<HostsSourceEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostsSource {
     pub id: String,
     pub name: String,
@@ -425,7 +496,7 @@ pub struct HostsSource {
     pub sections: Vec<HostsSourceSection>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostsCustomEntry {
     pub id: String,
     pub ip: String,
@@ -480,6 +551,8 @@ pub struct AppConfig {
     #[serde(default = "default_auto_sync_sources")]
     pub auto_sync_sources: String,
     pub start_minimized: bool,
+    #[serde(default)]
+    pub start_in_tray_mode: Option<StartInTrayMode>,
     pub close_action: CloseAction,
     pub active_strategy_id: String,
     pub filter_mode: FilterMode,
@@ -557,6 +630,7 @@ impl Default for AppConfig {
             show_tray_status_icon: false,
             auto_sync_sources: default_auto_sync_sources(),
             start_minimized: false,
+            start_in_tray_mode: Some(StartInTrayMode::Autostart),
             close_action: CloseAction::MinimizeToTray,
             active_strategy_id: "ow-fakedsplit-ts".to_string(),
             filter_mode: FilterMode::IncludeLists,
@@ -665,6 +739,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-fakedsplit-tcp".to_string(),
@@ -701,6 +776,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-fakeddisorder-ts".to_string(),
@@ -741,6 +817,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-hostfakesplit".to_string(),
@@ -777,6 +854,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-fake-seqovl-ts".to_string(),
@@ -817,6 +895,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-seqovl".to_string(),
@@ -853,6 +932,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-fake-tls-auto".to_string(),
@@ -894,6 +974,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-fakedsplit-seq2".to_string(),
@@ -934,6 +1015,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-fake-only-ts".to_string(),
@@ -970,6 +1052,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-turbo-disorder".to_string(),
@@ -1005,6 +1088,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-disorder".to_string(),
@@ -1040,6 +1124,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-disorder2".to_string(),
@@ -1076,6 +1161,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-multisplit".to_string(),
@@ -1111,6 +1197,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-autottl".to_string(),
@@ -1146,6 +1233,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-md5sig".to_string(),
@@ -1182,6 +1270,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-tlsrec".to_string(),
@@ -1218,6 +1307,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-syndata".to_string(),
@@ -1254,6 +1344,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-mobile".to_string(),
@@ -1294,6 +1385,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
         StrategyProfile {
             id: "ow-oob".to_string(),
@@ -1330,6 +1422,7 @@ pub fn default_strategies() -> Vec<StrategyProfile> {
             tcpseg_repeats: 0,
             last_score: None,
             last_latency_ms: None,
+            service_results: std::collections::BTreeMap::new(),
         },
     ]
 }
@@ -3158,19 +3251,36 @@ pub(crate) fn ensure_builtin_defaults(cfg: &mut AppConfig) {
             .collect()
     };
 
-    let mut fresh = default_strategies();
-    if !tuning_outdated {
-        for old in &cfg.strategies {
-            if let Some(target) = fresh.iter_mut().find(|s| s.id == old.id) {
+    let builtin_ref = default_strategies();
+    let mut fresh = builtin_ref.clone();
+    for old in &cfg.strategies {
+        if let Some(target) = fresh.iter_mut().find(|s| s.id == old.id) {
+            target.route_overrides =
+                sanitize_route_overrides(&target.id, &old.route_overrides, &builtin_ref);
+            if !tuning_outdated {
                 target.last_score = old.last_score;
                 target.last_latency_ms = old.last_latency_ms;
+                target.service_results = sanitize_service_results(&old.service_results);
+                if target.id == "ow-autottl" && old.tspu_hop_ttl.is_some() {
+                    target.tspu_hop_ttl = old.tspu_hop_ttl;
+                    target.fake_ttl = old.fake_ttl;
+                    target.auto_ttl_delta = old.auto_ttl_delta;
+                }
             }
         }
     }
     for mut extra in preserved {
+        extra.route_overrides =
+            sanitize_route_overrides(&extra.id, &extra.route_overrides, &builtin_ref);
+        extra.service_results = sanitize_service_results(&extra.service_results);
         if extra.id == "ow-auto-isp" {
-            extra.name = "Авто-профиль (мой провайдер)".to_string();
-            extra.description = "Автоматически подобран для вашего провайдера".to_string();
+            if cfg.language == "en" {
+                extra.name = "Auto-profile (my ISP)".to_string();
+                extra.description = "Automatically tuned for your ISP".to_string();
+            } else {
+                extra.name = "Авто-профиль (мой провайдер)".to_string();
+                extra.description = "Автоматически подобран для вашего провайдера".to_string();
+            }
         }
         if !fresh.iter().any(|s| s.id == extra.id) {
             fresh.insert(0, extra);
@@ -3303,6 +3413,7 @@ pub(crate) fn ensure_builtin_defaults(cfg: &mut AppConfig) {
     if !matches!(cfg.auto_sync_sources.as_str(), "manual" | "on_startup") {
         cfg.auto_sync_sources = default_auto_sync_sources();
     }
+    sanitize_user_settings(cfg);
 
     // Normalize user site groups (cap per list_kind so dropdowns stay clean)
     let mut seen_group_ids = std::collections::HashSet::new();
@@ -3396,6 +3507,79 @@ pub(crate) fn ensure_builtin_defaults(cfg: &mut AppConfig) {
                 site.group_id = None;
             }
         }
+    }
+}
+
+fn is_valid_game_port_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in trimmed.split([',', ';']) {
+        let token = part.trim();
+        if token.is_empty() {
+            return false;
+        }
+        if let Some((a, b)) = token.split_once('-') {
+            let Ok(start) = a.trim().parse::<u16>() else {
+                return false;
+            };
+            let Ok(end) = b.trim().parse::<u16>() else {
+                return false;
+            };
+            if start == 0 || end == 0 || start > end {
+                return false;
+            }
+        } else {
+            let Ok(port) = token.parse::<u16>() else {
+                return false;
+            };
+            if port == 0 {
+                return false;
+            }
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+pub fn sanitize_user_settings(cfg: &mut AppConfig) {
+    if cfg.tg_proxy_port < 1024 {
+        cfg.tg_proxy_port = default_tg_proxy_port();
+    }
+    let trimmed_ports = cfg.game_filter_ports.trim();
+    if !is_valid_game_port_spec(trimmed_ports) {
+        cfg.game_filter_ports = "1024-65535".to_string();
+    } else if trimmed_ports.len() != cfg.game_filter_ports.len() {
+        cfg.game_filter_ports = trimmed_ports.to_string();
+    }
+    if !matches!(
+        cfg.doh_provider.as_str(),
+        "auto" | "google" | "cloudflare" | "quad9" | "adguard"
+    ) {
+        cfg.doh_provider = default_doh_provider();
+    }
+    if !matches!(cfg.auto_sync_sources.as_str(), "manual" | "on_startup") {
+        cfg.auto_sync_sources = default_auto_sync_sources();
+    }
+    if cfg.sync_with_hub && !crate::ecosystem::is_foidy_hub_installed() {
+        cfg.sync_with_hub = false;
+    }
+    let tray_mode = cfg.resolved_start_in_tray_mode();
+    cfg.start_in_tray_mode = Some(tray_mode);
+    cfg.start_minimized =
+        cfg.close_action == CloseAction::MinimizeToTray && tray_mode == StartInTrayMode::Always;
+}
+
+impl AppConfig {
+    #[inline]
+    pub fn resolved_start_in_tray_mode(&self) -> StartInTrayMode {
+        self.start_in_tray_mode.unwrap_or(if self.start_minimized {
+            StartInTrayMode::Always
+        } else {
+            StartInTrayMode::Autostart
+        })
     }
 }
 
@@ -3990,5 +4174,298 @@ mod tests {
             restored.config.user_sites[0].group_id.as_deref(),
             Some(gid.as_str())
         );
+    }
+
+    #[test]
+    fn ensure_builtin_defaults_preserves_and_validates_route_overrides_and_calibrated_ttl() {
+        let mut cfg = AppConfig {
+            first_run_tuned: true,
+            language: "en".to_string(),
+            ..Default::default()
+        };
+
+        // Attach valid, invalid, self-referential, duplicate, and dangling overrides to a built-in strategy
+        let hybrid = cfg
+            .strategies
+            .iter_mut()
+            .find(|s| s.id == "ow-fakedsplit-ts")
+            .unwrap();
+        hybrid.route_overrides = vec![
+            ServiceRouteOverride {
+                service_key: "youtube".to_string(),
+                strategy_id: "ow-disorder2".to_string(),
+                strategy_name: "Stale Name".to_string(),
+            },
+            ServiceRouteOverride {
+                service_key: "youtube".to_string(),
+                strategy_id: "ow-fakedsplit-tcp".to_string(),
+                strategy_name: "Duplicate Key".to_string(),
+            },
+            ServiceRouteOverride {
+                service_key: "spotify".to_string(),
+                strategy_id: "ow-fakedsplit-tcp".to_string(),
+                strategy_name: "Old Spotify Name".to_string(),
+            },
+            ServiceRouteOverride {
+                service_key: "discord".to_string(),
+                strategy_id: "ow-fakedsplit-ts".to_string(), // self-reference
+                strategy_name: "Self".to_string(),
+            },
+            ServiceRouteOverride {
+                service_key: "cloudflare".to_string(),
+                strategy_id: "ow-auto-isp".to_string(), // non-builtin target
+                strategy_name: "Auto".to_string(),
+            },
+            ServiceRouteOverride {
+                service_key: "unknown-svc".to_string(),
+                strategy_id: "ow-disorder2".to_string(),
+                strategy_name: "Invalid Key".to_string(),
+            },
+        ];
+
+        // Calibrate ow-autottl
+        let autottl = cfg
+            .strategies
+            .iter_mut()
+            .find(|s| s.id == "ow-autottl")
+            .unwrap();
+        autottl.tspu_hop_ttl = Some(4);
+        autottl.fake_ttl = 4;
+        autottl.auto_ttl_delta = 3;
+
+        // Add ow-auto-isp to check English localization
+        let mut auto_isp = default_strategies().into_iter().next().unwrap();
+        auto_isp.id = "ow-auto-isp".to_string();
+        auto_isp.builtin = false;
+        auto_isp.auto_generated = true;
+        cfg.strategies.insert(0, auto_isp);
+
+        ensure_builtin_defaults(&mut cfg);
+
+        let hybrid_after = cfg
+            .strategies
+            .iter()
+            .find(|s| s.id == "ow-fakedsplit-ts")
+            .unwrap();
+        assert_eq!(hybrid_after.route_overrides.len(), 2);
+        assert_eq!(hybrid_after.route_overrides[0].service_key, "youtube");
+        assert_eq!(hybrid_after.route_overrides[0].strategy_id, "ow-disorder2");
+        assert_eq!(
+            hybrid_after.route_overrides[0].strategy_name,
+            "OpenWay Обратное перекрытие"
+        );
+        assert_eq!(hybrid_after.route_overrides[1].service_key, "spotify");
+        assert_eq!(
+            hybrid_after.route_overrides[1].strategy_id,
+            "ow-fakedsplit-tcp"
+        );
+        assert_eq!(
+            hybrid_after.route_overrides[1].strategy_name,
+            "OpenWay Стабильный TCP"
+        );
+
+        let autottl_after = cfg
+            .strategies
+            .iter()
+            .find(|s| s.id == "ow-autottl")
+            .unwrap();
+        assert_eq!(autottl_after.tspu_hop_ttl, Some(4));
+        assert_eq!(autottl_after.fake_ttl, 4);
+        assert_eq!(autottl_after.auto_ttl_delta, 3);
+
+        let auto_after = cfg
+            .strategies
+            .iter()
+            .find(|s| s.id == "ow-auto-isp")
+            .unwrap();
+        assert_eq!(auto_after.name, "Auto-profile (my ISP)");
+
+        // Profile backup roundtrip preserves built-in route_overrides
+        let backup = build_profile_backup(&cfg);
+        let json = serde_json::to_string(&backup).expect("serialize backup");
+        let parsed = parse_profile_backup_json(&json).expect("parse backup");
+        let hybrid_restored = parsed
+            .config
+            .strategies
+            .iter()
+            .find(|s| s.id == "ow-fakedsplit-ts")
+            .unwrap();
+        assert_eq!(hybrid_restored.route_overrides.len(), 2);
+        assert_eq!(hybrid_restored.route_overrides[0].strategy_id, "ow-disorder2");
+        assert_eq!(
+            hybrid_restored.route_overrides[1].strategy_id,
+            "ow-fakedsplit-tcp"
+        );
+    }
+
+    #[test]
+    fn service_results_preservation_and_backward_compat_deserialization() {
+        // Backward-compat: legacy strategy JSON without `service_results` deserializes cleanly
+        let mut legacy_strat = default_strategies().into_iter().next().unwrap();
+        let mut strat_val = serde_json::to_value(&legacy_strat).expect("to_value");
+        strat_val.as_object_mut().unwrap().remove("service_results");
+        let decoded: StrategyProfile =
+            serde_json::from_value(strat_val).expect("deserialize without service_results");
+        assert!(decoded.service_results.is_empty());
+
+        // Preservation & sanitization in ensure_builtin_defaults + profile backup roundtrip
+        let mut cfg = AppConfig {
+            first_run_tuned: true,
+            ..Default::default()
+        };
+        let d2 = cfg
+            .strategies
+            .iter_mut()
+            .find(|s| s.id == "ow-disorder2")
+            .unwrap();
+        d2.service_results.insert(
+            "youtube".to_string(),
+            ServiceStrategyCheck {
+                reachable: true,
+                latency_ms: Some(24),
+            },
+        );
+        d2.service_results.insert(
+            "spotify".to_string(),
+            ServiceStrategyCheck {
+                reachable: false,
+                latency_ms: None,
+            },
+        );
+        d2.service_results.insert(
+            "invalid-key".to_string(),
+            ServiceStrategyCheck {
+                reachable: true,
+                latency_ms: Some(10),
+            },
+        );
+
+        legacy_strat.id = "ow-auto-isp".to_string();
+        legacy_strat.builtin = false;
+        legacy_strat.auto_generated = true;
+        legacy_strat.service_results.insert(
+            "discord".to_string(),
+            ServiceStrategyCheck {
+                reachable: true,
+                latency_ms: Some(33),
+            },
+        );
+        legacy_strat.service_results.insert(
+            "bogus".to_string(),
+            ServiceStrategyCheck {
+                reachable: true,
+                latency_ms: None,
+            },
+        );
+        cfg.strategies.insert(0, legacy_strat);
+
+        ensure_builtin_defaults(&mut cfg);
+
+        let d2_after = cfg
+            .strategies
+            .iter()
+            .find(|s| s.id == "ow-disorder2")
+            .unwrap();
+        assert_eq!(d2_after.service_results.len(), 2);
+        assert_eq!(
+            d2_after.service_results.get("youtube"),
+            Some(&ServiceStrategyCheck {
+                reachable: true,
+                latency_ms: Some(24),
+            })
+        );
+        assert_eq!(
+            d2_after.service_results.get("spotify"),
+            Some(&ServiceStrategyCheck {
+                reachable: false,
+                latency_ms: None,
+            })
+        );
+        assert!(!d2_after.service_results.contains_key("invalid-key"));
+
+        let auto_after = cfg
+            .strategies
+            .iter()
+            .find(|s| s.id == "ow-auto-isp")
+            .unwrap();
+        assert_eq!(auto_after.service_results.len(), 1);
+        assert!(auto_after.service_results.contains_key("discord"));
+
+        let backup = build_profile_backup(&cfg);
+        let json = serde_json::to_string(&backup).expect("serialize backup");
+        let parsed = parse_profile_backup_json(&json).expect("parse backup");
+        let d2_restored = parsed
+            .config
+            .strategies
+            .iter()
+            .find(|s| s.id == "ow-disorder2")
+            .unwrap();
+        assert_eq!(d2_restored.service_results.len(), 2);
+        assert_eq!(
+            d2_restored.service_results.get("youtube").and_then(|c| c.latency_ms),
+            Some(24)
+        );
+    }
+
+    #[test]
+    fn sanitize_user_settings_clamps_and_normalizes_invalid_inputs() {
+        let mut cfg = AppConfig {
+            tg_proxy_port: 80,
+            game_filter_ports: "invalid-ports!!".to_string(),
+            doh_provider: "bogus-doh".to_string(),
+            auto_sync_sources: "hourly".to_string(),
+            close_action: CloseAction::Quit,
+            start_minimized: true,
+            start_in_tray_mode: None,
+            ..Default::default()
+        };
+
+        sanitize_user_settings(&mut cfg);
+
+        assert_eq!(cfg.tg_proxy_port, 1080);
+        assert_eq!(cfg.game_filter_ports, "1024-65535");
+        assert_eq!(cfg.doh_provider, "auto");
+        assert_eq!(cfg.auto_sync_sources, "manual");
+        assert_eq!(cfg.start_in_tray_mode, Some(StartInTrayMode::Always));
+        assert!(!cfg.start_minimized);
+
+        // Valid custom port range, high port, and explicit tray mode are preserved
+        cfg.tg_proxy_port = 10808;
+        cfg.game_filter_ports = " 3074, 27000-27050 ".to_string();
+        cfg.doh_provider = "cloudflare".to_string();
+        cfg.close_action = CloseAction::MinimizeToTray;
+        cfg.start_in_tray_mode = Some(StartInTrayMode::Always);
+
+        sanitize_user_settings(&mut cfg);
+
+        assert_eq!(cfg.tg_proxy_port, 10808);
+        assert_eq!(cfg.game_filter_ports, "3074, 27000-27050");
+        assert_eq!(cfg.doh_provider, "cloudflare");
+        assert_eq!(cfg.start_in_tray_mode, Some(StartInTrayMode::Always));
+        assert!(cfg.start_minimized);
+    }
+
+    #[test]
+    fn legacy_start_minimized_migrates_to_start_in_tray_mode() {
+        let mut legacy_true: AppConfig =
+            serde_json::from_str(r#"{"start_minimized": true}"#).unwrap();
+        assert_eq!(legacy_true.start_in_tray_mode, None);
+        sanitize_user_settings(&mut legacy_true);
+        assert_eq!(legacy_true.resolved_start_in_tray_mode(), StartInTrayMode::Always);
+        assert!(legacy_true.start_minimized);
+
+        let mut legacy_false: AppConfig =
+            serde_json::from_str(r#"{"start_minimized": false}"#).unwrap();
+        assert_eq!(legacy_false.start_in_tray_mode, None);
+        sanitize_user_settings(&mut legacy_false);
+        assert_eq!(legacy_false.resolved_start_in_tray_mode(), StartInTrayMode::Autostart);
+        assert!(!legacy_false.start_minimized);
+
+        let mut explicit_never: AppConfig =
+            serde_json::from_str(r#"{"start_minimized": true, "start_in_tray_mode": "never"}"#)
+                .unwrap();
+        sanitize_user_settings(&mut explicit_never);
+        assert_eq!(explicit_never.resolved_start_in_tray_mode(), StartInTrayMode::Never);
+        assert!(!explicit_never.start_minimized);
     }
 }

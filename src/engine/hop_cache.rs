@@ -33,8 +33,19 @@ impl SubnetKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopLookup {
+    /// No SYN-ACK has been observed yet for this IP or subnet.
+    Miss,
+    /// SYN-ACK yielded an unambiguous hop count (>= 1).
+    Known(u8),
+    /// SYN-ACK was observed for this IP, but its TTL was ambiguous/dead-zone.
+    ObservedAmbiguous,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct HopEntry {
+    /// 0 means SYN-ACK was observed with an ambiguous/dead-zone TTL.
     hops: u8,
     raw_ttl: u8,
     updated_at: Instant,
@@ -97,6 +108,29 @@ impl HopCache {
 
     fn record_observed_ttl_at(&mut self, ip: IpAddr, observed_ttl: u8, now: Instant) {
         let Some(hops) = observed_ttl_to_hops(observed_ttl) else {
+            // Remember that SYN-ACK was already processed for this IP with an ambiguous TTL
+            // so cold-cache AutoTtl callers do not wait redundantly, without overwriting a
+            // previously known valid hop entry or polluting subnet-level hop data.
+            if let Some(existing) = self.by_ip.get(&ip) {
+                if existing.hops > 0 && now.duration_since(existing.updated_at) < HOP_CACHE_TTL {
+                    return;
+                }
+            }
+            if self.by_ip.len() >= MAX_IP_ENTRIES {
+                self.by_ip
+                    .retain(|_, v| now.duration_since(v.updated_at) < HOP_CACHE_TTL);
+                if self.by_ip.len() >= MAX_IP_ENTRIES {
+                    self.by_ip.clear();
+                }
+            }
+            self.by_ip.insert(
+                ip,
+                HopEntry {
+                    hops: 0,
+                    raw_ttl: observed_ttl,
+                    updated_at: now,
+                },
+            );
             return;
         };
 
@@ -196,8 +230,8 @@ impl HopCache {
         }
     }
 
-    pub fn lookup_hops(&self, ip: IpAddr) -> Option<u8> {
-        self.lookup_hops_at(ip, Instant::now())
+    pub fn lookup_hops_state(&self, ip: IpAddr) -> HopLookup {
+        self.lookup_hops_state_at(ip, Instant::now())
     }
 
     pub fn lookup_mss(&self, ip: IpAddr) -> Option<u16> {
@@ -229,19 +263,31 @@ impl HopCache {
         Some(samples[samples.len() / 2])
     }
 
-    fn lookup_hops_at(&self, ip: IpAddr, now: Instant) -> Option<u8> {
+    fn lookup_hops_state_at(&self, ip: IpAddr, now: Instant) -> HopLookup {
         if let Some(entry) = self.by_ip.get(&ip) {
             if now.duration_since(entry.updated_at) < HOP_CACHE_TTL {
-                return Some(entry.hops);
+                return if entry.hops > 0 {
+                    HopLookup::Known(entry.hops)
+                } else {
+                    HopLookup::ObservedAmbiguous
+                };
             }
         }
         let subnet = SubnetKey::from_ip(ip);
         if let Some(entry) = self.by_subnet.get(&subnet) {
-            if now.duration_since(entry.updated_at) < HOP_CACHE_TTL {
-                return Some(entry.hops);
+            if entry.hops > 0 && now.duration_since(entry.updated_at) < HOP_CACHE_TTL {
+                return HopLookup::Known(entry.hops);
             }
         }
-        None
+        HopLookup::Miss
+    }
+
+    #[cfg(test)]
+    fn lookup_hops_at(&self, ip: IpAddr, now: Instant) -> Option<u8> {
+        match self.lookup_hops_state_at(ip, now) {
+            HopLookup::Known(h) => Some(h),
+            HopLookup::Miss | HopLookup::ObservedAmbiguous => None,
+        }
     }
 
     fn lookup_mss_at(&self, ip: IpAddr, now: Instant) -> Option<u16> {
@@ -323,8 +369,22 @@ mod tests {
         let t0 = Instant::now();
         let ip1 = IpAddr::V4(Ipv4Addr::new(142, 250, 74, 14));
         let ip2 = IpAddr::V4(Ipv4Addr::new(142, 250, 74, 206));
-        cache.record_observed_ttl_at(ip1, 80, t0); // dead zone ignored
+        assert_eq!(cache.lookup_hops_state_at(ip1, t0), HopLookup::Miss);
+        cache.record_observed_ttl_at(ip1, 80, t0); // dead zone recorded as ambiguous, no hop count
         assert_eq!(cache.lookup_hops_at(ip1, t0), None);
+        assert_eq!(
+            cache.lookup_hops_state_at(ip1, t0),
+            HopLookup::ObservedAmbiguous
+        );
+        // Must not pollute subnet for other IPs
+        assert_eq!(cache.lookup_hops_state_at(ip2, t0), HopLookup::Miss);
+
+        // Recording a valid TTL later upgrades ip1 to Known, and a subsequent dead-zone TTL
+        // does not overwrite the known hop entry.
+        cache.record_observed_ttl_at(ip1, 63, t0);
+        assert_eq!(cache.lookup_hops_state_at(ip1, t0), HopLookup::Known(1));
+        cache.record_observed_ttl_at(ip1, 80, t0);
+        assert_eq!(cache.lookup_hops_state_at(ip1, t0), HopLookup::Known(1));
 
         cache.record_observed_mss_at(ip1, 1460, t0);
         assert_eq!(cache.lookup_mss_at(ip1, t0), Some(1460));

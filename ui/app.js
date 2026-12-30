@@ -16,6 +16,27 @@
     driverInstalling: false,
     driverInstallError: null,
     serviceProbes: new Map(),
+    serviceProbesMeta: null,
+    serviceTune: {
+      active: false,
+      cancelling: false,
+      serviceKey: null,
+      probeId: null,
+      phase: null,
+      strategyId: null,
+      strategyName: '',
+      index: 0,
+      total: 0,
+    },
+    dismissedServiceHints: new Set(),
+    lastFailedTuneServiceKey: null,
+    routePopover: {
+      open: false,
+      serviceKey: null,
+      probeId: null,
+      strategyId: null,
+      anchorEl: null,
+    },
     diagnostics: null,
     hostsStatus: null,
     hostsResetting: false,
@@ -45,12 +66,19 @@
     probingServices: false,
     wasBypassRunning: false,
     recentDomains: [],
+    recentFrozen: [],
+    recentPaused: false,
+    recentSearch: '',
+    recentFilter: 'all',
     logs: [],
     lastProbesSig: null,
     lastDiagChecksSig: null,
     lastRecentSig: null,
     lastLogsSig: null,
     diagBusy: false,
+    diagRefreshQueued: false,
+    tgPortSaveTimer: null,
+    tgPortFlushFn: null,
     activeTab: 'home',
     listView: 'include',
     listSearch: '',
@@ -124,7 +152,8 @@
     deletingUserGroupId: null,
     activeContextTriggerBtn: null,
     hubInstalled: false,
-    appVersion: '1.0.5',
+    appVersion: '1.0.6',
+    telemetryPolling: false,
     settingsTab: 'appearance',
     pendingConfirmAction: null,
     updateInfo: null,
@@ -1166,10 +1195,45 @@
     }
   }
 
+  function closeServiceRoutePopover({ restoreFocus = false } = {}) {
+    const prevAnchor = state.routePopover?.anchorEl || null;
+    const pop = document.getElementById('service-route-popover');
+    if (pop) {
+      pop.classList.add('hidden');
+      pop.setAttribute('aria-hidden', 'true');
+      pop.innerHTML = '';
+    }
+    const richTip = document.getElementById('rich-tooltip');
+    if (richTip) {
+      richTip.classList.remove('visible');
+      richTip.classList.add('hidden');
+      richTip.setAttribute('aria-hidden', 'true');
+    }
+    if (prevAnchor) {
+      prevAnchor.classList.remove('is-popover-open');
+      if (prevAnchor.hasAttribute('aria-expanded')) {
+        prevAnchor.setAttribute('aria-expanded', 'false');
+      }
+    }
+    state.routePopover = {
+      open: false,
+      serviceKey: null,
+      probeId: null,
+      strategyId: null,
+      anchorEl: null,
+    };
+    if (restoreFocus && prevAnchor && document.contains(prevAnchor) && typeof prevAnchor.focus === 'function') {
+      try {
+        prevAnchor.focus();
+      } catch (_) {}
+    }
+  }
+
   function positionAndShowContextMenu(x, y, alignRight = false, triggerBtn = null) {
     const menu = document.getElementById('app-context-menu');
     if (!menu) return;
     closeAllDropdowns();
+    closeServiceRoutePopover();
     if (triggerBtn) {
       triggerBtn.classList.add('active');
       state.activeContextTriggerBtn = triggerBtn;
@@ -2181,6 +2245,55 @@
     });
   }
 
+  function isIpLiteral(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return false;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(s)) {
+      return s.split('.').every((part) => Number(part) >= 0 && Number(part) <= 255);
+    }
+    return s.includes(':') && /^[0-9a-fA-F:.\[\]]+$/.test(s);
+  }
+
+  function validatePortRangeString(raw) {
+    const cleaned = String(raw || '').trim();
+    if (!cleaned) return { ok: true, normalized: '1024-65535' };
+    const parts = cleaned.split(',').map((p) => p.trim()).filter(Boolean);
+    if (parts.length === 0) return { ok: false };
+    const out = [];
+    for (const part of parts) {
+      if (part.includes('-')) {
+        const segs = part.split('-');
+        if (segs.length !== 2) return { ok: false };
+        if (!/^\d+$/.test(segs[0].trim()) || !/^\d+$/.test(segs[1].trim())) return { ok: false };
+        const a = Number(segs[0].trim());
+        const b = Number(segs[1].trim());
+        if (!Number.isInteger(a) || !Number.isInteger(b) || a < 1 || b > 65535 || a > b) {
+          return { ok: false };
+        }
+        out.push(a === b ? String(a) : `${a}-${b}`);
+      } else {
+        if (!/^\d+$/.test(part)) return { ok: false };
+        const p = Number(part);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) return { ok: false };
+        out.push(String(p));
+      }
+    }
+    return { ok: true, normalized: out.join(',') };
+  }
+
+  function getRecentCategoryMeta(item) {
+    const cat = classifyRecentDomain(item);
+    if (cat === 'rst') return { cat, badgeClass: 'badge-danger', badgeText: t('diagnostics.badgeRst') };
+    if (cat === 'adblock') return { cat, badgeClass: 'badge-warn', badgeText: t('diagnostics.badgeAdblock') };
+    if (cat === 'quic') return { cat, badgeClass: 'badge-info', badgeText: t('diagnostics.badgeQuicDrop') };
+    if (cat === 'dns') return { cat, badgeClass: 'badge-info', badgeText: t('diagnostics.badgeDns') };
+    return {
+      cat,
+      badgeClass: item?.desynced ? 'badge-success' : '',
+      badgeText: item?.desynced ? t('diagnostics.badgeBypassed') : t('diagnostics.badgeDirect'),
+    };
+  }
+
   function showRecentDomainContextMenu(entry, x, y, alignRight = false, triggerBtn = null) {
     const menu = document.getElementById('app-context-menu');
     if (!menu || !entry) return;
@@ -2195,9 +2308,10 @@
     }
     hideContextMenu();
 
-    const statusBadge = entry.desynced ? t('diagnostics.badgeBypassed') : t('diagnostics.badgeDirect');
-    const inInclude = isDomainCoveredInKind(entry.domain, 'include');
-    const inExclude = isDomainCoveredInKind(entry.domain, 'exclude');
+    const { badgeText: statusBadge } = getRecentCategoryMeta(entry);
+    const bareIp = isIpLiteral(entry.domain);
+    const inInclude = bareIp || isDomainCoveredInKind(entry.domain, 'include');
+    const inExclude = bareIp || isDomainCoveredInKind(entry.domain, 'exclude');
 
     let actionsHtml = '';
     if (!inInclude) {
@@ -2314,7 +2428,8 @@
       const recentRow = e.target.closest('.recent-domain-row[data-recent-domain]');
       if (recentRow) {
         const domain = recentRow.dataset.recentDomain;
-        const entry = state.recentDomains.find((r) => r.domain === domain);
+        const key = recentRow.dataset.recentKey || '';
+        const entry = findRecentEntryByKey(key, domain);
         if (entry) {
           showRecentDomainContextMenu(entry, e.clientX, e.clientY, false, null);
           return;
@@ -2390,6 +2505,17 @@
     });
 
     document.addEventListener('pointerdown', (e) => {
+      const pop = document.getElementById('service-route-popover');
+      if (pop && !pop.classList.contains('hidden')) {
+        if (
+          !e.target.closest('#service-route-popover') &&
+          !e.target.closest('.service-chip.is-interactive') &&
+          !e.target.closest('[data-route-pill-pick]') &&
+          !e.target.closest('[data-service-issue-pick]')
+        ) {
+          closeServiceRoutePopover();
+        }
+      }
       const menu = document.getElementById('app-context-menu');
       if (!menu || menu.classList.contains('hidden')) return;
       if (e.button === 2) return;
@@ -2404,8 +2530,14 @@
       }
     });
 
-    window.addEventListener('resize', hideContextMenu);
-    document.getElementById('app-content')?.addEventListener('scroll', hideContextMenu, { passive: true });
+    window.addEventListener('resize', () => {
+      hideContextMenu();
+      closeServiceRoutePopover();
+    });
+    document.getElementById('app-content')?.addEventListener('scroll', () => {
+      hideContextMenu();
+      closeServiceRoutePopover();
+    }, { passive: true });
     document.getElementById('diag-recent-domains')?.addEventListener('scroll', hideContextMenu, { passive: true });
   }
 
@@ -2624,7 +2756,20 @@
       true
     );
 
+    document.addEventListener(
+      'pointerdown',
+      () => {
+        document.documentElement.classList.remove('kb-nav');
+      },
+      true
+    );
+
     document.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        document.documentElement.classList.add('kb-nav');
+      } else if (e.key === 'Escape') {
+        document.documentElement.classList.remove('kb-nav');
+      }
       if (e.key === 'F1' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
         e.preventDefault();
         toggleHelpModal();
@@ -2665,18 +2810,37 @@
             searchInput.focus();
             searchInput.select();
           }
+        } else if (state.activeTab === 'diagnostics' && !hasOpenModal()) {
+          const searchInput = document.getElementById('input-recent-search');
+          if (searchInput) {
+            searchInput.focus();
+            searchInput.select();
+          }
         }
         return;
       }
 
       if (e.key === 'Escape') {
+        const popEl = document.getElementById('service-route-popover');
+        if (state.routePopover?.open || (popEl && !popEl.classList.contains('hidden'))) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeServiceRoutePopover({ restoreFocus: false });
+          if (document.activeElement && typeof document.activeElement.blur === 'function') {
+            document.activeElement.blur();
+          }
+          return;
+        }
         const ctxMenu = document.getElementById('app-context-menu');
         if (ctxMenu && !ctxMenu.classList.contains('hidden')) {
           hideContextMenu();
           return;
         }
         if (state.openDropdownId) {
-          closeAllDropdowns({ restoreFocus: true });
+          closeAllDropdowns({ restoreFocus: false });
+          if (document.activeElement && typeof document.activeElement.blur === 'function') {
+            document.activeElement.blur();
+          }
           return;
         }
         if (isModalVisible('modal-welcome')) {
@@ -2752,6 +2916,19 @@
           renderHostsTab();
           return;
         }
+        const recentSearchInput = document.getElementById('input-recent-search');
+        if (
+          state.activeTab === 'diagnostics' &&
+          recentSearchInput &&
+          (document.activeElement === recentSearchInput || recentSearchInput.value.length > 0)
+        ) {
+          recentSearchInput.value = '';
+          state.recentSearch = '';
+          updateRecentSearchClearVisibility();
+          recentSearchInput.blur();
+          renderRecentActivity(true);
+          return;
+        }
       }
     });
   }
@@ -2784,6 +2961,7 @@
     }
     closeAllDropdowns();
     hideContextMenu();
+    closeServiceRoutePopover();
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (prevFocus && !el.contains(prevFocus)) {
       modalReturnFocus.set(id, prevFocus);
@@ -2803,6 +2981,13 @@
     if (el._closeTimer) {
       clearTimeout(el._closeTimer);
       el._closeTimer = null;
+    }
+    if (id === 'modal-settings' && state.tgPortSaveTimer && typeof state.tgPortFlushFn === 'function') {
+      clearTimeout(state.tgPortSaveTimer);
+      state.tgPortSaveTimer = null;
+      const fn = state.tgPortFlushFn;
+      state.tgPortFlushFn = null;
+      void fn();
     }
     closeAllDropdowns();
     if (document.activeElement && typeof document.activeElement.blur === 'function') {
@@ -2827,7 +3012,12 @@
         const helpList = document.getElementById('help-faq-list');
         if (helpList) helpList.innerHTML = '';
       }
-      if (returnTarget && returnTarget.isConnected && isModalElementFocusable(returnTarget)) {
+      if (
+        document.documentElement.classList.contains('kb-nav') &&
+        returnTarget &&
+        returnTarget.isConnected &&
+        isModalElementFocusable(returnTarget)
+      ) {
         const top = getTopOpenModal();
         if (!top || top.contains(returnTarget)) {
           returnTarget.focus({ preventScroll: true });
@@ -2955,6 +3145,7 @@
     if (!trigger || trigger.disabled) return;
 
     closeAllDropdowns();
+    closeServiceRoutePopover();
     dd.classList.add('open');
     state.openDropdownId = wrapperId;
 
@@ -3230,7 +3421,7 @@
   }
 
   function updateVersionBadges() {
-    const ver = state.appVersion || '1.0.5';
+    const ver = state.appVersion || '1.0.6';
     const tb = document.getElementById('titlebar-version-tag');
     const ab = document.getElementById('about-version-tag');
     if (tb) tb.textContent = `v${ver}`;
@@ -3629,10 +3820,15 @@
 
     const isActive = Boolean(snap.running && !state.benchmarkRunning);
     const warpActive = isWarpActiveOrConnecting();
-    const isBusy = Boolean(state.benchmarkRunning || driverBusy);
+    const isBusy = Boolean(state.benchmarkRunning || driverBusy || state.serviceTune.active);
 
     powerBtn.disabled =
-      !driverReady || driverBusy || state.benchmarkRunning || state.powerToggling || warpActive;
+      !driverReady ||
+      driverBusy ||
+      state.benchmarkRunning ||
+      state.serviceTune.active ||
+      state.powerToggling ||
+      warpActive;
     powerBtn.classList.toggle('is-active', isActive);
     powerBtn.classList.toggle('is-busy', isBusy);
     powerBtn.classList.toggle('is-toggling', Boolean(state.powerToggling));
@@ -3714,7 +3910,10 @@
     }
 
     const btnAutoPick = document.getElementById('btn-home-autopick');
-    if (btnAutoPick) btnAutoPick.disabled = !driverReady || driverBusy || state.benchmarkRunning || warpActive;
+    if (btnAutoPick) {
+      btnAutoPick.disabled =
+        !driverReady || driverBusy || state.benchmarkRunning || state.serviceTune.active || warpActive;
+    }
 
     const stratOpts = state.config.strategies.map((s) => ({
       value: s.id,
@@ -3731,15 +3930,22 @@
           showToast(t('home.retuneRequiredToast'), 'info');
           return;
         }
+        if (state.benchmarkRunning || state.testingStrategyId || state.serviceTune.active) return;
+        if (state.config.active_strategy_id === val) return;
+        closeServiceRoutePopover();
         state.config.active_strategy_id = val;
+        invalidateServiceProbes({ clearAll: true });
         await saveCurrentConfig();
         renderHomeTab();
         renderStrategiesTab();
+        if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+          setTimeout(() => runServiceProbes(), 220);
+        }
       }
     );
     const stratTrigger = document.querySelector('#dd-home-strategy .dropdown-trigger');
     if (stratTrigger) {
-      stratTrigger.disabled = retuneRequired || state.benchmarkRunning;
+      stratTrigger.disabled = retuneRequired || state.benchmarkRunning || state.serviceTune.active;
     }
 
     const activeStrat = state.config.strategies.find((s) => s.id === state.config.active_strategy_id);
@@ -4146,27 +4352,1064 @@
     }
   }
 
+  const ROUTE_OVERRIDE_SERVICES = {
+    'probe-youtube': {
+      serviceKey: 'youtube',
+      probeId: 'probe-youtube',
+      label: () => 'YouTube',
+      priority: 1,
+      supportsWsFallback: true,
+    },
+    'probe-discord': {
+      serviceKey: 'discord',
+      probeId: 'probe-discord',
+      label: () => 'Discord',
+      priority: 2,
+      supportsWsFallback: false,
+    },
+    'probe-cloudflare': {
+      serviceKey: 'cloudflare',
+      probeId: 'probe-cloudflare',
+      label: () => 'Cloudflare',
+      priority: 3,
+      supportsWsFallback: false,
+    },
+    'probe-spotify': {
+      serviceKey: 'spotify',
+      probeId: 'probe-spotify',
+      label: () => 'Spotify',
+      priority: 4,
+      supportsWsFallback: false,
+    },
+  };
+
+  function getRouteServiceSpecByProbeId(probeId) {
+    return ROUTE_OVERRIDE_SERVICES[probeId] || null;
+  }
+
+  function getRouteServiceSpecByKey(serviceKey) {
+    if (!serviceKey) return null;
+    for (const spec of Object.values(ROUTE_OVERRIDE_SERVICES)) {
+      if (spec.serviceKey === serviceKey) return spec;
+    }
+    return null;
+  }
+
+  function getServiceDisplayLabel(serviceKey) {
+    const spec = getRouteServiceSpecByKey(serviceKey);
+    if (spec) return spec.label();
+    return serviceKey || '';
+  }
+
+  function getActiveStrategyObject() {
+    if (!state.config || !Array.isArray(state.config.strategies)) return null;
+    return (
+      state.config.strategies.find((s) => s.id === state.config.active_strategy_id) ||
+      state.config.strategies[0] ||
+      null
+    );
+  }
+
+  function getRouteOverrideForService(strat, serviceKey) {
+    if (!strat || !Array.isArray(strat.route_overrides) || !serviceKey) return null;
+    return strat.route_overrides.find((ov) => ov.service_key === serviceKey) || null;
+  }
+
+  function getStrategyOverridesSignature(strat) {
+    if (!strat || !Array.isArray(strat.route_overrides) || strat.route_overrides.length === 0) {
+      return '';
+    }
+    return strat.route_overrides
+      .map((ov) => `${ov.service_key}:${ov.strategy_id}`)
+      .sort()
+      .join(',');
+  }
+
+  function getEffectiveOverrideIdForProbe(strat, probeId) {
+    const spec = getRouteServiceSpecByProbeId(probeId);
+    if (!spec) return null;
+    const ov = getRouteOverrideForService(strat, spec.serviceKey);
+    return ov ? ov.strategy_id || null : null;
+  }
+
+  function getCurrentProbeContext() {
+    const strat = getActiveStrategyObject();
+    return {
+      strategyId: strat?.id || state.config?.active_strategy_id || null,
+      bypassRunning: Boolean(state.snapshot?.running),
+      overrideSig: getStrategyOverridesSignature(strat),
+      strat,
+    };
+  }
+
+  function invalidateServiceProbes({ clearAll = false, probeId = null } = {}) {
+    if (probeId) {
+      state.serviceProbes.delete(probeId);
+    } else if (clearAll) {
+      state.serviceProbes.clear();
+      state.serviceProbesMeta = null;
+      state.lastFailedTuneServiceKey = null;
+    } else {
+      state.serviceProbesMeta = null;
+      state.serviceProbes.forEach((entry) => {
+        if (entry && typeof entry === 'object') {
+          delete entry._strategyId;
+          delete entry._bypassRunning;
+          delete entry._serviceOverrideId;
+        }
+      });
+    }
+    state.lastProbesSig = null;
+  }
+
+  function stampServiceProbesFresh(probeId = null) {
+    const ctx = getCurrentProbeContext();
+    const metaSnap = {
+      strategyId: ctx.strategyId,
+      bypassRunning: ctx.bypassRunning,
+      overrideSig: ctx.overrideSig,
+    };
+    if (!probeId) {
+      state.serviceProbesMeta = metaSnap;
+      state.serviceProbes.forEach((entry, id) => {
+        if (entry && typeof entry === 'object') {
+          entry._strategyId = ctx.strategyId;
+          entry._bypassRunning = ctx.bypassRunning;
+          entry._serviceOverrideId = getEffectiveOverrideIdForProbe(ctx.strat, entry.id || id);
+        }
+      });
+    } else {
+      const entry = state.serviceProbes.get(probeId);
+      if (entry && typeof entry === 'object') {
+        entry._strategyId = ctx.strategyId;
+        entry._bypassRunning = ctx.bypassRunning;
+        entry._serviceOverrideId = getEffectiveOverrideIdForProbe(ctx.strat, entry.id || probeId);
+      }
+      if (!state.serviceProbesMeta) {
+        state.serviceProbesMeta = metaSnap;
+      } else {
+        state.serviceProbesMeta = {
+          ...state.serviceProbesMeta,
+          strategyId: ctx.strategyId,
+          bypassRunning: ctx.bypassRunning,
+          overrideSig: ctx.overrideSig,
+        };
+      }
+    }
+  }
+
+  function isProbeResultFresh(res) {
+    if (!res) return false;
+    const ctx = getCurrentProbeContext();
+    const currentServiceOverrideId = getEffectiveOverrideIdForProbe(ctx.strat, res.id);
+    if (res._strategyId !== undefined) {
+      return (
+        res._strategyId === ctx.strategyId &&
+        res._bypassRunning === ctx.bypassRunning &&
+        (res._serviceOverrideId ?? null) === currentServiceOverrideId
+      );
+    }
+    if (!state.serviceProbesMeta) return false;
+    return (
+      state.serviceProbesMeta.strategyId === ctx.strategyId &&
+      state.serviceProbesMeta.bypassRunning === ctx.bypassRunning &&
+      state.serviceProbesMeta.overrideSig === ctx.overrideSig
+    );
+  }
+
+  function hasHigherPriorityHomeBannerVisible() {
+    const ids = ['banner-admin', 'banner-driver-error', 'banner-retune-required'];
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (el && !el.classList.contains('hidden')) return true;
+    }
+    if (
+      state.vpnStatus?.active &&
+      !state.vpnBannerDismissed &&
+      state.vpnStatus?.has_dpi_conflict &&
+      (state.vpnStatus?.detected_dpi_tools?.length || 0) > 0
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function recordServiceResultOnStrategy(strategyId, serviceKey, check) {
+    if (!state.config || !Array.isArray(state.config.strategies) || !strategyId || !serviceKey || !check) {
+      return;
+    }
+    const strat = state.config.strategies.find((s) => s.id === strategyId);
+    if (!strat) return;
+    if (!strat.service_results || typeof strat.service_results !== 'object') {
+      strat.service_results = {};
+    }
+    strat.service_results[serviceKey] = {
+      reachable: Boolean(check.reachable),
+      latency_ms: check.latency_ms ?? null,
+    };
+  }
+
+  function recordProbesOnActiveStrategy(probes) {
+    if (!state.config || !Array.isArray(probes)) return;
+    const activeStrat = getActiveStrategyObject();
+    if (!activeStrat) return;
+    probes.forEach((p) => {
+      if (!p) return;
+      const spec = getRouteServiceSpecByProbeId(p.id);
+      if (!spec) return;
+      const ov = getRouteOverrideForService(activeStrat, spec.serviceKey);
+      const effectiveStratId = ov ? ov.strategy_id : activeStrat.id;
+      recordServiceResultOnStrategy(effectiveStratId, spec.serviceKey, {
+        reachable: p.reachable,
+        latency_ms: p.latency_ms ?? null,
+      });
+    });
+  }
+
+  function resolveServiceStatusForStrategy(candStrat, serviceKey, { activeStrat, currentOv, liveRes, isLiveFresh }) {
+    if (!candStrat || !serviceKey) return null;
+    if (liveRes && isLiveFresh && activeStrat) {
+      const effectiveStratId = currentOv ? currentOv.strategy_id : activeStrat.id;
+      if (effectiveStratId === candStrat.id) {
+        return {
+          reachable: Boolean(liveRes.reachable),
+          latency_ms: liveRes.latency_ms ?? null,
+        };
+      }
+    }
+    const saved = candStrat.service_results?.[serviceKey];
+    if (saved && typeof saved.reachable === 'boolean') {
+      return {
+        reachable: saved.reachable,
+        latency_ms: saved.latency_ms ?? null,
+      };
+    }
+    return null;
+  }
+
+  function formatRoutePopoverOptionMeta(check) {
+    if (!check) {
+      return {
+        text: t('home.routePopoverOptUntested'),
+        cls: 'is-untested',
+      };
+    }
+    if (check.reachable) {
+      return {
+        text:
+          check.latency_ms !== null && check.latency_ms !== undefined
+            ? t('home.routePopoverOptOk', { ms: check.latency_ms })
+            : t('home.routePopoverOptOkNoMs'),
+        cls: 'is-good',
+      };
+    }
+    return {
+      text: t('home.routePopoverOptFail'),
+      cls: 'is-fail',
+    };
+  }
+
   function renderProbeRetuneHint() {
     const hint = document.getElementById('probe-retune-hint');
-    if (!hint || !state.config) return;
+    if (!hint || !state.config) return false;
     syncBenchmarkBaseline(state.config, false);
     const currentKey = getEffectiveBenchmarkKey(state.config);
     const shouldShow =
       !needsMandatoryRetune() &&
       state.benchmarkBaselineKey !== null &&
       currentKey !== state.benchmarkBaselineKey &&
-      !state.benchmarkRunning;
+      !state.benchmarkRunning &&
+      !state.serviceTune.active;
     hint.classList.toggle('hidden', !shouldShow);
     const btn = document.getElementById('btn-probe-retune');
     if (btn) {
       const driverReady = Boolean(state.driverStatus?.installed);
       const driverBusy = Boolean(state.driverInstalling);
-      btn.disabled = !driverReady || driverBusy || state.benchmarkRunning || isWarpActiveOrConnecting();
+      btn.disabled =
+        !driverReady ||
+        driverBusy ||
+        state.benchmarkRunning ||
+        state.serviceTune.active ||
+        isWarpActiveOrConnecting();
     }
+    return shouldShow;
+  }
+
+  function evaluateServiceIssueHintState() {
+    if (!state.config) return null;
+
+    if (state.serviceTune.active) {
+      return { mode: 'tuning' };
+    }
+
+    if (
+      !state.snapshot?.running ||
+      isWarpActiveOrConnecting() ||
+      state.benchmarkRunning ||
+      Boolean(state.testingStrategyId) ||
+      Boolean(state.driverInstalling) ||
+      !state.driverStatus?.installed ||
+      needsMandatoryRetune() ||
+      hasHigherPriorityHomeBannerVisible()
+    ) {
+      return null;
+    }
+
+    const activeStrat = getActiveStrategyObject();
+    if (!activeStrat) return null;
+
+    const enabledInListTargets = (state.config.probe_targets || []).filter(
+      (pt) => pt.enabled && isProbeTargetInLists(state.config, pt)
+    );
+
+    const anyReachableOther = enabledInListTargets.some((pt) => {
+      const res = state.serviceProbes.get(pt.id);
+      return Boolean(res && isProbeResultFresh(res) && res.reachable);
+    });
+
+    const failingSupported = [];
+    enabledInListTargets.forEach((pt) => {
+      const spec = getRouteServiceSpecByProbeId(pt.id);
+      if (!spec) return;
+      const res = state.serviceProbes.get(pt.id);
+      if (!res || !isProbeResultFresh(res) || res.reachable) return;
+      const isCdnErr = String(res.error || '').startsWith('cdn:');
+      const otherServiceOk = enabledInListTargets.some((other) => {
+        if (other.id === pt.id) return false;
+        const oRes = state.serviceProbes.get(other.id);
+        return Boolean(oRes && isProbeResultFresh(oRes) && oRes.reachable);
+      });
+      if (isCdnErr || otherServiceOk) {
+        failingSupported.push({ pt, spec, res, isCdnErr });
+      }
+    });
+
+    if (failingSupported.length === 0) return null;
+
+    failingSupported.sort((a, b) => a.spec.priority - b.spec.priority);
+
+    if (failingSupported.length >= 2) {
+      const multiKey = `${activeStrat.id}:multi:${failingSupported.map((x) => x.spec.serviceKey).join(',')}`;
+      if (state.dismissedServiceHints.has(multiKey)) return null;
+      return {
+        mode: 'multiple',
+        dismissKey: multiKey,
+        items: failingSupported,
+      };
+    }
+
+    const target = failingSupported[0];
+    const currentOv = getRouteOverrideForService(activeStrat, target.spec.serviceKey);
+    const dismissKey = `${activeStrat.id}:${target.spec.serviceKey}:${currentOv?.strategy_id || 'none'}`;
+    if (state.dismissedServiceHints.has(dismissKey)) return null;
+
+    const showYtWsFallback = Boolean(
+      target.spec.supportsWsFallback &&
+        !state.config.youtube_ws_enabled &&
+        (state.lastFailedTuneServiceKey === 'youtube' ||
+          String(target.res.error || '') === 'cdn:stream_stalled_16kb')
+    );
+
+    return {
+      mode: 'single',
+      dismissKey,
+      target,
+      activeStrat,
+      currentOv,
+      showYtWsFallback,
+      anyReachableOther,
+    };
+  }
+
+  function renderServiceIssueHint(retuneHintVisible = false) {
+    const el = document.getElementById('service-issue-hint');
+    if (!el || !state.config) return;
+
+    if (retuneHintVisible && !state.serviceTune.active) {
+      el.classList.add('hidden');
+      el.classList.remove('is-tuning');
+      return;
+    }
+
+    const info = evaluateServiceIssueHintState();
+    if (!info) {
+      el.classList.add('hidden');
+      el.classList.remove('is-tuning');
+      return;
+    }
+
+    el.classList.remove('hidden');
+
+    if (info.mode === 'tuning') {
+      const st = state.serviceTune;
+      const spec = getRouteServiceSpecByKey(st.serviceKey);
+      const svcLabel = spec ? spec.label() : getServiceDisplayLabel(st.serviceKey);
+      const iconMeta = getProbeIconMeta(st.probeId || spec?.probeId || 'probe-youtube');
+      const total = Math.max(0, Number(st.total) || 0);
+      const safeTotal = Math.max(1, total);
+      const index = Math.max(0, Math.min(safeTotal, Number(st.index) || 0));
+      let pct = 8;
+      let statusText = t('home.serviceTunePreparing', { service: svcLabel });
+      const stratLabel = getStrategyName(st.strategyId, st.strategyName);
+
+      if (st.phase === 'discovering') {
+        pct = 8;
+        statusText =
+          st.serviceKey === 'youtube'
+            ? t('home.serviceTuneDiscovering')
+            : t('home.serviceTunePreparing', { service: svcLabel });
+      } else if (st.phase === 'confirming' && stratLabel) {
+        pct = Math.min(94, Math.max(20, Math.round((index / safeTotal) * 90)));
+        statusText = t('home.serviceTuneConfirming', { service: svcLabel, name: stratLabel });
+      } else if (st.phase === 'applying') {
+        pct = 98;
+        statusText = t('home.serviceTuneApplying', { service: svcLabel });
+      } else if (st.phase === 'testing' && stratLabel && total > 0) {
+        pct = Math.min(90, Math.max(12, Math.round((index / safeTotal) * 88)));
+        statusText = t('home.serviceTuneTesting', {
+          service: svcLabel,
+          name: stratLabel,
+          index: Math.max(1, index),
+          total,
+        });
+      } else {
+        pct = 8;
+        statusText = t('home.serviceTunePreparing', { service: svcLabel });
+      }
+
+      el.classList.add('is-tuning');
+      el.innerHTML = `
+        <div class="service-issue-hint-row">
+          <div class="service-issue-left">
+            <span class="service-issue-icon service-brand-icon ${iconMeta.tone}" aria-hidden="true">${iconMeta.svg}</span>
+            <span>${escapeHtml(statusText)}</span>
+          </div>
+          <div class="service-issue-actions">
+            <button
+              type="button"
+              class="btn-secondary btn-xs"
+              data-service-tune-cancel="1"
+              ${st.cancelling ? 'disabled' : ''}
+            >${escapeHtml(st.cancelling ? t('home.serviceTuneCancelling') : t('home.serviceTuneCancel'))}</button>
+          </div>
+        </div>
+        <div class="service-issue-progress-track">
+          <div class="service-issue-progress-fill" style="width: ${pct}%;"></div>
+        </div>
+      `;
+      return;
+    }
+
+    el.classList.remove('is-tuning');
+
+    if (info.mode === 'multiple') {
+      const names = info.items.map((x) => x.spec.label()).join(', ');
+      el.innerHTML = `
+        <div class="service-issue-hint-row">
+          <div class="service-issue-left">
+            <span class="service-issue-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+            </span>
+            <span>${escapeHtml(t('home.serviceIssueMultiple', { services: names }))}</span>
+          </div>
+          <div class="service-issue-actions">
+            <button type="button" class="btn-primary btn-xs" data-service-issue-retune-all="1">${escapeHtml(t('home.serviceIssueRetuneAllBtn'))}</button>
+            <button
+              type="button"
+              class="service-issue-dismiss"
+              data-service-issue-dismiss="${escapeHtml(info.dismissKey)}"
+              data-tooltip="${escapeHtml(t('home.serviceIssueDismissTooltip'))}"
+              aria-label="${escapeHtml(t('home.serviceIssueDismissTooltip'))}"
+            >
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const { target, dismissKey, showYtWsFallback } = info;
+    const svcLabel = target.spec.label();
+    const iconMeta = getProbeIconMeta(target.pt.id);
+
+    if (showYtWsFallback) {
+      el.innerHTML = `
+        <div class="service-issue-hint-row">
+          <div class="service-issue-left">
+            <span class="service-issue-icon service-brand-icon ${iconMeta.tone}" aria-hidden="true">${iconMeta.svg}</span>
+            <span>${escapeHtml(t('home.serviceIssueYtWsHint'))}</span>
+          </div>
+          <div class="service-issue-actions">
+            <button type="button" class="btn-primary btn-xs" data-service-issue-yt-ws="1">${escapeHtml(t('home.serviceIssueYtWsBtn'))}</button>
+            <button type="button" class="btn-secondary btn-xs" data-service-issue-pick="${escapeHtml(target.spec.serviceKey)}">${escapeHtml(t('home.serviceIssuePickBtn'))}</button>
+            <button
+              type="button"
+              class="service-issue-dismiss"
+              data-service-issue-dismiss="${escapeHtml(dismissKey)}"
+              data-tooltip="${escapeHtml(t('home.serviceIssueDismissTooltip'))}"
+              aria-label="${escapeHtml(t('home.serviceIssueDismissTooltip'))}"
+            >
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const msgText =
+      target.spec.serviceKey === 'youtube' && target.isCdnErr
+        ? t('home.serviceIssueCdnYoutube')
+        : t('home.serviceIssueSingle', { service: svcLabel });
+
+    el.innerHTML = `
+      <div class="service-issue-hint-row">
+        <div class="service-issue-left">
+          <span class="service-issue-icon service-brand-icon ${iconMeta.tone}" aria-hidden="true">${iconMeta.svg}</span>
+          <span>${escapeHtml(msgText)}</span>
+        </div>
+        <div class="service-issue-actions">
+          <button type="button" class="btn-primary btn-xs" data-service-issue-tune="${escapeHtml(target.spec.serviceKey)}">${escapeHtml(t('home.serviceIssueTuneBtn', { service: svcLabel }))}</button>
+          <button type="button" class="btn-secondary btn-xs" data-service-issue-pick="${escapeHtml(target.spec.serviceKey)}">${escapeHtml(t('home.serviceIssuePickBtn'))}</button>
+          <button
+            type="button"
+            class="service-issue-dismiss"
+            data-service-issue-dismiss="${escapeHtml(dismissKey)}"
+            data-tooltip="${escapeHtml(t('home.serviceIssueDismissTooltip'))}"
+            aria-label="${escapeHtml(t('home.serviceIssueDismissTooltip'))}"
+          >
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  async function enableYoutubeWsAndRecheck() {
+    if (!state.config || state.serviceTune.active) return;
+    closeServiceRoutePopover();
+    state.config.youtube_ws_enabled = true;
+    const setYoutubeWs = document.getElementById('set-youtube-ws');
+    if (setYoutubeWs) setYoutubeWs.checked = true;
+    invalidateServiceProbes({ probeId: 'probe-youtube' });
+    await saveCurrentConfig();
+    showToast(t('toasts.youtubeWsEnabledRecheck'), 'info');
+    renderHomeTab();
+    if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+      await probeSingleService('probe-youtube');
+    }
+  }
+
+  async function applyServiceRouteOverride(strategyId, serviceKey, overrideStrategyId, options = {}) {
+    if (!invoke || !state.config || !serviceKey) return false;
+    if (state.benchmarkRunning || state.testingStrategyId || state.serviceTune.active) return false;
+
+    const targetStratId = strategyId || state.config.active_strategy_id;
+    const targetStrat = state.config.strategies.find((s) => s.id === targetStratId);
+    const prevOv = getRouteOverrideForService(targetStrat, serviceKey);
+    const prevOverrideId = prevOv ? prevOv.strategy_id : null;
+    const spec = getRouteServiceSpecByKey(serviceKey);
+    const svcLabel = getServiceDisplayLabel(serviceKey);
+
+    try {
+      const updatedCfg = await invoke('set_service_route_override_cmd', {
+        strategyId: targetStratId,
+        serviceKey,
+        overrideStrategyId: overrideStrategyId || null,
+      });
+      if (updatedCfg) {
+        state.config = updatedCfg;
+      }
+      if (state.lastFailedTuneServiceKey === serviceKey) {
+        state.lastFailedTuneServiceKey = null;
+      }
+      closeServiceRoutePopover();
+
+      const isActiveTarget = targetStratId === state.config.active_strategy_id;
+      if (isActiveTarget && spec) {
+        invalidateServiceProbes({ probeId: spec.probeId });
+      }
+      renderHomeTab();
+      renderStrategiesTab();
+
+      if (overrideStrategyId) {
+        const stratName = getStrategyName(
+          overrideStrategyId,
+          state.config.strategies.find((x) => x.id === overrideStrategyId)?.name || overrideStrategyId
+        );
+        if (!options.silent) {
+          showToast(t('toasts.serviceRouteSet', { service: svcLabel, strategy: stratName }), 'success');
+        }
+      } else if (!options.silent) {
+        if (options.allowUndo && prevOverrideId) {
+          showUndoToast({
+            message: t('toasts.serviceRouteCleared', { service: svcLabel }),
+            type: 'info',
+            originTab: state.activeTab,
+            onUndo: async () => {
+              await applyServiceRouteOverride(targetStratId, serviceKey, prevOverrideId, {
+                silent: true,
+              });
+              showToast(t('toasts.serviceRouteRestored', { service: svcLabel }), 'success');
+            },
+          });
+        } else {
+          showToast(t('toasts.serviceRouteCleared', { service: svcLabel }), 'info');
+        }
+      }
+
+      if (isActiveTarget && spec && state.snapshot?.running && !isWarpActiveOrConnecting()) {
+        await probeSingleService(spec.probeId);
+      }
+      return true;
+    } catch (err) {
+      showToast(formatUserError(err), 'error');
+      return false;
+    }
+  }
+
+  async function tuneServiceStrategy(serviceKey) {
+    if (!invoke || !state.config || !serviceKey) return;
+    if (
+      state.benchmarkRunning ||
+      state.testingStrategyId ||
+      state.serviceTune.active ||
+      state.driverInstalling
+    ) {
+      return;
+    }
+    if (!state.driverStatus?.installed) {
+      showToast(t('home.statusDriverMissing'), 'info');
+      return;
+    }
+    if (isWarpActiveOrConnecting()) {
+      showToast(t('home.warpBlocksBypassToast'), 'info');
+      return;
+    }
+
+    const spec = getRouteServiceSpecByKey(serviceKey);
+    if (!spec) return;
+    const svcLabel = spec.label();
+
+    closeServiceRoutePopover();
+    state.lastFailedTuneServiceKey = null;
+    state.serviceTune = {
+      active: true,
+      cancelling: false,
+      serviceKey,
+      probeId: spec.probeId,
+      phase: serviceKey === 'youtube' ? 'discovering' : 'testing',
+      strategyId: null,
+      strategyName: '',
+      index: 0,
+      total: 0,
+    };
+    if (state.activeTab !== 'home') {
+      void navigateToTab('home');
+    } else {
+      renderHomeTab();
+    }
+    renderStrategiesTab();
+
+    try {
+      const result = await invoke('tune_service_strategy_cmd', { serviceKey });
+      state.config = await invoke('get_config');
+      state.snapshot = await invoke('get_engine_snapshot');
+      state.wasBypassRunning = Boolean(state.snapshot?.running);
+
+      if (result?.tested_results && typeof result.tested_results === 'object') {
+        Object.entries(result.tested_results).forEach(([candId, check]) => {
+          recordServiceResultOnStrategy(candId, serviceKey, check);
+        });
+      }
+
+      if (result?.applied) {
+        state.lastFailedTuneServiceKey = null;
+        if (result.probe_result) {
+          state.serviceProbes.set(result.probe_result.id, result.probe_result);
+          stampServiceProbesFresh(result.probe_result.id);
+          if (result.override_strategy_id) {
+            recordServiceResultOnStrategy(result.override_strategy_id, serviceKey, {
+              reachable: result.probe_result.reachable,
+              latency_ms: result.probe_result.latency_ms ?? result.latency_ms ?? null,
+            });
+          }
+        } else {
+          invalidateServiceProbes({ probeId: spec.probeId });
+        }
+        const ovName = getStrategyName(result.override_strategy_id, result.override_strategy_name);
+        showToast(
+          t('toasts.serviceTuneApplied', { service: svcLabel, strategy: ovName }),
+          'success'
+        );
+      } else if (result?.cancelled) {
+        showToast(t('toasts.serviceTuneCancelled', { service: svcLabel }), 'info');
+      } else {
+        state.lastFailedTuneServiceKey = serviceKey;
+        if (result?.probe_result) {
+          state.serviceProbes.set(result.probe_result.id, result.probe_result);
+          stampServiceProbesFresh(result.probe_result.id);
+        }
+        showToast(t('toasts.serviceTuneNoneFound', { service: svcLabel }), 'info');
+      }
+
+      const shouldRecheck = Boolean(
+        result?.applied && !result?.probe_result && state.snapshot?.running && !isWarpActiveOrConnecting()
+      );
+      state.serviceTune = {
+        active: false,
+        cancelling: false,
+        serviceKey: null,
+        probeId: null,
+        phase: null,
+        strategyId: null,
+        strategyName: '',
+        index: 0,
+        total: 0,
+      };
+      state.lastProbesSig = null;
+      renderHomeTab();
+      renderStrategiesTab();
+      if (shouldRecheck) {
+        await probeSingleService(spec.probeId);
+      }
+    } catch (err) {
+      state.serviceTune = {
+        active: false,
+        cancelling: false,
+        serviceKey: null,
+        probeId: null,
+        phase: null,
+        strategyId: null,
+        strategyName: '',
+        index: 0,
+        total: 0,
+      };
+      state.lastProbesSig = null;
+      showToast(formatUserError(err), 'error');
+      renderHomeTab();
+      renderStrategiesTab();
+    }
+  }
+
+  async function cancelServiceTune() {
+    if (!invoke || !state.serviceTune.active || state.serviceTune.cancelling) return;
+    state.serviceTune.cancelling = true;
+    renderServiceIssueHint(false);
+    try {
+      await invoke('cancel_service_tune_cmd');
+    } catch (_) {}
+  }
+
+  function openServiceRoutePopover(serviceKey, anchorEl, targetStrategyId = null) {
+    const pop = document.getElementById('service-route-popover');
+    if (!pop || !state.config) return;
+    const spec = getRouteServiceSpecByKey(serviceKey);
+    if (!spec) return;
+
+    const stratId = targetStrategyId || state.config.active_strategy_id;
+    const strat = state.config.strategies.find((s) => s.id === stratId);
+    if (!strat) return;
+
+    if (
+      state.routePopover.open &&
+      state.routePopover.serviceKey === serviceKey &&
+      state.routePopover.strategyId === stratId &&
+      state.routePopover.anchorEl === anchorEl
+    ) {
+      closeServiceRoutePopover();
+      return;
+    }
+
+    closeAllDropdowns();
+    hideContextMenu();
+    closeServiceRoutePopover();
+
+    const svcLabel = spec.label();
+    const iconMeta = getProbeIconMeta(spec.probeId);
+    const pt = (state.config.probe_targets || []).find((p) => p.id === spec.probeId);
+    const inLists = pt ? isProbeTargetInLists(state.config, pt) : true;
+    const res = state.serviceProbes.get(spec.probeId);
+    const isFresh = isProbeResultFresh(res);
+    const currentOv = getRouteOverrideForService(strat, serviceKey);
+    const isActiveStrat = strat.id === state.config.active_strategy_id;
+
+    let statusCls = '';
+    let statusText = t('home.routePopoverStatusIdle');
+    if (!inLists) {
+      statusText = t('home.routePopoverStatusOffLists');
+    } else if (res && isFresh) {
+      if (res.reachable) {
+        statusCls = 'ok';
+        statusText =
+          res.latency_ms !== null && res.latency_ms !== undefined
+            ? t('home.routePopoverStatusOk', { ms: res.latency_ms })
+            : t('home.routePopoverStatusOkNoMs');
+      } else {
+        statusCls = 'fail';
+        const isCdnYt = serviceKey === 'youtube' && String(res.error || '').startsWith('cdn:');
+        statusText = isCdnYt
+          ? t('home.routePopoverStatusCdnYoutube')
+          : t('home.routePopoverStatusFail', { err: formatProbeError(res.error) });
+      }
+    }
+
+    const busy = Boolean(
+      state.benchmarkRunning ||
+        state.testingStrategyId ||
+        state.serviceTune.active ||
+        state.driverInstalling
+    );
+    const driverReady = Boolean(state.driverStatus?.installed);
+    const warpActive = isWarpActiveOrConnecting();
+    const canAutoTune =
+      isActiveStrat &&
+      driverReady &&
+      !busy &&
+      !warpActive &&
+      !needsMandatoryRetune() &&
+      inLists;
+
+    const builtinStrategies = (state.config.strategies || []).filter(
+      (s) => s.builtin && s.id !== strat.id
+    );
+
+    const resolvedCandidates = builtinStrategies.map((cand, origIdx) => {
+      const isCurrent = currentOv?.strategy_id === cand.id;
+      const check = resolveServiceStatusForStrategy(cand, serviceKey, {
+        activeStrat: isActiveStrat ? strat : null,
+        currentOv: isActiveStrat ? currentOv : null,
+        liveRes: res,
+        isLiveFresh: isFresh,
+      });
+      return { cand, origIdx, isCurrent, check };
+    });
+
+    resolvedCandidates.sort((a, b) => {
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      const rank = (c) => (c ? (c.reachable ? 0 : 2) : 1);
+      const ra = rank(a.check);
+      const rb = rank(b.check);
+      if (ra !== rb) return ra - rb;
+      if (ra === 0) {
+        const la = typeof a.check?.latency_ms === 'number' ? a.check.latency_ms : Number.MAX_SAFE_INTEGER;
+        const lb = typeof b.check?.latency_ms === 'number' ? b.check.latency_ms : Number.MAX_SAFE_INTEGER;
+        if (la !== lb) return la - lb;
+      }
+      return a.origIdx - b.origIdx;
+    });
+
+    const defaultCheck = resolveServiceStatusForStrategy(strat, serviceKey, {
+      activeStrat: isActiveStrat ? strat : null,
+      currentOv: isActiveStrat ? currentOv : null,
+      liveRes: res,
+      isLiveFresh: isFresh,
+    });
+    const defaultMeta = formatRoutePopoverOptionMeta(defaultCheck);
+
+    const checkSvg =
+      '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+
+    const optionsHtml = [
+      `
+        <button
+          type="button"
+          class="route-popover-option${!currentOv ? ' is-active' : ''}"
+          data-popover-set-override=""
+          ${busy ? 'disabled' : ''}
+        >
+          <span class="route-popover-opt-left">
+            <span class="route-popover-check" aria-hidden="true">${!currentOv ? checkSvg : ''}</span>
+            <span class="route-popover-opt-text">
+              <span class="route-popover-opt-name">${escapeHtml(t('home.routePopoverDefaultOption'))}</span>
+              <span class="route-popover-opt-sub">${escapeHtml(t('home.routePopoverDefaultSub', { strategy: getStrategyName(strat) }))}</span>
+            </span>
+          </span>
+          <span class="route-popover-opt-meta ${defaultMeta.cls}">${escapeHtml(defaultMeta.text)}</span>
+        </button>
+      `,
+      ...resolvedCandidates.map(({ cand, isCurrent, check }) => {
+        const meta = formatRoutePopoverOptionMeta(check);
+        return `
+          <button
+            type="button"
+            class="route-popover-option${isCurrent ? ' is-active' : ''}"
+            data-popover-set-override="${escapeHtml(cand.id)}"
+            ${busy ? 'disabled' : ''}
+          >
+            <span class="route-popover-opt-left">
+              <span class="route-popover-check" aria-hidden="true">${isCurrent ? checkSvg : ''}</span>
+              <span class="route-popover-opt-text">
+                <span class="route-popover-opt-name">${escapeHtml(getStrategyName(cand))}</span>
+              </span>
+            </span>
+            <span class="route-popover-opt-meta ${meta.cls}">${escapeHtml(meta.text)}</span>
+          </button>
+        `;
+      }),
+    ].join('');
+
+    const showYtWsRow = Boolean(
+      spec.supportsWsFallback &&
+        !state.config.youtube_ws_enabled &&
+        res &&
+        isFresh &&
+        !res.reachable
+    );
+
+    const ytWsHtml = showYtWsRow
+      ? `
+        <div class="route-popover-yt-ws">
+          <div class="route-popover-yt-ws-info">
+            <span class="route-popover-yt-ws-title">${escapeHtml(t('home.routePopoverYtWsTitle'))}</span>
+            <span class="route-popover-yt-ws-desc">${escapeHtml(t('home.routePopoverYtWsDesc'))}</span>
+          </div>
+          <button type="button" class="btn-secondary btn-xs" data-popover-yt-ws="1" ${busy ? 'disabled' : ''}>${escapeHtml(t('home.routePopoverYtWsBtn'))}</button>
+        </div>
+      `
+      : '';
+
+    const autoBtnHtml = isActiveStrat
+      ? `
+        <button
+          type="button"
+          class="btn-primary btn-sm route-popover-auto-btn"
+          data-popover-auto-tune="1"
+          ${canAutoTune ? '' : 'disabled'}
+        >
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+          <span>${escapeHtml(t('home.routePopoverAutoBtn'))}</span>
+        </button>
+      `
+      : '';
+
+    pop.innerHTML = `
+      <div class="route-popover-head">
+        <div class="route-popover-head-left">
+          <span class="service-brand-icon ${iconMeta.tone}" aria-hidden="true">${iconMeta.svg}</span>
+          <div class="route-popover-title-wrap">
+            <span class="route-popover-title">${escapeHtml(t('home.routePopoverTitle', { service: svcLabel }))}</span>
+            <span class="route-popover-status ${statusCls}">${escapeHtml(statusText)}</span>
+          </div>
+        </div>
+        <button
+          id="btn-close-service-route-popover"
+          type="button"
+          class="route-popover-close"
+          data-popover-close="1"
+          data-tooltip="${escapeHtml(t('titlebar.close'))}"
+          data-i18n-tooltip="titlebar.close"
+          data-tooltip-hotkey="Esc"
+          aria-label="${escapeHtml(t('titlebar.close'))}"
+          data-i18n-aria="titlebar.close"
+        >
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      ${autoBtnHtml}
+      ${ytWsHtml}
+      <div class="route-popover-section-label">${escapeHtml(t('home.routePopoverSectionPick'))}</div>
+      <div class="route-popover-list">${optionsHtml}</div>
+    `;
+
+    pop.style.visibility = 'hidden';
+    pop.classList.remove('hidden', 'place-top', 'place-bottom');
+    pop.setAttribute('aria-hidden', 'false');
+
+    const fallbackAnchor = document.querySelector(
+      `#services-grid .service-chip[data-probe-id="${CSS.escape(spec.probeId)}"]`
+    );
+    const refEl = anchorEl && document.contains(anchorEl) ? anchorEl : fallbackAnchor;
+    const rect = refEl
+      ? refEl.getBoundingClientRect()
+      : { left: window.innerWidth / 2 - 60, right: window.innerWidth / 2 + 60, top: 200, bottom: 240, width: 120, height: 40 };
+
+    const popW = pop.offsetWidth || 296;
+    const popH = pop.offsetHeight || 280;
+    const margin = 10;
+    const gap = 8;
+
+    const anchorCenterX = rect.left + rect.width / 2;
+    let left = Math.round(anchorCenterX - popW / 2);
+    left = Math.max(margin, Math.min(window.innerWidth - popW - margin, left));
+
+    let top = Math.round(rect.bottom + gap);
+    let place = 'place-bottom';
+    if (top + popH > window.innerHeight - margin && rect.top - popH - gap >= margin) {
+      top = Math.round(rect.top - popH - gap);
+      place = 'place-top';
+    } else if (top + popH > window.innerHeight - margin) {
+      top = Math.max(margin, window.innerHeight - popH - margin);
+    }
+
+    const caretX = Math.max(20, Math.min(popW - 20, Math.round(anchorCenterX - left)));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.style.setProperty('--popover-caret-x', `${caretX}px`);
+    pop.classList.add(place);
+    pop.style.visibility = '';
+
+    if (refEl && refEl.classList.contains('service-chip')) {
+      refEl.classList.add('is-popover-open');
+      refEl.setAttribute('aria-expanded', 'true');
+    }
+
+    state.routePopover = {
+      open: true,
+      serviceKey,
+      probeId: spec.probeId,
+      strategyId: stratId,
+      anchorEl: refEl || null,
+    };
+
+    pop.querySelector('[data-popover-close]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeServiceRoutePopover();
+    });
+    pop.querySelector('[data-popover-auto-tune]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      tuneServiceStrategy(serviceKey);
+    });
+    pop.querySelector('[data-popover-yt-ws]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      enableYoutubeWsAndRecheck();
+    });
+    pop.querySelectorAll('[data-popover-set-override]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (btn.disabled) return;
+        const val = btn.dataset.popoverSetOverride || null;
+        if ((currentOv?.strategy_id || null) === val) {
+          closeServiceRoutePopover();
+          return;
+        }
+        await applyServiceRouteOverride(stratId, serviceKey, val, {
+          allowUndo: !val,
+        });
+      });
+    });
   }
 
   async function probeSingleService(targetId) {
     if (!invoke || !targetId || state.probingSingleIds.has(targetId)) return;
+    if (state.benchmarkRunning || state.testingStrategyId || state.serviceTune.active) return;
     state.probingSingleIds.add(targetId);
     state.lastProbesSig = null;
     renderServiceProbes();
@@ -4174,6 +5417,14 @@
       const res = await invoke('probe_single_service_cmd', { targetId });
       if (res) {
         state.serviceProbes.set(res.id, res);
+        stampServiceProbesFresh(res.id);
+        if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+          recordProbesOnActiveStrategy([res]);
+        }
+        const spec = getRouteServiceSpecByProbeId(res.id);
+        if (spec && res.reachable && state.lastFailedTuneServiceKey === spec.serviceKey) {
+          state.lastFailedTuneServiceKey = null;
+        }
       }
     } catch (err) {
       showToast(formatUserError(err), 'error');
@@ -4315,6 +5566,66 @@
       `;
     }
 
+    const spec = getRouteServiceSpecByProbeId(pt.id);
+    const activeStrat = getActiveStrategyObject();
+    const currentOv = spec ? getRouteOverrideForService(activeStrat, spec.serviceKey) : null;
+    const busy = Boolean(
+      state.benchmarkRunning ||
+        state.testingStrategyId ||
+        state.serviceTune.active ||
+        state.driverInstalling
+    );
+    const canTuneHere = Boolean(
+      spec &&
+        inLists &&
+        !busy &&
+        state.driverStatus?.installed &&
+        !isWarpActiveOrConnecting() &&
+        !needsMandatoryRetune()
+    );
+
+    let routeActionsHtml = '';
+    if (spec) {
+      routeActionsHtml = `
+        <div class="context-menu-divider"></div>
+        <button class="context-menu-item primary" type="button" data-action="tune_route"${canTuneHere ? '' : ' disabled'}>
+          <div class="context-menu-item-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+            </svg>
+            <span>${escapeHtml(t('ctx.probeTuneRoute'))}</span>
+          </div>
+        </button>
+        <button class="context-menu-item" type="button" data-action="pick_route"${busy ? ' disabled' : ''}>
+          <div class="context-menu-item-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="6" cy="6" r="3"></circle>
+              <circle cx="6" cy="18" r="3"></circle>
+              <line x1="20" y1="4" x2="8.12" y2="15.88"></line>
+              <line x1="14.47" y1="14.48" x2="20" y2="20"></line>
+              <line x1="8.12" y1="8.12" x2="12" y2="12"></line>
+            </svg>
+            <span>${escapeHtml(t('ctx.probePickRoute'))}</span>
+          </div>
+        </button>
+        ${
+          currentOv
+            ? `
+          <button class="context-menu-item warning" type="button" data-action="reset_route"${busy ? ' disabled' : ''}>
+            <div class="context-menu-item-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="1 4 1 10 7 10"></polyline>
+                <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
+              </svg>
+              <span>${escapeHtml(t('ctx.probeResetRoute'))}</span>
+            </div>
+          </button>
+        `
+            : ''
+        }
+      `;
+    }
+
     const removeHtml = !pt.required
       ? `
         <div class="context-menu-divider"></div>
@@ -4347,6 +5658,7 @@
           <span>${escapeHtml(t('ctx.probeCheckNow'))}</span>
         </div>
       </button>
+      ${routeActionsHtml}
       ${listActionsHtml ? `<div class="context-menu-divider"></div>${listActionsHtml}` : ''}
       ${removeHtml}
     `;
@@ -4356,6 +5668,7 @@
     menu.querySelectorAll('.context-menu-item').forEach((item) => {
       item.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (item.disabled) return;
         const action = item.dataset.action;
         hideContextMenu();
         if (!state.config) return;
@@ -4364,6 +5677,17 @@
 
         if (action === 'probe_one') {
           await probeSingleService(target.id);
+        } else if (action === 'tune_route' && spec) {
+          await tuneServiceStrategy(spec.serviceKey);
+        } else if (action === 'pick_route' && spec) {
+          const chipEl = document.querySelector(
+            `#services-grid .service-chip[data-probe-id="${CSS.escape(target.id)}"]`
+          );
+          openServiceRoutePopover(spec.serviceKey, chipEl, state.config.active_strategy_id);
+        } else if (action === 'reset_route' && spec) {
+          await applyServiceRouteOverride(state.config.active_strategy_id, spec.serviceKey, null, {
+            allowUndo: true,
+          });
         } else if (action === 'enable_in_lists') {
           const grp = state.config.site_groups.find((g) => g.id === target.list_group_id);
           if (grp) {
@@ -4594,6 +5918,13 @@
         state.config.warp_routing_mode = val;
         await saveCurrentConfig();
         renderWarpSettingsBlock();
+        if (state.warp?.state === 'connected' && invoke) {
+          try {
+            state.warp = await invoke('get_warp_snapshot_cmd', { refresh: true });
+            renderWarpHomeRow();
+            renderWarpSettingsBlock();
+          } catch (_) {}
+        }
       }
     );
 
@@ -4790,10 +6121,14 @@
       state.warp = snap;
       state.snapshot = await invoke('get_engine_snapshot');
       state.wasBypassRunning = Boolean(state.snapshot?.running);
+      invalidateServiceProbes({ clearAll: true });
       if (enable && snap.state === 'connected') {
         showToast(t('home.warpConnectedToast'), 'success');
       } else if (!enable) {
         showToast(t('home.warpDisconnectedToast'), 'info');
+        if (state.snapshot?.running) {
+          setTimeout(() => runServiceProbes(), 300);
+        }
       }
     } catch (err) {
       const msg = String(err || '');
@@ -4824,8 +6159,19 @@
   function renderServiceProbes() {
     const grid = document.getElementById('services-grid');
     if (!grid || !state.config) return;
-    renderProbeRetuneHint();
+    const btnProbeAll = document.getElementById('btn-probe-services');
+    if (btnProbeAll && !state.probingServices) {
+      btnProbeAll.disabled = Boolean(
+        state.benchmarkRunning || state.testingStrategyId || state.serviceTune.active
+      );
+    }
+    const retuneVisible = renderProbeRetuneHint();
+    renderServiceIssueHint(retuneVisible);
 
+    const activeStrat = getActiveStrategyObject();
+    const overrideSig = getStrategyOverridesSignature(activeStrat);
+    const bypassRunning = Boolean(state.snapshot?.running);
+    const warpActive = isWarpActiveOrConnecting();
     const enabledTargets = state.config.probe_targets.filter((pt) => pt.enabled);
     const hasAnyOptional = state.config.probe_targets.some((pt) => !pt.required);
     const hasAvailableOptional = state.config.probe_targets.some((pt) => !pt.required && !pt.enabled);
@@ -4833,14 +6179,18 @@
     const sig =
       activeLang +
       '|' +
+      `${activeStrat?.id || ''}:${overrideSig}:${bypassRunning ? 1 : 0}:${warpActive ? 1 : 0}` +
+      '|' +
       (hasAnyOptional ? (hasAvailableOptional ? 'add' : 'manage') : 'none') +
       '|' +
       enabledTargets
         .map((pt) => {
           const res = state.serviceProbes.get(pt.id);
+          const fresh = isProbeResultFresh(res) ? 1 : 0;
           const inLists = isProbeTargetInLists(state.config, pt) ? 1 : 0;
           const busy = state.probingSingleIds.has(pt.id) ? 1 : 0;
-          return `${pt.id}:${pt.name}:${inLists}:${busy}:${res ? `${res.reachable ? 1 : 0}:${res.latency_ms ?? ''}:${res.error || ''}` : '-'}`;
+          const popOpen = state.routePopover.open && state.routePopover.probeId === pt.id ? 1 : 0;
+          return `${pt.id}:${pt.name}:${inLists}:${busy}:${fresh}:${popOpen}:${res ? `${res.reachable ? 1 : 0}:${res.latency_ms ?? ''}:${res.error || ''}` : '-'}`;
         })
         .join('|');
     const expectedCount = enabledTargets.length + (hasAnyOptional ? 1 : 0);
@@ -4852,8 +6202,11 @@
 
     enabledTargets.forEach((pt) => {
       const res = state.serviceProbes.get(pt.id);
+      const isFresh = isProbeResultFresh(res);
       const inLists = isProbeTargetInLists(state.config, pt);
       const isProbing = state.probingSingleIds.has(pt.id);
+      const spec = getRouteServiceSpecByProbeId(pt.id);
+      const currentOv = spec ? getRouteOverrideForService(activeStrat, spec.serviceKey) : null;
       const dotClass = !res || isProbing ? '' : res.reachable ? 'ok' : 'fail';
       const metaClass = !inLists ? 'off-lists' : !res || isProbing ? '' : res.reachable ? 'ok' : 'fail';
 
@@ -4873,13 +6226,62 @@
         metaText = formatProbeError(res.error);
       }
 
+      const isFailingFresh = Boolean(res && isFresh && !res.reachable && inLists);
+      const isCdnYoutube = Boolean(
+        spec?.serviceKey === 'youtube' && isFailingFresh && String(res.error || '').startsWith('cdn:')
+      );
+      const isInteractive = Boolean(
+        spec && ((bypassRunning && !warpActive && inLists) || currentOv)
+      );
+      const isPopoverOpen = Boolean(
+        state.routePopover.open &&
+          state.routePopover.probeId === pt.id &&
+          state.routePopover.strategyId === activeStrat?.id
+      );
+
       const iconMeta = getProbeIconMeta(pt.id);
       const chip = document.createElement('div');
-      chip.className = `service-chip${inLists ? '' : ' is-list-disabled'}${isProbing ? ' is-probing' : ''}`;
+      const chipClasses = ['service-chip'];
+      if (!inLists) chipClasses.push('is-list-disabled');
+      if (isProbing) chipClasses.push('is-probing');
+      if (isInteractive) chipClasses.push('is-interactive');
+      if (isInteractive && isFailingFresh) chipClasses.push('is-issue-focus');
+      if (isPopoverOpen) chipClasses.push('is-popover-open');
+      chip.className = chipClasses.join(' ');
       chip.dataset.probeId = pt.id;
+      if (isInteractive) {
+        chip.setAttribute('role', 'button');
+        chip.setAttribute('tabindex', '0');
+        chip.setAttribute('aria-haspopup', 'dialog');
+        chip.setAttribute('aria-expanded', String(isPopoverOpen));
+      }
+
       if (!inLists) {
         chip.dataset.tooltip = t('home.serviceOffListsTooltip');
+      } else if (isCdnYoutube) {
+        chip.dataset.tooltip = t('home.serviceChipTooltipCdnYoutube');
+      } else if (isFailingFresh && spec) {
+        chip.dataset.tooltip = t('home.serviceChipTooltipFail', { service: spec.label() });
+      } else if (currentOv && spec) {
+        const ovName = getStrategyName(
+          currentOv.strategy_id,
+          currentOv.strategy_name ||
+            state.config.strategies.find((x) => x.id === currentOv.strategy_id)?.name ||
+            currentOv.strategy_id
+        );
+        chip.dataset.tooltip = t('home.serviceChipTooltipOverride', { strategy: ovName });
+      } else if (isInteractive && spec) {
+        chip.dataset.tooltip = t('home.serviceChipTooltipCanOverride', { service: spec.label() });
       }
+
+      const routeBadgeHtml = currentOv
+        ? `<span class="service-route-indicator" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+            </svg>
+          </span>`
+        : '';
+
       const statusIndicatorHtml = !inLists
         ? `<span class="service-off-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
@@ -4893,10 +6295,25 @@
         <div class="service-chip-top">
           <span class="service-brand-icon ${iconMeta.tone}" aria-hidden="true">${iconMeta.svg}</span>
           <span class="service-name">${escapeHtml(pt.name)}</span>
-          ${statusIndicatorHtml}
+          <span class="service-chip-indicators">
+            ${routeBadgeHtml}
+            ${statusIndicatorHtml}
+          </span>
         </div>
         <span class="service-meta ${metaClass}">${escapeHtml(metaText)}</span>
       `;
+      if (isInteractive && spec) {
+        chip.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openServiceRoutePopover(spec.serviceKey, chip, state.config.active_strategy_id);
+        });
+        chip.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openServiceRoutePopover(spec.serviceKey, chip, state.config.active_strategy_id);
+          }
+        });
+      }
       chip.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -5037,16 +6454,21 @@
 
   async function selectStrategyById(strategyId) {
     if (!strategyId || !state.config) return;
-    if (state.benchmarkRunning || state.testingStrategyId) return;
+    if (state.benchmarkRunning || state.testingStrategyId || state.serviceTune.active) return;
     if (needsMandatoryRetune()) {
       showToast(t('home.retuneRequiredToast'), 'info');
       return;
     }
     if (state.config.active_strategy_id === strategyId) return;
+    closeServiceRoutePopover();
     state.config.active_strategy_id = strategyId;
+    invalidateServiceProbes({ clearAll: true });
     await saveCurrentConfig();
     renderHomeTab();
     renderStrategiesTab();
+    if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+      setTimeout(() => runServiceProbes(), 220);
+    }
   }
 
   function updateSpotlightRunningState() {
@@ -5100,9 +6522,11 @@
     });
   }
 
-  function renderRouteBadgesHtml(s, wrapClass = 'strategy-tags') {
-    if (!Array.isArray(s.route_overrides) || s.route_overrides.length === 0) return '';
-    return `<div class="${wrapClass}">${s.route_overrides
+  function renderRouteBadgesHtml(s, wrapClass = 'strategy-tags', opts = {}) {
+    if (!Array.isArray(s?.route_overrides) || s.route_overrides.length === 0) return '';
+    const interactive = Boolean(opts.interactive);
+    const bare = Boolean(opts.bare);
+    const itemsHtml = s.route_overrides
       .map((ov) => {
         const svc =
           ov.service_key === 'youtube'
@@ -5111,16 +6535,48 @@
               ? 'Discord'
               : ov.service_key === 'cloudflare'
                 ? 'Cloudflare'
-                : ov.service_key;
+                : ov.service_key === 'spotify'
+                  ? 'Spotify'
+                  : ov.service_key;
         const targetName = getStrategyName(
           ov.strategy_id,
           ov.strategy_name ||
             state.config.strategies.find((x) => x.id === ov.strategy_id)?.name ||
             ov.strategy_id
         );
+        if (interactive && getRouteServiceSpecByKey(ov.service_key)) {
+          return `
+            <span class="route-override-pill">
+              <button
+                type="button"
+                class="route-override-pill-btn"
+                data-route-pill-pick="${escapeHtml(ov.service_key)}"
+                data-route-pill-strategy="${escapeHtml(s.id)}"
+                data-tooltip="${escapeHtml(t('home.routeBadgeTooltip', { service: svc, strategy: targetName }))}"
+              >
+                <span class="route-override-pill-svc">${escapeHtml(svc)}:</span>
+                <span class="route-override-pill-name">${escapeHtml(targetName)}</span>
+              </button>
+              <button
+                type="button"
+                class="route-override-pill-clear"
+                data-route-pill-clear="${escapeHtml(ov.service_key)}"
+                data-route-pill-strategy="${escapeHtml(s.id)}"
+                data-tooltip="${escapeHtml(t('home.routeBadgeRemoveTooltip', { service: svc }))}"
+                aria-label="${escapeHtml(t('home.routeBadgeRemoveTooltip', { service: svc }))}"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="18" y1="6" x2="6" y2="18"></line>
+                  <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+              </button>
+            </span>
+          `;
+        }
         return `<span class="badge">${escapeHtml(svc)}: ${escapeHtml(targetName)}</span>`;
       })
-      .join('')}</div>`;
+      .join('');
+    return bare ? itemsHtml : `<div class="${wrapClass}">${itemsHtml}</div>`;
   }
 
   function compareStrategiesByBest(a, b) {
@@ -5280,7 +6736,7 @@
     const scoreText = hasScore
       ? `${strat.last_score}%${strat.last_latency_ms ? ` · ${strat.last_latency_ms} ${t('home.msUnit')}` : ''}`
       : t('strategies.untestedShort');
-    const busy = Boolean(state.benchmarkRunning || state.testingStrategyId);
+    const busy = Boolean(state.benchmarkRunning || state.testingStrategyId || state.serviceTune.active);
     const driverReady = Boolean(state.driverStatus?.installed);
     const retuneRequired = needsMandatoryRetune();
     const warpActive = isWarpActiveOrConnecting();
@@ -5427,7 +6883,7 @@
     const retuneRequired = needsMandatoryRetune();
     const driverReady = Boolean(state.driverStatus?.installed);
     const warpActive = isWarpActiveOrConnecting();
-    const busy = Boolean(state.benchmarkRunning || state.testingStrategyId);
+    const busy = Boolean(state.benchmarkRunning || state.testingStrategyId || state.serviceTune.active);
 
     const bannerStratRetune = document.getElementById('banner-strat-retune-required');
     if (bannerStratRetune) {
@@ -5470,7 +6926,9 @@
               ? t('strategies.noPingData')
               : t('strategies.clickToTestHint');
         const testDisabled = !driverReady || busy || state.driverInstalling || warpActive;
-        const routeHtml = renderRouteBadgesHtml(activeStrat, 'strategy-spotlight-routes');
+        const routeHtml = renderRouteBadgesHtml(activeStrat, 'strategy-spotlight-routes', {
+          interactive: true,
+        });
 
         spotlight.classList.remove('hidden');
         spotlight.classList.toggle('is-bypass-running', isRunning);
@@ -8175,6 +9633,203 @@
 
   const activeDiagFlipAnims = new Set();
 
+  function classifyRecentDomain(item) {
+    if (item.action === 'rst' || item.protocol === 'RST') return 'rst';
+    if (item.action === 'adblock' || item.protocol === 'ADBLOCK') return 'adblock';
+    if (item.action === 'quic_drop' || item.action === 'quic_split') return 'quic';
+    if (item.action === 'doh' || item.action === 'dns_h3' || item.protocol === 'DNS') return 'dns';
+    return item.desynced ? 'bypass' : 'direct';
+  }
+
+  function getRecentSourceList() {
+    return state.recentPaused ? state.recentFrozen : state.recentDomains;
+  }
+
+  function makeRecentRowKey(item) {
+    return `${item.domain}|${item.protocol || ''}|${item.dst_ip || ''}|${item.dst_port || 0}|${item.action || ''}`;
+  }
+
+  function findRecentEntryByKey(key, fallbackDomain) {
+    const list = getRecentSourceList();
+    if (key) {
+      const exact = list.find((r) => makeRecentRowKey(r) === key);
+      if (exact) return exact;
+    }
+    return list.find((r) => r.domain === fallbackDomain) || null;
+  }
+
+  function matchesRecentSearch(item, queryLower) {
+    if (!queryLower) return true;
+    const domain = String(item.domain || '').toLowerCase();
+    if (domain.includes(queryLower)) return true;
+    const ip = String(item.dst_ip || '').toLowerCase();
+    if (ip && ip.includes(queryLower)) return true;
+    if (ip && item.dst_port > 0 && `${ip}:${item.dst_port}`.includes(queryLower)) return true;
+    const proto = String(item.protocol || '').toLowerCase();
+    if (proto.includes(queryLower)) return true;
+    const detail = String(item.detail || '').toLowerCase();
+    if (detail && detail.includes(queryLower)) return true;
+    return false;
+  }
+
+  function updateRecentSearchClearVisibility() {
+    const input = document.getElementById('input-recent-search');
+    const clearBtn = document.getElementById('btn-clear-recent-search');
+    if (input && clearBtn) {
+      clearBtn.classList.toggle('hidden', input.value.length === 0);
+    }
+  }
+
+  function syncRecentPauseControls() {
+    const pauseBtn = document.getElementById('btn-recent-pause');
+    const pauseLabel = document.getElementById('btn-recent-pause-label');
+    const pausedBadge = document.getElementById('recent-paused-badge');
+    const paused = Boolean(state.recentPaused);
+    if (pauseBtn) {
+      pauseBtn.classList.toggle('is-paused', paused);
+      pauseBtn.setAttribute('aria-pressed', String(paused));
+      const tipKey = paused ? 'diagnostics.resumeRecentTooltip' : 'diagnostics.pauseRecentTooltip';
+      pauseBtn.setAttribute('data-i18n-tooltip', tipKey);
+      pauseBtn.setAttribute('data-tooltip', t(tipKey));
+      pauseBtn.querySelector('.icon-pause')?.classList.toggle('hidden', paused);
+      pauseBtn.querySelector('.icon-play')?.classList.toggle('hidden', !paused);
+    }
+    if (pauseLabel) {
+      const labelKey = paused ? 'diagnostics.resumeRecent' : 'diagnostics.pauseRecent';
+      pauseLabel.setAttribute('data-i18n', labelKey);
+      pauseLabel.textContent = t(labelKey);
+    }
+    if (pausedBadge) {
+      pausedBadge.classList.toggle('hidden', !paused);
+    }
+  }
+
+  function renderRecentActivity(forceRebuild = false) {
+    syncRecentPauseControls();
+    updateRecentSearchClearVisibility();
+
+    const sourceList = getRecentSourceList();
+    const query = String(state.recentSearch || '').trim().toLowerCase();
+    const activeFilter = state.recentFilter || 'all';
+    const isFiltering = Boolean(query) || activeFilter !== 'all';
+
+    const counts = {
+      all: 0,
+      bypass: 0,
+      direct: 0,
+      adblock: 0,
+      rst: 0,
+      quic: 0,
+      dns: 0,
+    };
+    const filtered = [];
+    for (let idx = 0; idx < sourceList.length; idx += 1) {
+      const item = sourceList[idx];
+      if (!matchesRecentSearch(item, query)) continue;
+      const cat = classifyRecentDomain(item);
+      counts.all += 1;
+      if (Object.prototype.hasOwnProperty.call(counts, cat)) {
+        counts[cat] += 1;
+      }
+      if (activeFilter === 'all' || cat === activeFilter) {
+        filtered.push(item);
+      }
+    }
+
+    const filterWrap = document.getElementById('recent-filter-pills');
+    if (filterWrap) {
+      filterWrap.querySelectorAll('[data-recent-filter]').forEach((btn) => {
+        const key = btn.dataset.recentFilter || 'all';
+        const isActive = key === activeFilter;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', String(isActive));
+        const cntEl = btn.querySelector('[data-recent-filter-count]');
+        if (cntEl) {
+          const val = counts[key] ?? 0;
+          cntEl.textContent = String(val);
+          cntEl.classList.toggle('is-zero', val === 0);
+        }
+      });
+    }
+
+    const recentCountEl = document.getElementById('recent-domains-count');
+    if (recentCountEl) {
+      recentCountEl.textContent = isFiltering
+        ? `${filtered.length} / ${sourceList.length}`
+        : String(sourceList.length);
+      recentCountEl.classList.toggle('hidden', sourceList.length === 0);
+    }
+    const recentClearBtn = document.getElementById('btn-recent-clear');
+    if (recentClearBtn) {
+      recentClearBtn.disabled = sourceList.length === 0;
+    }
+
+    const recentBox = document.getElementById('diag-recent-domains');
+    if (!recentBox) return;
+
+    const sig = `${state.recentPaused ? 1 : 0}|${activeFilter}|${query}|${sourceList.length}|` +
+      filtered
+        .map((i) => `${i.domain}|${i.protocol}|${i.action}|${i.dst_ip}:${i.dst_port}|${i.hits}|${i.last_seen}`)
+        .join(';');
+
+    if (!forceRebuild && sig === state.lastRecentSig) return;
+
+    state.lastRecentSig = sig;
+    const prevScroll = recentBox.scrollTop;
+    recentBox.innerHTML = '';
+
+    if (!sourceList.length) {
+      recentBox.innerHTML = `<div class="empty-state">${escapeHtml(t('diagnostics.emptyRecent'))}</div>`;
+      return;
+    }
+
+    if (!filtered.length) {
+      recentBox.innerHTML = `
+        <div class="empty-state recent-empty-filtered">
+          <span>${escapeHtml(t('diagnostics.emptyRecentFiltered'))}</span>
+          <button class="btn-secondary btn-sm" type="button" data-reset-recent-filters>${escapeHtml(t('diagnostics.resetRecentFilters'))}</button>
+        </div>
+      `;
+      return;
+    }
+
+    filtered.forEach((item) => {
+      const row = document.createElement('div');
+      const rowKey = makeRecentRowKey(item);
+      row.className = 'recent-domain-row';
+      row.dataset.recentDomain = item.domain;
+      row.dataset.recentKey = rowKey;
+
+      const { badgeClass, badgeText } = getRecentCategoryMeta(item);
+
+      const endpointStr =
+        item.dst_ip && item.dst_port > 0
+          ? `${item.dst_ip}:${item.dst_port}`
+          : item.dst_ip || '';
+
+      row.innerHTML = `
+        <div class="recent-domain-left">
+          <span class="recent-domain-time">${escapeHtml(item.last_seen || '')}</span>
+          <span class="badge ${badgeClass}">${escapeHtml(badgeText)}</span>
+          <span class="site-domain-code selectable-text">${escapeHtml(item.domain)}</span>
+          ${endpointStr ? `<span class="recent-domain-endpoint selectable-text">${escapeHtml(endpointStr)}</span>` : ''}
+          <span class="badge">${escapeHtml(item.protocol)} ×${item.hits}</span>
+        </div>
+        <div class="recent-domain-actions">
+          <button class="recent-domain-more-btn" data-recent-menu="${escapeHtml(item.domain)}" data-recent-key="${escapeHtml(rowKey)}" type="button" aria-label="${escapeHtml(t('diagnostics.menuAria'))}">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
+              <circle cx="5" cy="12" r="1.75"></circle>
+              <circle cx="12" cy="12" r="1.75"></circle>
+              <circle cx="19" cy="12" r="1.75"></circle>
+            </svg>
+          </button>
+        </div>
+      `;
+      recentBox.appendChild(row);
+    });
+    recentBox.scrollTop = prevScroll;
+  }
+
   function renderDiagnosticsTab(forceRebuild = false) {
     const checksGrid = document.getElementById('diag-checks-grid');
     const issuesSection = document.getElementById('diag-issues-section');
@@ -8318,80 +9973,17 @@
       }
     }
 
-    const recentCountEl = document.getElementById('recent-domains-count');
-    if (recentCountEl) {
-      recentCountEl.textContent = String(state.recentDomains.length);
-      recentCountEl.classList.toggle('hidden', state.recentDomains.length === 0);
-    }
-
-    const recentBox = document.getElementById('diag-recent-domains');
-    if (recentBox) {
-      const sig = state.recentDomains
-        .map((i) => `${i.domain}|${i.protocol}|${i.action}|${i.dst_ip}:${i.dst_port}|${i.hits}|${i.last_seen}`)
-        .join(';');
-      if (forceRebuild || sig !== state.lastRecentSig) {
-        state.lastRecentSig = sig;
-        const prevScroll = recentBox.scrollTop;
-        recentBox.innerHTML = '';
-        if (!state.recentDomains.length) {
-          recentBox.innerHTML = `<div class="empty-state">${escapeHtml(t('diagnostics.emptyRecent'))}</div>`;
-        } else {
-          state.recentDomains.forEach((item) => {
-            const row = document.createElement('div');
-            row.className = 'recent-domain-row';
-            row.dataset.recentDomain = item.domain;
-
-            let badgeClass = item.desynced ? 'badge-success' : '';
-            let badgeText = item.desynced ? t('diagnostics.badgeBypassed') : t('diagnostics.badgeDirect');
-            if (item.action === 'rst' || item.protocol === 'RST') {
-              badgeClass = 'badge-danger';
-              badgeText = t('diagnostics.badgeRst');
-            } else if (item.action === 'adblock' || item.protocol === 'ADBLOCK') {
-              badgeClass = 'badge-warn';
-              badgeText = t('diagnostics.badgeAdblock');
-            } else if (item.action === 'quic_drop') {
-              badgeClass = 'badge-info';
-              badgeText = t('diagnostics.badgeQuicDrop');
-            } else if (item.action === 'doh' || item.protocol === 'DNS') {
-              badgeClass = 'badge-info';
-              badgeText = t('diagnostics.badgeDns');
-            }
-
-            const endpointStr =
-              item.dst_ip && item.dst_port > 0
-                ? `${item.dst_ip}:${item.dst_port}`
-                : item.dst_ip || '';
-
-            row.innerHTML = `
-              <div class="recent-domain-left">
-                <span class="recent-domain-time">${escapeHtml(item.last_seen || '')}</span>
-                <span class="badge ${badgeClass}">${escapeHtml(badgeText)}</span>
-                <span class="site-domain-code selectable-text">${escapeHtml(item.domain)}</span>
-                ${endpointStr ? `<span class="recent-domain-endpoint selectable-text">${escapeHtml(endpointStr)}</span>` : ''}
-                <span class="badge">${escapeHtml(item.protocol)} ×${item.hits}</span>
-              </div>
-              <div class="recent-domain-actions">
-                <button class="recent-domain-more-btn" data-recent-menu="${escapeHtml(item.domain)}" type="button" aria-label="${escapeHtml(t('diagnostics.menuAria'))}">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
-                    <circle cx="5" cy="12" r="1.75"></circle>
-                    <circle cx="12" cy="12" r="1.75"></circle>
-                    <circle cx="19" cy="12" r="1.75"></circle>
-                  </svg>
-                </button>
-              </div>
-            `;
-            recentBox.appendChild(row);
-          });
-          recentBox.scrollTop = prevScroll;
-        }
-      }
-    }
+    renderRecentActivity(forceRebuild);
 
     const logsCountEl = document.getElementById('logs-count');
     if (logsCountEl) {
       logsCountEl.textContent = String(state.logs.length);
       logsCountEl.classList.toggle('hidden', state.logs.length === 0);
     }
+    const logsCopyBtn = document.getElementById('btn-logs-copy');
+    const logsClearBtn = document.getElementById('btn-logs-clear');
+    if (logsCopyBtn) logsCopyBtn.disabled = state.logs.length === 0;
+    if (logsClearBtn) logsClearBtn.disabled = state.logs.length === 0;
 
     const logsBox = document.getElementById('diag-logs-box');
     if (logsBox) {
@@ -8451,6 +10043,9 @@
       );
     }
 
+    if (syncActive && state.openDropdownId === 'dd-theme-preset') {
+      closeAllDropdowns();
+    }
     ['row-appearance-lang', 'row-appearance-theme', 'row-appearance-mode', 'row-appearance-hc', 'row-appearance-rm'].forEach(
       (rowId) => {
         const row = document.getElementById(rowId);
@@ -8510,21 +10105,43 @@
     const setTrayStatusIcon = document.getElementById('set-tray-status-icon');
     if (setTrayStatusIcon) setTrayStatusIcon.checked = Boolean(state.config.show_tray_status_icon);
 
-    const rowStartMin = document.getElementById('row-start-minimized');
-    const wrapStartMin = document.getElementById('toggle-wrap-start-minimized');
-    const setStartMin = document.getElementById('set-start-minimized');
-    if (rowStartMin) rowStartMin.classList.toggle('is-row-muted', !minTrayOn);
-    if (setStartMin) {
-      setStartMin.disabled = !minTrayOn;
-      setStartMin.checked = Boolean(state.config.start_minimized);
+    const rowStartInTray = document.getElementById('row-start-in-tray-mode');
+    const ddStartInTray = document.getElementById('dd-start-in-tray-mode');
+    const ddStartInTrayTrigger = ddStartInTray?.querySelector('.dropdown-trigger');
+    const savedStartInTrayMode =
+      state.config.start_in_tray_mode || (state.config.start_minimized ? 'always' : 'autostart');
+    const effectiveStartInTrayMode = minTrayOn ? savedStartInTrayMode : 'never';
+
+    if (rowStartInTray) rowStartInTray.classList.toggle('is-row-muted', !minTrayOn);
+    if (ddStartInTrayTrigger) ddStartInTrayTrigger.disabled = !minTrayOn;
+    if (!minTrayOn && state.openDropdownId === 'dd-start-in-tray-mode') {
+      closeAllDropdowns();
     }
-    if (wrapStartMin) {
+    if (ddStartInTray) {
       if (!minTrayOn) {
-        wrapStartMin.setAttribute('data-tooltip', t('settings.startMinimizedRequiresTray'));
+        ddStartInTray.setAttribute('data-tooltip', t('settings.startInTrayRequiresTray'));
       } else {
-        wrapStartMin.removeAttribute('data-tooltip');
+        ddStartInTray.removeAttribute('data-tooltip');
       }
     }
+
+    registerDropdown(
+      'dd-start-in-tray-mode',
+      'dd-start-in-tray-mode-label',
+      [
+        { value: 'autostart', label: t('settings.startInTrayAutostart') },
+        { value: 'always', label: t('settings.startInTrayAlways') },
+        { value: 'never', label: t('settings.startInTrayNever') },
+      ],
+      effectiveStartInTrayMode,
+      async (val) => {
+        if (!state.config || state.config.close_action === 'quit') return;
+        if (state.config.start_in_tray_mode === val) return;
+        state.config.start_in_tray_mode = val;
+        state.config.start_minimized = val === 'always';
+        await saveCurrentConfig();
+      }
+    );
 
     document.getElementById('set-auto-hostlist').checked = Boolean(state.config.auto_hostlist_enabled);
     const setYoutubeWs = document.getElementById('set-youtube-ws');
@@ -8554,8 +10171,14 @@
       ],
       state.config.quic_mode,
       async (val) => {
+        if (state.config.quic_mode === val) return;
         state.config.quic_mode = val;
+        invalidateServiceProbes({ clearAll: true });
         await saveCurrentConfig();
+        renderHomeTab();
+        if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+          setTimeout(() => runServiceProbes(), 250);
+        }
       }
     );
 
@@ -8571,8 +10194,14 @@
       ],
       state.config.doh_provider || 'auto',
       async (val) => {
+        if (state.config.doh_provider === val) return;
         state.config.doh_provider = val;
+        invalidateServiceProbes({ clearAll: true });
         await saveCurrentConfig();
+        renderHomeTab();
+        if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+          setTimeout(() => runServiceProbes(), 250);
+        }
       }
     );
 
@@ -8658,6 +10287,8 @@
         if (el) el.innerHTML = '';
       });
       state.recentDomains = [];
+      state.recentFrozen = [];
+      state.recentPaused = false;
       state.logs = [];
       state.lastRecentSig = null;
       state.lastLogsSig = null;
@@ -9183,6 +10814,7 @@
     if (!tab) return;
     closeAllDropdowns();
     hideContextMenu();
+    closeServiceRoutePopover();
     const prevTab = state.activeTab;
     state.activeTab = tab;
     if (invoke) {
@@ -9218,7 +10850,7 @@
 
   async function testSingleStrategy(strategyId) {
     if (!invoke || !state.config || !strategyId) return;
-    if (state.testingStrategyId || state.benchmarkRunning || state.driverInstalling) return;
+    if (state.testingStrategyId || state.benchmarkRunning || state.serviceTune.active || state.driverInstalling) return;
     if (!state.driverStatus?.installed) {
       showToast(t('home.statusDriverMissing'), 'info');
       return;
@@ -9239,10 +10871,24 @@
         if (strat) {
           strat.last_score = result.score;
           strat.last_latency_ms = result.avg_latency_ms ?? null;
+          if (Array.isArray(result.probes)) {
+            result.probes.forEach((p) => {
+              const spec = getRouteServiceSpecByProbeId(p?.id);
+              if (!spec) return;
+              const ov = getRouteOverrideForService(strat, spec.serviceKey);
+              if (!ov) {
+                recordServiceResultOnStrategy(strat.id, spec.serviceKey, {
+                  reachable: p.reachable,
+                  latency_ms: p.latency_ms ?? null,
+                });
+              }
+            });
+          }
         }
         if (isActive && Array.isArray(result.probes) && result.probes.length > 0) {
           state.serviceProbes.clear();
           result.probes.forEach((r) => state.serviceProbes.set(r.id, r));
+          stampServiceProbesFresh();
           renderServiceProbes();
         }
         const name = getStrategyName(result.strategy_id, result.strategy_name);
@@ -9282,7 +10928,11 @@
 
   function shouldShowOnboardingOnStartup() {
     try {
-      if (state.config?.start_minimized) return false;
+      const startAlwaysInTray =
+        state.config?.close_action !== 'quit' &&
+        (state.config?.start_in_tray_mode === 'always' ||
+          (!state.config?.start_in_tray_mode && state.config?.start_minimized));
+      if (startAlwaysInTray) return false;
       if (state.config?.onboarding_completed || state.config?.isp_tuned) return false;
       if (localStorage.getItem('openway_onboarding_seen') === 'true') return false;
       return true;
@@ -9582,6 +11232,7 @@
   function ensureHomeTabForMorph() {
     closeAllDropdowns();
     hideContextMenu();
+    closeServiceRoutePopover();
     state.activeTab = 'home';
     document.querySelectorAll('#main-nav .nav-tab').forEach((b) => {
       b.classList.toggle('active', b.dataset.tab === 'home');
@@ -9862,6 +11513,7 @@
       state.driverInstalling ||
       state.powerToggling ||
       state.testingStrategyId ||
+      state.serviceTune.active ||
       !state.driverStatus?.installed
     ) {
       return;
@@ -9870,12 +11522,14 @@
       showToast(t('home.warpBlocksBypassToast'), 'info');
       return;
     }
+    closeServiceRoutePopover();
     state.powerToggling = true;
     renderHomeTab();
     try {
       if (state.snapshot?.running) {
         state.snapshot = await invoke('stop_bypass');
         state.wasBypassRunning = false;
+        invalidateServiceProbes({ clearAll: true });
         showToast(t('toasts.bypassStopped'), 'info');
       } else if (needsMandatoryRetune()) {
         state.powerToggling = false;
@@ -9884,6 +11538,7 @@
       } else {
         state.snapshot = await invoke('start_bypass');
         state.wasBypassRunning = Boolean(state.snapshot?.running);
+        invalidateServiceProbes({ clearAll: true });
         showToast(t('toasts.bypassStarted'), 'success');
         if (state.snapshot?.running) {
           setTimeout(() => runServiceProbes(), 250);
@@ -9959,6 +11614,7 @@
 
   async function runServiceProbes() {
     if (!invoke || state.probingServices) return;
+    if (state.benchmarkRunning || state.testingStrategyId || state.serviceTune.active) return;
     state.probingServices = true;
     const btn = document.getElementById('btn-probe-services');
     const span = btn?.querySelector('span');
@@ -9966,9 +11622,16 @@
     if (span) span.textContent = t('home.checkingServices');
     try {
       const results = await invoke('probe_services_cmd');
-      state.serviceProbes.clear();
-      results.forEach((r) => state.serviceProbes.set(r.id, r));
-      renderServiceProbes();
+      if (Array.isArray(results) && results.length > 0) {
+        state.serviceProbes.clear();
+        results.forEach((r) => state.serviceProbes.set(r.id, r));
+        stampServiceProbesFresh();
+        if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+          recordProbesOnActiveStrategy(results);
+        }
+        state.lastProbesSig = null;
+        renderServiceProbes();
+      }
     } catch (err) {
       showToast(formatUserError(err), 'error');
     } finally {
@@ -9983,11 +11646,13 @@
       !invoke ||
       state.benchmarkRunning ||
       state.testingStrategyId ||
+      state.serviceTune.active ||
       !state.driverStatus?.installed ||
       state.driverInstalling
     ) {
       return;
     }
+    closeServiceRoutePopover();
     if (isWarpActiveOrConnecting()) {
       showToast(t('home.warpBlocksBypassToast'), 'info');
       return;
@@ -10046,8 +11711,13 @@
   }
 
   async function refreshDiagnostics(showFeedback = false) {
-    if (!invoke || state.diagBusy) return;
+    if (!invoke) return;
+    if (state.diagBusy) {
+      state.diagRefreshQueued = true;
+      return;
+    }
     state.diagBusy = true;
+    state.diagRefreshQueued = false;
     const btn = document.getElementById('btn-diag-refresh');
     if (btn) {
       btn.disabled = true;
@@ -10077,6 +11747,10 @@
       if (btn) {
         btn.disabled = false;
         btn.textContent = t('diagnostics.runCheck');
+      }
+      if (state.diagRefreshQueued) {
+        state.diagRefreshQueued = false;
+        void refreshDiagnostics(false);
       }
     }
   }
@@ -10131,7 +11805,8 @@
   }
 
   async function pollRuntimeTelemetry() {
-    if (!invoke || document.hidden || state.testingStrategyId) return;
+    if (!invoke || document.hidden || state.testingStrategyId || state.serviceTune.active || state.telemetryPolling) return;
+    state.telemetryPolling = true;
     try {
       const prevRunning = state.wasBypassRunning;
       const prevStratId = state.snapshot?.active_strategy_id || null;
@@ -10181,9 +11856,16 @@
       if (state.vpnPollTicks === 0 && nowRunning && onVpnAwareTab) {
         refreshVpnStatus();
       }
-      if (!prevRunning && nowRunning && !state.benchmarkRunning && !state.powerToggling && !state.testingStrategyId) {
+      if (!prevRunning && nowRunning && !state.benchmarkRunning && !state.powerToggling && !state.testingStrategyId && !state.serviceTune.active) {
+        invalidateServiceProbes({ clearAll: true });
         setTimeout(() => runServiceProbes(), 250);
         if (onVpnAwareTab) refreshVpnStatus();
+      } else if (prevRunning && !nowRunning) {
+        invalidateServiceProbes({ clearAll: true });
+        if (onHome) renderServiceProbes();
+      } else if (nowRunning && prevStratId && nowStratId && prevStratId !== nowStratId && !state.benchmarkRunning && !state.testingStrategyId && !state.serviceTune.active) {
+        invalidateServiceProbes({ clearAll: true });
+        setTimeout(() => runServiceProbes(), 250);
       }
       if (prevRunning !== nowRunning && !state.testingStrategyId) {
         updateSpotlightRunningState();
@@ -10197,7 +11879,9 @@
         state.logs = logs;
         renderDiagnosticsTab();
       }
-    } catch (_) {}
+    } catch (_) {} finally {
+      state.telemetryPolling = false;
+    }
   }
 
   async function updateMaximizeState() {
@@ -10462,6 +12146,73 @@
     document.getElementById('btn-home-autopick')?.addEventListener('click', runAutoBenchmark);
     document.getElementById('btn-probe-services')?.addEventListener('click', runServiceProbes);
 
+    const handleRoutePillClick = async (e) => {
+      const clearBtn = e.target.closest('button[data-route-pill-clear]');
+      if (clearBtn) {
+        e.stopPropagation();
+        const svcKey = clearBtn.dataset.routePillClear;
+        const stratId = clearBtn.dataset.routePillStrategy || state.config?.active_strategy_id;
+        await applyServiceRouteOverride(stratId, svcKey, null, { allowUndo: true });
+        return true;
+      }
+      const pickBtn = e.target.closest('button[data-route-pill-pick]');
+      if (pickBtn) {
+        e.stopPropagation();
+        const svcKey = pickBtn.dataset.routePillPick;
+        const stratId = pickBtn.dataset.routePillStrategy || state.config?.active_strategy_id;
+        openServiceRoutePopover(svcKey, pickBtn, stratId);
+        return true;
+      }
+      return false;
+    };
+
+    document.getElementById('service-issue-hint')?.addEventListener('click', async (e) => {
+      const cancelBtn = e.target.closest('button[data-service-tune-cancel]');
+      if (cancelBtn) {
+        e.stopPropagation();
+        await cancelServiceTune();
+        return;
+      }
+      const tuneBtn = e.target.closest('button[data-service-issue-tune]');
+      if (tuneBtn) {
+        e.stopPropagation();
+        await tuneServiceStrategy(tuneBtn.dataset.serviceIssueTune);
+        return;
+      }
+      const pickBtn = e.target.closest('button[data-service-issue-pick]');
+      if (pickBtn) {
+        e.stopPropagation();
+        const svcKey = pickBtn.dataset.serviceIssuePick;
+        const spec = getRouteServiceSpecByKey(svcKey);
+        const chipEl = spec
+          ? document.querySelector(
+              `#services-grid .service-chip[data-probe-id="${CSS.escape(spec.probeId)}"]`
+            )
+          : null;
+        openServiceRoutePopover(svcKey, chipEl || pickBtn, state.config?.active_strategy_id);
+        return;
+      }
+      const ytWsBtn = e.target.closest('button[data-service-issue-yt-ws]');
+      if (ytWsBtn) {
+        e.stopPropagation();
+        await enableYoutubeWsAndRecheck();
+        return;
+      }
+      const retuneAllBtn = e.target.closest('button[data-service-issue-retune-all]');
+      if (retuneAllBtn) {
+        e.stopPropagation();
+        await runAutoBenchmark();
+        return;
+      }
+      const dismissBtn = e.target.closest('button[data-service-issue-dismiss]');
+      if (dismissBtn) {
+        e.stopPropagation();
+        const key = dismissBtn.dataset.serviceIssueDismiss;
+        if (key) state.dismissedServiceHints.add(key);
+        renderServiceIssueHint(false);
+      }
+    });
+
     document.getElementById('toggle-home-game-filter')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.game_filter_enabled = e.target.checked;
@@ -10547,6 +12298,10 @@
           else state.collapsedStratSections.delete(key);
           saveCollapsedStratSections();
         }
+        return;
+      }
+
+      if (await handleRoutePillClick(e)) {
         return;
       }
 
@@ -11580,19 +13335,70 @@
       }
     });
 
+    document.getElementById('btn-recent-pause')?.addEventListener('click', () => {
+      hideContextMenu();
+      state.recentPaused = !state.recentPaused;
+      if (state.recentPaused) {
+        state.recentFrozen = state.recentDomains.slice();
+      } else {
+        state.recentFrozen = [];
+      }
+      renderRecentActivity(true);
+    });
+
+    const recentSearchEl = document.getElementById('input-recent-search');
+    recentSearchEl?.addEventListener('input', () => {
+      hideContextMenu();
+      state.recentSearch = recentSearchEl.value || '';
+      updateRecentSearchClearVisibility();
+      renderRecentActivity(true);
+    });
+
+    document.getElementById('btn-clear-recent-search')?.addEventListener('click', () => {
+      if (!recentSearchEl) return;
+      hideContextMenu();
+      recentSearchEl.value = '';
+      state.recentSearch = '';
+      updateRecentSearchClearVisibility();
+      renderRecentActivity(true);
+      recentSearchEl.focus();
+    });
+
+    document.getElementById('recent-filter-pills')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-recent-filter]');
+      if (!btn) return;
+      hideContextMenu();
+      const nextFilter = btn.dataset.recentFilter || 'all';
+      if (state.recentFilter !== nextFilter) {
+        state.recentFilter = nextFilter;
+        renderRecentActivity(true);
+      }
+    });
+
     document.getElementById('btn-recent-clear')?.addEventListener('click', async () => {
       if (!invoke) return;
       await invoke('clear_recent_domains');
       state.recentDomains = [];
+      state.recentFrozen = [];
       renderDiagnosticsTab(true);
     });
 
     document.getElementById('diag-recent-domains')?.addEventListener('click', (e) => {
+      const resetBtn = e.target.closest('[data-reset-recent-filters]');
+      if (resetBtn) {
+        state.recentSearch = '';
+        state.recentFilter = 'all';
+        if (recentSearchEl) recentSearchEl.value = '';
+        updateRecentSearchClearVisibility();
+        renderRecentActivity(true);
+        return;
+      }
       const moreBtn = e.target.closest('[data-recent-menu]');
       if (moreBtn) {
         e.stopPropagation();
         const domain = moreBtn.dataset.recentMenu;
-        const entry = state.recentDomains.find((r) => r.domain === domain);
+        const key = moreBtn.dataset.recentKey || '';
+        const entry = findRecentEntryByKey(key, domain);
         if (entry) {
           const rect = moreBtn.getBoundingClientRect();
           showRecentDomainContextMenu(entry, rect.right, rect.bottom + 4, true, moreBtn);
@@ -11615,6 +13421,7 @@
       renderDiagnosticsTab(true);
     });
     document.getElementById('btn-logs-copy')?.addEventListener('click', async () => {
+      if (!state.logs || state.logs.length === 0) return;
       const rawText = state.logs.map((l) => `[${l.time}] [${l.level.toUpperCase()}] ${l.message}`).join('\n');
       const text = rawText.replace(
         /(^|[^a-zA-Z0-9])[A-Za-z]:([\\/])Users\2(?!(?:Public|Default|All Users)(?:[\\/]|$))[^\\/\r\n"')\]>|]+/gi,
@@ -11881,14 +13688,12 @@
       state.config.auto_pause_on_vpn = e.target.checked;
       await saveCurrentConfig();
     });
-    document.getElementById('set-start-minimized')?.addEventListener('change', async (e) => {
-      if (!state.config || state.config.close_action === 'quit') return;
-      state.config.start_minimized = e.target.checked;
-      await saveCurrentConfig();
-    });
     document.getElementById('set-minimize-to-tray')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.close_action = e.target.checked ? 'minimize_to_tray' : 'quit';
+      const savedMode =
+        state.config.start_in_tray_mode || (state.config.start_minimized ? 'always' : 'autostart');
+      state.config.start_minimized = e.target.checked && savedMode === 'always';
       renderSettingsModal();
       await saveCurrentConfig();
     });
@@ -11923,7 +13728,12 @@
     document.getElementById('set-youtube-ws')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.youtube_ws_enabled = e.target.checked;
+      invalidateServiceProbes({ probeId: 'probe-youtube' });
       await saveCurrentConfig();
+      renderHomeTab();
+      if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+        setTimeout(() => probeSingleService('probe-youtube'), 220);
+      }
     });
     document.getElementById('set-doh-enabled')?.addEventListener('change', async (e) => {
       if (!state.config) return;
@@ -11935,14 +13745,29 @@
       if (!e.target.checked && state.openDropdownId === 'dd-doh-provider') {
         closeAllDropdowns();
       }
+      invalidateServiceProbes({ clearAll: true });
       await saveCurrentConfig();
+      renderHomeTab();
+      if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+        setTimeout(() => runServiceProbes(), 250);
+      }
     });
     document.getElementById('set-game-ports')?.addEventListener('change', async (e) => {
       if (!state.config) return;
-      state.config.game_filter_ports = e.target.value.trim() || '1024-65535';
+      const prev = state.config.game_filter_ports || '1024-65535';
+      const check = validatePortRangeString(e.target.value);
+      if (!check.ok) {
+        e.target.value = prev;
+        showToast(t('toasts.invalidPortRange'), 'error');
+        return;
+      }
+      e.target.value = check.normalized;
+      state.config.game_filter_ports = check.normalized;
       await saveCurrentConfig();
+      if (state.config?.game_filter_ports) {
+        e.target.value = state.config.game_filter_ports;
+      }
     });
-    let tgPortSaveTimer = null;
     const commitTgProxyPort = async (rawVal, immediate = false) => {
       if (!state.config) return;
       const inputEl = document.getElementById('set-tg-proxy-port');
@@ -11950,9 +13775,15 @@
       const clamped = Number.isFinite(parsed) ? Math.min(65535, Math.max(1024, parsed)) : 1080;
       if (inputEl) inputEl.value = String(clamped);
       state.config.tg_proxy_port = clamped;
-      clearTimeout(tgPortSaveTimer);
+      clearTimeout(state.tgPortSaveTimer);
+      state.tgPortSaveTimer = null;
       const doSave = async () => {
+        state.tgPortSaveTimer = null;
+        state.tgPortFlushFn = null;
         await saveCurrentConfig();
+        if (inputEl && state.config?.tg_proxy_port) {
+          inputEl.value = String(state.config.tg_proxy_port);
+        }
         if (invoke) {
           state.tgProxy = await invoke('get_tg_proxy_snapshot_cmd');
           renderHomeTab();
@@ -11961,7 +13792,8 @@
       if (immediate) {
         await doSave();
       } else {
-        tgPortSaveTimer = setTimeout(doSave, 350);
+        state.tgPortFlushFn = doSave;
+        state.tgPortSaveTimer = setTimeout(doSave, 350);
       }
     };
 
@@ -12000,15 +13832,27 @@
     bindPortStepper('btn-tg-port-up', 1);
     bindPortStepper('btn-tg-port-down', -1);
 
+    const refreshWarpAfterSettingsChange = async () => {
+      if (state.warp?.state === 'connected' && invoke) {
+        try {
+          state.warp = await invoke('get_warp_snapshot_cmd', { refresh: true });
+          renderWarpHomeRow();
+          renderWarpSettingsBlock();
+        } catch (_) {}
+      }
+    };
+
     document.getElementById('set-warp-exclude-ru')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.warp_exclude_ru_tlds = Boolean(e.target.checked);
       await saveCurrentConfig();
+      await refreshWarpAfterSettingsChange();
     });
     document.getElementById('set-warp-force-h2')?.addEventListener('change', async (e) => {
       if (!state.config) return;
       state.config.warp_force_masque_h2 = Boolean(e.target.checked);
       await saveCurrentConfig();
+      await refreshWarpAfterSettingsChange();
     });
 
     const runStopConflictFlow = async () => {
@@ -12989,12 +14833,33 @@
         icon: 'reset',
         wide: false,
         onConfirm: async () => {
+          if (state.tgPortSaveTimer) {
+            clearTimeout(state.tgPortSaveTimer);
+            state.tgPortSaveTimer = null;
+            state.tgPortFlushFn = null;
+          }
           state.config = await invoke('reset_config_cmd');
+          syncBenchmarkBaseline(state.config, true);
+          invalidateServiceProbes({ clearAll: true });
+          try {
+            const [snap, tgSnap, warpSnap] = await Promise.all([
+              invoke('get_engine_snapshot'),
+              invoke('get_tg_proxy_snapshot_cmd'),
+              invoke('get_warp_snapshot_cmd', { refresh: false }).catch(() => state.warp),
+            ]);
+            state.snapshot = snap;
+            state.wasBypassRunning = Boolean(snap?.running);
+            state.tgProxy = tgSnap;
+            if (warpSnap) state.warp = warpSnap;
+          } catch (_) {}
           await refreshAdblockRuleCount();
           applyConfigAppearanceToUi(state.config, { animate: true, type: 'crossfade' });
           closeModal('modal-confirm');
           showToast(t('toasts.resetDone'), 'success');
           renderAll();
+          if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+            setTimeout(() => runServiceProbes(), 250);
+          }
         },
       });
     });
@@ -13045,12 +14910,29 @@
           variant: 'primary',
           wide: true,
           onConfirm: async () => {
+            if (state.tgPortSaveTimer) {
+              clearTimeout(state.tgPortSaveTimer);
+              state.tgPortSaveTimer = null;
+              state.tgPortFlushFn = null;
+            }
             const res = await invoke('apply_import_profile_cmd', { path: picked.path });
             state.config = res.config;
-            state.lastProbesSig = null;
+            syncBenchmarkBaseline(state.config, true);
+            invalidateServiceProbes({ clearAll: true });
             state.hostsEditorLoaded = false;
             state.hostsDraft = null;
             state.hostsSavedSnapshot = null;
+            try {
+              const [snap, tgSnap, warpSnap] = await Promise.all([
+                invoke('get_engine_snapshot'),
+                invoke('get_tg_proxy_snapshot_cmd'),
+                invoke('get_warp_snapshot_cmd', { refresh: false }).catch(() => state.warp),
+              ]);
+              state.snapshot = snap;
+              state.wasBypassRunning = Boolean(snap?.running);
+              state.tgProxy = tgSnap;
+              if (warpSnap) state.warp = warpSnap;
+            } catch (_) {}
             await refreshAdblockRuleCount();
             applyConfigAppearanceToUi(state.config, { animate: true, type: 'crossfade' });
             closeModal('modal-confirm');
@@ -13058,6 +14940,9 @@
             renderAll();
             if (state.diagnostics) {
               refreshDiagnostics(false);
+            }
+            if (state.snapshot?.running && !isWarpActiveOrConnecting()) {
+              setTimeout(() => runServiceProbes(), 250);
             }
           },
         });
@@ -13440,6 +15325,18 @@
           }
         });
 
+        listen('service-tune-progress', (event) => {
+          const p = event.payload;
+          if (!p || !state.serviceTune.active) return;
+          state.serviceTune.serviceKey = p.service_key || state.serviceTune.serviceKey;
+          state.serviceTune.strategyId = p.strategy_id || null;
+          state.serviceTune.strategyName = p.strategy_name || '';
+          state.serviceTune.index = Number(p.index) || 0;
+          state.serviceTune.total = Number(p.total) || 0;
+          state.serviceTune.phase = p.phase || 'testing';
+          renderServiceIssueHint(false);
+        });
+
         listen('benchmark-progress', (event) => {
           const p = event.payload;
           if (!p) return;
@@ -13496,7 +15393,10 @@
       openWelcomeOnboarding({ fromSettings: false });
     }
 
-    const startMin = Boolean(state.config?.start_minimized);
+    const startMin =
+      state.config?.close_action !== 'quit' &&
+      (state.config?.start_in_tray_mode === 'always' ||
+        (!state.config?.start_in_tray_mode && Boolean(state.config?.start_minimized)));
     if (invoke) {
       await invoke('update_window_theme', {
         isDark: window.ThemeManager.getResolvedMode() === 'dark',

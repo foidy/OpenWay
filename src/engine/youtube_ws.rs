@@ -4,15 +4,18 @@ use std::time::{Duration, Instant};
 use crate::engine::fast_hash::FastHashMap;
 use crate::engine::packet::{
     packet_has_tcp_md5_or_ao, packet_is_ip_fragment, parse_tcp_wscale_option, read_tcp_window,
-    rewrite_tcp_window_and_scale_in_place, ParsedPacket, TransportKind, TCP_FLAG_ACK, TCP_FLAG_RST,
-    TCP_FLAG_SYN,
+    rewrite_tcp_window_and_scale_in_place_opts, ParsedPacket, TransportKind, TCP_FLAG_ACK,
+    TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 
 const TCP_FLAG_FIN: u8 = 0x01;
 const GOOGLEVIDEO_IP_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_GOOGLEVIDEO_IPS: usize = 2048;
 const FLOW_IDLE_TTL: Duration = Duration::from_secs(120);
+const WS_ACTIVE_FLOW_IDLE_TTL: Duration = Duration::from_secs(600);
 const MAX_WS_FLOWS: usize = 2048;
+/// Target TCP Window Scale shift (`wssize=1:6` -> 64B initial window, up to ~4 MB max window).
+const WS_TARGET_SCALE: u8 = 6;
 
 const RESET_LIMIT_PER_DEST: u8 = 8;
 const RESET_PERIOD: Duration = Duration::from_secs(10);
@@ -33,6 +36,7 @@ struct WsFlowEntry {
     wssize_applied: bool,
     scaling_negotiated: bool,
     past_cutoff: bool,
+    ch_seen_seq: Option<u32>,
     reset_sent_at: Option<Instant>,
     reset_failed: bool,
     updated_at: Instant,
@@ -151,20 +155,37 @@ impl YoutubeWsManager {
     }
 
     /// Called on outbound TCP/443 packets BEFORE normal desync:
-    /// 1) Pure SYN to a known `googlevideo.com` IP -> rewrites `wsize=1, scale=1` and records
-    ///    the original client shift multiplier (`2^(shift - 1)`).
+    /// 1) Pure SYN to a known `googlevideo.com` IP -> rewrites `wsize=1, scale=WS_TARGET_SCALE`
+    ///    (clamped to client's shift) and records multiplier `2^(shift - target_scale)`.
     /// 2) Pre-cutoff empty ACK on an active `wssize` flow -> keeps `wsize=1`.
-    /// 3) Post-cutoff ACK on a compensated `wssize` flow -> multiplies `th_win` by `2^(shift - 1)`
+    /// 3) Post-cutoff ACK on a compensated `wssize` flow -> multiplies `th_win` by `multiplier`
     ///    (clamped to 65535) so full video download throughput is preserved.
     ///
     /// Returns `true` if `pkt` was modified in-place.
+    #[cfg(test)]
     pub fn process_outbound_tcp_in_place(
         &mut self,
         pkt: &mut [u8],
         parsed: &ParsedPacket,
         force_pre_cutoff: bool,
     ) -> bool {
-        self.process_outbound_tcp_in_place_at(pkt, parsed, force_pre_cutoff, Instant::now())
+        self.process_outbound_tcp_in_place_opts(pkt, parsed, force_pre_cutoff, true)
+    }
+
+    pub fn process_outbound_tcp_in_place_opts(
+        &mut self,
+        pkt: &mut [u8],
+        parsed: &ParsedPacket,
+        force_pre_cutoff: bool,
+        recalc_csum: bool,
+    ) -> bool {
+        self.process_outbound_tcp_in_place_at(
+            pkt,
+            parsed,
+            force_pre_cutoff,
+            recalc_csum,
+            Instant::now(),
+        )
     }
 
     fn process_outbound_tcp_in_place_at(
@@ -172,6 +193,7 @@ impl YoutubeWsManager {
         pkt: &mut [u8],
         parsed: &ParsedPacket,
         force_pre_cutoff: bool,
+        recalc_csum: bool,
         now: Instant,
     ) -> bool {
         let TransportKind::Tcp {
@@ -207,6 +229,7 @@ impl YoutubeWsManager {
                         wssize_applied: false,
                         scaling_negotiated: false,
                         past_cutoff: false,
+                        ch_seen_seq: None,
                         reset_sent_at: None,
                         reset_failed: false,
                         updated_at: now,
@@ -217,11 +240,20 @@ impl YoutubeWsManager {
             }
 
             let orig_shift = parse_tcp_wscale_option(pkt, parsed);
+            let target_scale = orig_shift
+                .map(|s| s.min(WS_TARGET_SCALE))
+                .unwrap_or(WS_TARGET_SCALE);
             let multiplier = match orig_shift {
-                Some(shift) if shift > 1 => 1u32 << (shift - 1),
+                Some(shift) if shift > target_scale => 1u32 << (shift - target_scale),
                 _ => 1,
             };
-            let modified = rewrite_tcp_window_and_scale_in_place(pkt, parsed, Some(1), Some(1));
+            let modified = rewrite_tcp_window_and_scale_in_place_opts(
+                pkt,
+                parsed,
+                Some(1),
+                Some(target_scale),
+                recalc_csum,
+            );
             self.insert_flow(
                 flow_key,
                 WsFlowEntry {
@@ -230,6 +262,7 @@ impl YoutubeWsManager {
                     wssize_applied: true,
                     scaling_negotiated: false,
                     past_cutoff: false,
+                    ch_seen_seq: None,
                     reset_sent_at: None,
                     reset_failed: false,
                     updated_at: now,
@@ -246,12 +279,27 @@ impl YoutubeWsManager {
             return false;
         }
 
-        if force_pre_cutoff || !entry.past_cutoff {
+        let is_hrr_ch_start = entry.past_cutoff
+            && parsed.payload_len >= 43
+            && crate::engine::proto::is_tls_client_hello_start(
+                &pkt[parsed.payload_offset..parsed.payload_offset + parsed.payload_len],
+            );
+
+        if force_pre_cutoff || !entry.past_cutoff || is_hrr_ch_start {
             if parsed.payload_len > 0 {
                 if !packet_has_tcp_md5_or_ao(pkt, parsed) {
                     entry.past_cutoff = true;
+                    if entry.ch_seen_seq.is_none() || is_hrr_ch_start {
+                        entry.ch_seen_seq = Some(seq);
+                    }
                     entry.updated_at = now;
-                    return rewrite_tcp_window_and_scale_in_place(pkt, parsed, Some(1), None);
+                    return rewrite_tcp_window_and_scale_in_place_opts(
+                        pkt,
+                        parsed,
+                        Some(1),
+                        None,
+                        recalc_csum,
+                    );
                 }
                 return false;
             }
@@ -259,7 +307,13 @@ impl YoutubeWsManager {
                 && !packet_has_tcp_md5_or_ao(pkt, parsed)
             {
                 entry.updated_at = now;
-                return rewrite_tcp_window_and_scale_in_place(pkt, parsed, Some(1), None);
+                return rewrite_tcp_window_and_scale_in_place_opts(
+                    pkt,
+                    parsed,
+                    Some(1),
+                    None,
+                    recalc_csum,
+                );
             }
             return false;
         }
@@ -279,7 +333,13 @@ impl YoutubeWsManager {
         let compensated = (u32::from(cur_win).saturating_mul(entry.multiplier)).min(65535) as u16;
         if compensated != cur_win {
             entry.updated_at = now;
-            return rewrite_tcp_window_and_scale_in_place(pkt, parsed, Some(compensated), None);
+            return rewrite_tcp_window_and_scale_in_place_opts(
+                pkt,
+                parsed,
+                Some(compensated),
+                None,
+                recalc_csum,
+            );
         }
         false
     }
@@ -311,6 +371,7 @@ impl YoutubeWsManager {
         let TransportKind::Tcp {
             src_port,
             dst_port,
+            seq,
             flags,
             ..
         } = parsed.transport
@@ -330,6 +391,22 @@ impl YoutubeWsManager {
         self.record_googlevideo_ip_at(parsed.dst_ip, now);
 
         let flow_key = (parsed.dst_ip, src_port, dst_port);
+        if let Some(e) = self.flows.get_mut(&flow_key) {
+            if e.wssize_applied {
+                // On TLS 1.3 HRR ClientHello #2 (distinct SEQ from CH #1), keep window shrunk
+                // if CH #2 has not already been rewritten by process_outbound_tcp_in_place_at.
+                if let Some(prev_seq) = e.ch_seen_seq {
+                    if prev_seq != seq {
+                        e.past_cutoff = false;
+                        e.ch_seen_seq = Some(seq);
+                    }
+                } else {
+                    e.ch_seen_seq = Some(seq);
+                }
+                e.updated_at = now;
+                return ClientHelloWsAction::Continue;
+            }
+        }
         let needs_cold_reset = match self.flows.get(&flow_key) {
             Some(e) if e.wssize_applied => false,
             Some(e) if e.reset_failed => false,
@@ -390,11 +467,31 @@ impl YoutubeWsManager {
     }
 
     fn insert_flow(&mut self, key: (IpAddr, u16, u16), entry: WsFlowEntry, now: Instant) {
-        if self.flows.len() >= MAX_WS_FLOWS {
-            self.flows
-                .retain(|_, v| now.duration_since(v.updated_at) < FLOW_IDLE_TTL);
+        if self.flows.len() >= MAX_WS_FLOWS && !self.flows.contains_key(&key) {
+            self.flows.retain(|_, v| {
+                let ttl = if v.wssize_applied {
+                    WS_ACTIVE_FLOW_IDLE_TTL
+                } else {
+                    FLOW_IDLE_TTL
+                };
+                now.duration_since(v.updated_at) < ttl
+            });
             if self.flows.len() >= MAX_WS_FLOWS {
-                self.flows.clear();
+                // Evict non-wssize tracking entries first so live googlevideo flows never lose scaling.
+                self.flows.retain(|_, v| v.wssize_applied);
+            }
+            if self.flows.len() >= MAX_WS_FLOWS {
+                // Still full of active wssize flows: evict only the oldest 25%, never clear all.
+                let mut by_age: Vec<((IpAddr, u16, u16), Instant)> = self
+                    .flows
+                    .iter()
+                    .map(|(&k, v)| (k, v.updated_at))
+                    .collect();
+                by_age.sort_unstable_by_key(|&(_, ts)| ts);
+                let evict_n = (by_age.len() / 4).max(1);
+                for (old_k, _) in by_age.into_iter().take(evict_n) {
+                    self.flows.remove(&old_k);
+                }
             }
         }
         self.flows.insert(key, entry);
@@ -493,7 +590,7 @@ mod tests {
         assert!(mgr.process_outbound_tcp_in_place(&mut syn, &syn_p, false));
         let syn_after = parse_packet(&syn).unwrap();
         assert_eq!(read_tcp_window(&syn, &syn_after), Some(1));
-        assert_eq!(parse_tcp_wscale_option(&syn, &syn_after), Some(1));
+        assert_eq!(parse_tcp_wscale_option(&syn, &syn_after), Some(WS_TARGET_SCALE));
 
         let syn_ack = make_syn_ack_with_wscale(gv_ip, 52000, 1001, Some(7));
         let sa_p = parse_packet(&syn_ack).unwrap();
@@ -516,14 +613,14 @@ mod tests {
         let mut ack_pkt = make_ack_pkt(gv_ip, 52000, 1018, 9500, 256, &[]);
         let ack_p = parse_packet(&ack_pkt).unwrap();
         assert!(mgr.process_outbound_tcp_in_place(&mut ack_pkt, &ack_p, false));
-        assert_eq!(read_tcp_window(&ack_pkt, &ack_p), Some(32768));
+        assert_eq!(read_tcp_window(&ack_pkt, &ack_p), Some(1024));
 
         let mut appdata = make_ack_pkt(gv_ip, 52000, 1018, 9500, 256, b"\x17\x03\x03\x00\x05h2req");
         let app_p = parse_packet(&appdata).unwrap();
         assert!(mgr.process_outbound_tcp_in_place(&mut appdata, &app_p, false));
-        assert_eq!(read_tcp_window(&appdata, &app_p), Some(32768));
+        assert_eq!(read_tcp_window(&appdata, &app_p), Some(1024));
 
-        let mut big_ack = make_ack_pkt(gv_ip, 52000, 1028, 9900, 1024, &[]);
+        let mut big_ack = make_ack_pkt(gv_ip, 52000, 1028, 9900, 20000, &[]);
         let big_p = parse_packet(&big_ack).unwrap();
         assert!(mgr.process_outbound_tcp_in_place(&mut big_ack, &big_p, false));
         assert_eq!(read_tcp_window(&big_ack, &big_p), Some(65535));
@@ -554,7 +651,84 @@ mod tests {
         let syn2_p = parse_packet(&syn2).unwrap();
         assert!(mgr.process_outbound_tcp_in_place(&mut syn2, &syn2_p, false));
         assert_eq!(read_tcp_window(&syn2, &syn2_p), Some(1));
-        assert_eq!(parse_tcp_wscale_option(&syn2, &syn2_p), Some(1));
+        assert_eq!(parse_tcp_wscale_option(&syn2, &syn2_p), Some(WS_TARGET_SCALE));
+    }
+
+    #[test]
+    fn wssize_keeps_window_shrunk_on_tls13_hrr_client_hello_2() {
+        let mut mgr = YoutubeWsManager::new();
+        let gv_ip = [173, 194, 55, 33];
+        mgr.record_googlevideo_ip(IpAddr::V4(Ipv4Addr::from(gv_ip)));
+
+        let mut syn = make_syn_with_wscale(gv_ip, 54000, 4000, 8, 64240);
+        let syn_p = parse_packet(&syn).unwrap();
+        assert!(mgr.process_outbound_tcp_in_place(&mut syn, &syn_p, false));
+        let syn_ack = make_syn_ack_with_wscale(gv_ip, 54000, 4001, Some(7));
+        let sa_p = parse_packet(&syn_ack).unwrap();
+        mgr.on_inbound_syn_ack(&syn_ack, &sa_p);
+
+        let ch_bytes = crate::engine::proto::build_fake_tls_client_hello("rr1---sn.googlevideo.com");
+        let mut ch1 = make_ack_pkt(gv_ip, 54000, 4001, 9001, 512, &ch_bytes);
+        let ch1_p = parse_packet(&ch1).unwrap();
+        assert!(mgr.process_outbound_tcp_in_place(&mut ch1, &ch1_p, false));
+        assert_eq!(read_tcp_window(&ch1, &ch1_p), Some(1));
+        assert_eq!(
+            mgr.on_outbound_client_hello(&ch1, &ch1_p, "rr1---sn.googlevideo.com"),
+            ClientHelloWsAction::Continue
+        );
+
+        // TLS 1.3 HRR: CCS (6B) + ClientHello #2 must stay wsize=1 instead of scaling up!
+        let mut hrr_payload = Vec::with_capacity(6 + ch_bytes.len());
+        hrr_payload.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        hrr_payload.extend_from_slice(&ch_bytes);
+        let mut ch2 = make_ack_pkt(
+            gv_ip,
+            54000,
+            4001 + ch_bytes.len() as u32,
+            9100,
+            512,
+            &hrr_payload,
+        );
+        let ch2_p = parse_packet(&ch2).unwrap();
+        assert!(mgr.process_outbound_tcp_in_place(&mut ch2, &ch2_p, false));
+        assert_eq!(read_tcp_window(&ch2, &ch2_p), Some(1));
+
+        // Post-ServerHello ACK resumes 4x scaling (up to 4 MB window at scale=6)
+        let mut post_ack = make_ack_pkt(gv_ip, 54000, 4001 + (ch_bytes.len() + hrr_payload.len()) as u32, 9500, 256, &[]);
+        let post_p = parse_packet(&post_ack).unwrap();
+        assert!(mgr.process_outbound_tcp_in_place(&mut post_ack, &post_p, false));
+        assert_eq!(read_tcp_window(&post_ack, &post_p), Some(1024));
+    }
+
+    #[test]
+    fn eviction_never_wipes_active_wssize_flows_under_non_gv_syn_flood() {
+        let mut mgr = YoutubeWsManager::new();
+        let gv_ip = [173, 194, 55, 44];
+        mgr.record_googlevideo_ip(IpAddr::V4(Ipv4Addr::from(gv_ip)));
+
+        let mut gv_syn = make_syn_with_wscale(gv_ip, 55000, 5000, 8, 64240);
+        let gv_syn_p = parse_packet(&gv_syn).unwrap();
+        assert!(mgr.process_outbound_tcp_in_place(&mut gv_syn, &gv_syn_p, false));
+        let gv_sa = make_syn_ack_with_wscale(gv_ip, 55000, 5001, Some(7));
+        let gv_sa_p = parse_packet(&gv_sa).unwrap();
+        mgr.on_inbound_syn_ack(&gv_sa, &gv_sa_p);
+        let mut ch = make_ack_pkt(gv_ip, 55000, 5001, 9001, 512, b"\x16\x03\x01\x00\x05hello");
+        let ch_p = parse_packet(&ch).unwrap();
+        assert!(mgr.process_outbound_tcp_in_place(&mut ch, &ch_p, false));
+
+        // Flood with MAX_WS_FLOWS + 50 non-googlevideo SYNs
+        for i in 0..(MAX_WS_FLOWS + 50) {
+            let other_ip = [93, 184, ((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8];
+            let mut syn = make_syn_with_wscale(other_ip, 10000 + (i as u16 % 40000), 1000, 8, 64240);
+            let p = parse_packet(&syn).unwrap();
+            assert!(!mgr.process_outbound_tcp_in_place(&mut syn, &p, false));
+        }
+
+        // Active googlevideo flow must still be present and compensating window
+        let mut ack_pkt = make_ack_pkt(gv_ip, 55000, 5011, 9500, 256, &[]);
+        let ack_p = parse_packet(&ack_pkt).unwrap();
+        assert!(mgr.process_outbound_tcp_in_place(&mut ack_pkt, &ack_p, false));
+        assert_eq!(read_tcp_window(&ack_pkt, &ack_p), Some(1024));
     }
 
     #[test]

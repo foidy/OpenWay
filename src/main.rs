@@ -26,15 +26,17 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use benchmark::{
-    probe_services_with_warp, run_strategy_benchmark, test_single_strategy, BenchmarkSummary,
-    ServiceProbeResult, SingleStrategyTestResult,
+    cancel_service_tune, extract_service_results_from_probes, is_strategy_test_busy,
+    probe_services_with_warp, run_strategy_benchmark, test_single_strategy, tune_service_strategy,
+    BenchmarkSummary, ServiceProbeResult, ServiceTuneResult, SingleStrategyTestResult,
 };
 use config::{
     apply_hub_sync, build_profile_backup, create_user_site_entry, find_adblock_domain_coverage,
-    find_domain_coverage, load_config, parse_bulk_exact_domains, parse_bulk_site_inputs,
-    parse_exact_domain, parse_profile_backup_json, parse_site_input, save_config,
-    AdBlockCoverageInfo, AdBlockSource, AdBlockUserRule, AppConfig, CloseAction, ExternalSource,
-    IpRuleEntry, ProbeTarget, ProfileSummary, SiteListKind, SitePreviewResponse, SourceKind,
+    find_domain_coverage, is_valid_route_override_key, load_config, parse_bulk_exact_domains,
+    parse_bulk_site_inputs, parse_exact_domain, parse_profile_backup_json, parse_site_input,
+    sanitize_user_settings, save_config, AdBlockCoverageInfo, AdBlockSource, AdBlockUserRule,
+    AppConfig, CloseAction, ExternalSource, IpRuleEntry, ProbeTarget, ProfileSummary,
+    ServiceRouteOverride, SiteListKind, SitePreviewResponse, SourceKind, StartInTrayMode,
     UserSiteEntry,
 };
 use diagnostics::{
@@ -275,8 +277,23 @@ struct AppState {
     ui_theme_dark: AtomicBool,
     ui_theme_hc: AtomicBool,
     ui_theme_oled: AtomicBool,
+    close_to_tray: AtomicBool,
     last_update_info: std::sync::Mutex<Option<AppUpdateInfo>>,
     pending_import_profile_path: std::sync::Mutex<Option<std::path::PathBuf>>,
+}
+
+fn sync_window_atomics_from_config(state: &AppState, cfg: &AppConfig) {
+    state
+        .ui_theme_dark
+        .store(cfg.theme_mode != "light", Ordering::SeqCst);
+    state.ui_theme_hc.store(cfg.high_contrast, Ordering::SeqCst);
+    state
+        .ui_theme_oled
+        .store(cfg.theme == "oled", Ordering::SeqCst);
+    state.close_to_tray.store(
+        cfg.close_action == CloseAction::MinimizeToTray,
+        Ordering::SeqCst,
+    );
 }
 
 fn refresh_adblock_configured_rules(state: &AppState, cfg: &AppConfig) {
@@ -951,12 +968,12 @@ fn create_main_window(app: &AppHandle) {
         let app_handle_close = app.clone();
         window.on_window_event(move |event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let close_action = app_handle_close
+                let minimize_to_tray = app_handle_close
                     .try_state::<AppState>()
-                    .and_then(|s| s.config.try_lock().ok().map(|c| c.close_action))
-                    .unwrap_or(CloseAction::MinimizeToTray);
+                    .map(|s| s.close_to_tray.load(Ordering::SeqCst))
+                    .unwrap_or(true);
 
-                if close_action == CloseAction::MinimizeToTray {
+                if minimize_to_tray {
                     api.prevent_close();
                     hide_main_window_to_tray(&app_handle_close);
                 } else {
@@ -1004,10 +1021,12 @@ fn get_hub_installed_cmd() -> bool {
 
 #[tauri::command]
 async fn set_autostart_cmd(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
-    tokio::task::spawn_blocking(move || autostart::set_autostart_enabled(enabled))
-        .await
-        .map_err(|e| e.to_string())??;
-    let actual = autostart::is_autostart_enabled();
+    let actual = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        autostart::set_autostart_enabled(enabled)?;
+        Ok(autostart::is_autostart_enabled())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let mut cfg = state.config.lock().await;
     cfg.autostart = actual;
     save_config(&cfg)?;
@@ -1198,6 +1217,9 @@ async fn get_hub_sync(state: State<'_, AppState>) -> Result<HubSyncFastPayload, 
         if let Some(hc) = payload.high_contrast {
             cfg.high_contrast = hc;
         }
+        if let Some(rm) = payload.reduce_motion {
+            cfg.reduce_motion = rm;
+        }
         if let Some(ref l) = payload.language {
             if cfg.language != *l {
                 cfg.language = l.clone();
@@ -1227,6 +1249,41 @@ async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     Ok(cfg.clone())
 }
 
+fn adblock_rules_config_changed(old: &AppConfig, new: &AppConfig) -> bool {
+    old.user_include_enabled != new.user_include_enabled
+        || old.user_sites != new.user_sites
+        || old.user_site_groups != new.user_site_groups
+        || old.adblock_groups != new.adblock_groups
+        || old.adblock_sources != new.adblock_sources
+        || old.adblock_user_rules != new.adblock_user_rules
+}
+
+fn engine_runtime_config_changed(old: &AppConfig, new: &AppConfig) -> bool {
+    old.active_strategy_id != new.active_strategy_id
+        || old.filter_mode != new.filter_mode
+        || old.game_filter_enabled != new.game_filter_enabled
+        || (new.game_filter_enabled && old.game_filter_ports != new.game_filter_ports)
+        || old.auto_hostlist_enabled != new.auto_hostlist_enabled
+        || old.youtube_ws_enabled != new.youtube_ws_enabled
+        || old.doh_enabled != new.doh_enabled
+        || old.doh_provider != new.doh_provider
+        || old.user_include_enabled != new.user_include_enabled
+        || old.user_exclude_enabled != new.user_exclude_enabled
+        || old.quic_mode != new.quic_mode
+        || old.adblock_enabled != new.adblock_enabled
+        || old.hosts_managed_enabled != new.hosts_managed_enabled
+        || old.strategies != new.strategies
+        || old.site_groups != new.site_groups
+        || old.user_site_groups != new.user_site_groups
+        || old.user_sites != new.user_sites
+        || old.ip_rules != new.ip_rules
+        || old.ip_groups != new.ip_groups
+        || old.sources != new.sources
+        || old.adblock_groups != new.adblock_groups
+        || old.adblock_user_rules != new.adblock_user_rules
+        || old.adblock_sources != new.adblock_sources
+}
+
 #[tauri::command]
 async fn save_config_cmd(
     app: AppHandle,
@@ -1234,7 +1291,11 @@ async fn save_config_cmd(
     mut new_config: AppConfig,
 ) -> Result<AppConfig, String> {
     let mut guard = state.config.lock().await;
+    // Preserve backend/device-owned fields so stale UI snapshots cannot clobber them
     new_config.first_run_tuned = guard.first_run_tuned;
+    new_config.autostart = guard.autostart;
+    new_config.warp_tos_accepted = guard.warp_tos_accepted;
+    sanitize_user_settings(&mut new_config);
     apply_hub_sync(&mut new_config);
     save_config(&new_config)?;
     for old_src in &guard.sources {
@@ -1242,38 +1303,73 @@ async fn save_config_cmd(
             delete_external_source_cache(&old_src.id);
         }
     }
-    let warp_rules_changed = guard.warp_routing_mode != new_config.warp_routing_mode
-        || guard.warp_exclude_ru_tlds != new_config.warp_exclude_ru_tlds
-        || guard.warp_force_masque_h2 != new_config.warp_force_masque_h2
-        || warp::collect_warp_exclude_rules(&guard)
-            != warp::collect_warp_exclude_rules(&new_config);
-    let needs_restart = guard.game_filter_enabled != new_config.game_filter_enabled
-        || guard.game_filter_ports != new_config.game_filter_ports
-        || guard.doh_enabled != new_config.doh_enabled
-        || guard.adblock_enabled != new_config.adblock_enabled
-        || guard.youtube_ws_enabled != new_config.youtube_ws_enabled
-        || engine::config_has_include_cidrs(&guard)
-            != engine::config_has_include_cidrs(&new_config)
-        || engine::config_needs_roblox_udp(&guard)
-            != engine::config_needs_roblox_udp(&new_config);
+    for old_ab in &guard.adblock_sources {
+        if !new_config.adblock_sources.iter().any(|s| s.id == old_ab.id) {
+            delete_adblock_source_cache(&old_ab.id);
+        }
+    }
+    let warp_connected = state.warp.is_connected_cached();
+    let warp_rules_changed = warp_connected
+        && (guard.warp_routing_mode != new_config.warp_routing_mode
+            || guard.warp_exclude_ru_tlds != new_config.warp_exclude_ru_tlds
+            || guard.warp_force_masque_h2 != new_config.warp_force_masque_h2
+            || warp::collect_warp_exclude_rules(&guard)
+                != warp::collect_warp_exclude_rules(&new_config));
+    let adblock_changed = adblock_rules_config_changed(&guard, &new_config);
+    let engine_changed = engine_runtime_config_changed(&guard, &new_config);
+    let doh_changed = guard.doh_enabled != new_config.doh_enabled
+        || guard.doh_provider != new_config.doh_provider;
+    let tg_proxy_changed = guard.tg_proxy_enabled != new_config.tg_proxy_enabled
+        || guard.tg_proxy_port != new_config.tg_proxy_port;
+    let auto_pause_disabled = guard.auto_pause_on_vpn && !new_config.auto_pause_on_vpn;
     *guard = new_config.clone();
-    refresh_adblock_configured_rules(&state, &guard);
+    sync_window_atomics_from_config(&state, &guard);
+    if auto_pause_disabled {
+        state.vpn_auto_paused.store(false, Ordering::SeqCst);
+    }
+    if doh_changed {
+        benchmark::clear_youtube_ggc_cache();
+    }
+    if adblock_changed {
+        refresh_adblock_configured_rules(&state, &guard);
+    }
 
-    if state.engine.is_running() {
+    if engine_changed && state.engine.is_running() {
         if guard.needs_mandatory_retune() {
             let _ = state.engine.stop();
-        } else if needs_restart {
-            let _ = state.engine.start(&guard, None);
         } else {
+            // hot_reload_config compares compute_filter_signature and reopens handles only when needed
             state.engine.hot_reload_config(&guard);
         }
     }
-    if guard.tg_proxy_enabled {
-        let _ = state.tg_proxy.start(guard.tg_proxy_port).await;
-    } else {
-        state.tg_proxy.stop();
+    if tg_proxy_changed {
+        if guard.tg_proxy_enabled {
+            match state.tg_proxy.start(guard.tg_proxy_port).await {
+                Ok(s) => state.engine.push_log(
+                    "success",
+                    if is_english() {
+                        format!("Local Telegram Desktop proxy started on 127.0.0.1:{}", s.port)
+                    } else {
+                        format!(
+                            "Локальный прокси для Telegram Desktop запущен на 127.0.0.1:{}",
+                            s.port
+                        )
+                    },
+                ),
+                Err(err) => state.engine.push_log("warn", err),
+            }
+        } else {
+            state.tg_proxy.stop();
+            state.engine.push_log(
+                "info",
+                loc(
+                    "Локальный прокси для Telegram Desktop остановлен",
+                    "Local Telegram Desktop proxy stopped",
+                ),
+            );
+        }
     }
-    if warp_rules_changed && state.warp.is_connected_cached() {
+    if warp_rules_changed {
         let warp_mgr = Arc::clone(&state.warp);
         let engine_ref = Arc::clone(&state.engine);
         let cfg_clone = guard.clone();
@@ -1296,57 +1392,65 @@ async fn reset_config_cmd(
 ) -> Result<AppConfig, String> {
     let defaults = AppConfig::default();
     let mut guard = state.config.lock().await;
-    let prev_filter_mode = guard.filter_mode;
-    let prev_quic_mode = guard.quic_mode;
-    let prev_doh = guard.doh_enabled;
-    let prev_youtube_ws = guard.youtube_ws_enabled;
-    let prev_game_ports = guard.game_filter_ports.clone();
     let prev_tg_port = guard.tg_proxy_port;
     let prev_warp_mode = guard.warp_routing_mode;
     let prev_warp_ru = guard.warp_exclude_ru_tlds;
     let prev_warp_h2 = guard.warp_force_masque_h2;
 
-    guard.theme = defaults.theme;
-    guard.theme_mode = defaults.theme_mode;
-    guard.high_contrast = defaults.high_contrast;
-    guard.reduce_motion = defaults.reduce_motion;
-    guard.sync_with_hub = defaults.sync_with_hub;
-    guard.auto_update = defaults.auto_update;
-    guard.auto_start_bypass = defaults.auto_start_bypass;
-    guard.auto_pause_on_vpn = defaults.auto_pause_on_vpn;
-    guard.show_tray_status_icon = defaults.show_tray_status_icon;
-    guard.auto_sync_sources = defaults.auto_sync_sources;
-    guard.start_minimized = defaults.start_minimized;
-    guard.close_action = defaults.close_action;
-    guard.quic_mode = defaults.quic_mode;
-    guard.doh_enabled = defaults.doh_enabled;
-    guard.doh_provider = defaults.doh_provider;
-    guard.auto_hostlist_enabled = defaults.auto_hostlist_enabled;
-    guard.youtube_ws_enabled = defaults.youtube_ws_enabled;
-    guard.game_filter_ports = defaults.game_filter_ports;
-    guard.tg_proxy_port = defaults.tg_proxy_port;
-    guard.warp_routing_mode = defaults.warp_routing_mode;
-    guard.warp_exclude_ru_tlds = defaults.warp_exclude_ru_tlds;
-    guard.warp_force_masque_h2 = defaults.warp_force_masque_h2;
-    guard.filter_mode = defaults.filter_mode;
+    let mut next = guard.clone();
+    next.theme = defaults.theme;
+    next.theme_mode = defaults.theme_mode;
+    next.high_contrast = defaults.high_contrast;
+    next.reduce_motion = defaults.reduce_motion;
+    next.sync_with_hub = defaults.sync_with_hub;
+    next.auto_update = defaults.auto_update;
+    next.auto_start_bypass = defaults.auto_start_bypass;
+    next.auto_pause_on_vpn = defaults.auto_pause_on_vpn;
+    next.show_tray_status_icon = defaults.show_tray_status_icon;
+    next.auto_sync_sources = defaults.auto_sync_sources;
+    next.start_minimized = defaults.start_minimized;
+    next.start_in_tray_mode = defaults.start_in_tray_mode;
+    next.close_action = defaults.close_action;
+    next.quic_mode = defaults.quic_mode;
+    next.doh_enabled = defaults.doh_enabled;
+    next.doh_provider = defaults.doh_provider;
+    next.auto_hostlist_enabled = defaults.auto_hostlist_enabled;
+    next.youtube_ws_enabled = defaults.youtube_ws_enabled;
+    next.game_filter_ports = defaults.game_filter_ports;
+    next.tg_proxy_port = defaults.tg_proxy_port;
+    next.warp_routing_mode = defaults.warp_routing_mode;
+    next.warp_exclude_ru_tlds = defaults.warp_exclude_ru_tlds;
+    next.warp_force_masque_h2 = defaults.warp_force_masque_h2;
+    next.filter_mode = defaults.filter_mode;
 
-    apply_hub_sync(&mut guard);
-    save_config(&guard)?;
+    sanitize_user_settings(&mut next);
+    apply_hub_sync(&mut next);
+    save_config(&next)?;
 
-    let needs_engine_restart = prev_filter_mode != guard.filter_mode
-        || prev_quic_mode != guard.quic_mode
-        || prev_doh != guard.doh_enabled
-        || prev_youtube_ws != guard.youtube_ws_enabled
-        || prev_game_ports != guard.game_filter_ports;
-    if state.engine.is_running() {
-        if needs_engine_restart {
-            let _ = state.engine.start(&guard, None);
-        } else {
-            state.engine.hot_reload_config(&guard);
-        }
+    let engine_changed = engine_runtime_config_changed(&guard, &next);
+    *guard = next;
+    sync_window_atomics_from_config(&state, &guard);
+    state.vpn_auto_paused.store(false, Ordering::SeqCst);
+    benchmark::clear_youtube_ggc_cache();
+
+    if engine_changed && state.engine.is_running() {
+        state.engine.hot_reload_config(&guard);
     }
     if guard.tg_proxy_enabled && prev_tg_port != guard.tg_proxy_port {
-        let _ = state.tg_proxy.start(guard.tg_proxy_port).await;
+        match state.tg_proxy.start(guard.tg_proxy_port).await {
+            Ok(s) => state.engine.push_log(
+                "success",
+                if is_english() {
+                    format!("Local Telegram Desktop proxy restarted on 127.0.0.1:{}", s.port)
+                } else {
+                    format!(
+                        "Локальный прокси для Telegram Desktop перезапущен на 127.0.0.1:{}",
+                        s.port
+                    )
+                },
+            ),
+            Err(err) => state.engine.push_log("warn", err),
+        }
     }
     let warp_changed = prev_warp_mode != guard.warp_routing_mode
         || prev_warp_ru != guard.warp_exclude_ru_tlds
@@ -1391,11 +1495,6 @@ struct ImportProfileResult {
 }
 
 #[cfg(windows)]
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-#[cfg(windows)]
 fn show_profile_file_dialog(
     save_mode: bool,
     owner_hwnd: Option<isize>,
@@ -1433,11 +1532,11 @@ fn show_profile_file_dialog(
                 d.into()
             };
 
-            let title_w = to_wide_null(title);
+            let title_w = ecosystem::to_wide(title);
             let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
 
-            let filter_name_w = to_wide_null(filter_name);
-            let filter_spec_w = to_wide_null("*.json");
+            let filter_name_w = ecosystem::to_wide(filter_name);
+            let filter_spec_w = ecosystem::to_wide("*.json");
             let spec = [COMDLG_FILTERSPEC {
                 pszName: PCWSTR(filter_name_w.as_ptr()),
                 pszSpec: PCWSTR(filter_spec_w.as_ptr()),
@@ -1445,11 +1544,11 @@ fn show_profile_file_dialog(
             let _ = dialog.SetFileTypes(&spec);
             let _ = dialog.SetFileTypeIndex(1);
 
-            let def_ext_w = to_wide_null("json");
+            let def_ext_w = ecosystem::to_wide("json");
             let _ = dialog.SetDefaultExtension(PCWSTR(def_ext_w.as_ptr()));
 
             if let Some(name) = default_filename {
-                let name_w = to_wide_null(name);
+                let name_w = ecosystem::to_wide(name);
                 let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
             }
 
@@ -1681,23 +1780,12 @@ async fn apply_import_profile_cmd(
     let mut imported = parsed.config;
     let summary = parsed.summary;
 
-    if imported.sync_with_hub && !is_foidy_hub_installed() {
-        imported.sync_with_hub = false;
-    }
-
-    let want_autostart = imported.autostart;
-    let actual_autostart = tokio::task::spawn_blocking(move || {
-        let _ = autostart::set_autostart_enabled(want_autostart);
-        autostart::is_autostart_enabled()
-    })
-    .await
-    .unwrap_or(false);
-    imported.autostart = actual_autostart;
-
+    sanitize_user_settings(&mut imported);
     apply_hub_sync(&mut imported);
 
     let mut guard = state.config.lock().await;
-    // Keep this device's own Cloudflare ToS consent rather than overwriting from an external profile
+    // Keep device-local autostart and Cloudflare ToS consent rather than altering them from an external profile
+    imported.autostart = guard.autostart;
     imported.warp_tos_accepted = guard.warp_tos_accepted;
     save_config(&imported)?;
 
@@ -1719,6 +1807,9 @@ async fn apply_import_profile_cmd(
     }
 
     *guard = imported.clone();
+    sync_window_atomics_from_config(&state, &guard);
+    state.vpn_auto_paused.store(false, Ordering::SeqCst);
+    benchmark::clear_youtube_ggc_cache();
     refresh_adblock_configured_rules(&state, &guard);
 
     if state.engine.is_running() {
@@ -1729,7 +1820,20 @@ async fn apply_import_profile_cmd(
         }
     }
     if guard.tg_proxy_enabled {
-        let _ = state.tg_proxy.start(guard.tg_proxy_port).await;
+        match state.tg_proxy.start(guard.tg_proxy_port).await {
+            Ok(s) => state.engine.push_log(
+                "success",
+                if is_english() {
+                    format!("Local Telegram Desktop proxy started on 127.0.0.1:{}", s.port)
+                } else {
+                    format!(
+                        "Локальный прокси для Telegram Desktop запущен на 127.0.0.1:{}",
+                        s.port
+                    )
+                },
+            ),
+            Err(err) => state.engine.push_log("warn", err),
+        }
     } else {
         state.tg_proxy.stop();
     }
@@ -1759,9 +1863,14 @@ fn get_tg_proxy_snapshot_cmd(state: State<'_, AppState>) -> TgProxySnapshot {
 }
 
 #[tauri::command]
-fn open_tg_proxy_link_cmd(state: State<'_, AppState>) -> Result<(), String> {
+async fn open_tg_proxy_link_cmd(state: State<'_, AppState>) -> Result<(), String> {
     let snap = state.tg_proxy.snapshot();
-    let port = if snap.port == 0 { 1080 } else { snap.port };
+    let port = if snap.running && snap.port >= 1024 {
+        snap.port
+    } else {
+        let cfg_port = state.config.lock().await.tg_proxy_port;
+        if cfg_port >= 1024 { cfg_port } else { 1080 }
+    };
     let uri = format!("tg://socks?server=127.0.0.1&port={port}");
     open::that(&uri).map_err(|e| {
         if is_english() {
@@ -1854,7 +1963,21 @@ async fn perform_warp_toggle(
                 )
                 .to_string(),
             );
-            if state.engine.start(&cfg, None).is_ok() {
+            let mut temp_cfg = cfg.clone();
+            temp_cfg.user_include_enabled = true;
+            temp_cfg.user_sites.push(UserSiteEntry {
+                id: "warp-handshake-cf".to_string(),
+                label: "Cloudflare WARP".to_string(),
+                domain: "cloudflareclient.com".to_string(),
+                original_url: None,
+                related_domains: vec!["engage.cloudflareclient.com".to_string()],
+                enabled: true,
+                list_kind: SiteListKind::Include,
+                group_id: None,
+                tags: Vec::new(),
+                note: String::new(),
+            });
+            if state.engine.start(&temp_cfg, None).is_ok() {
                 temp_started_for_handshake = true;
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
@@ -2072,8 +2195,11 @@ fn get_adblock_rule_count_cmd(state: State<'_, AppState>) -> usize {
 }
 
 #[tauri::command]
-fn get_engine_snapshot(state: State<'_, AppState>) -> EngineSnapshot {
-    state.engine.snapshot()
+async fn get_engine_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+    let eng = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || eng.snapshot())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2132,8 +2258,11 @@ async fn stop_bypass(state: State<'_, AppState>) -> Result<EngineSnapshot, Strin
 }
 
 #[tauri::command]
-fn get_engine_logs(state: State<'_, AppState>) -> Vec<LogEntry> {
-    state.engine.get_logs()
+async fn get_engine_logs(state: State<'_, AppState>) -> Result<Vec<LogEntry>, String> {
+    let eng = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || eng.get_logs())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2142,8 +2271,11 @@ fn clear_engine_logs(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn get_recent_domains(state: State<'_, AppState>) -> Vec<RecentDomainEntry> {
-    state.engine.get_recent_domains()
+async fn get_recent_domains(state: State<'_, AppState>) -> Result<Vec<RecentDomainEntry>, String> {
+    let eng = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || eng.get_recent_domains())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2151,11 +2283,18 @@ fn clear_recent_domains(state: State<'_, AppState>) {
     state.engine.clear_recent_domains();
 }
 
-fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> String {
+fn build_network_diagnostic_report(
+    cfg: &AppConfig,
+    engine: &EngineBridge,
+    warp: &WarpManager,
+    tg_proxy: &TgProxyManager,
+) -> String {
     let snap = engine.snapshot();
     let recent = engine.get_recent_domains();
     let logs = engine.get_logs();
     let filter_summary = engine.get_filter_summary();
+    let warp_snap = warp.cached_snapshot();
+    let tg_snap = tg_proxy.snapshot();
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
 
     let mut out = String::with_capacity(8192);
@@ -2168,6 +2307,20 @@ fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> St
         snap.packets_inspected,
         snap.packets_desynced,
         snap.adblock_blocked,
+    ));
+    out.push_str(&format!(
+        "WARP: {:?} (installed={}, routing={:?}, exclude_ru={}, force_h2={}) | TG Proxy: {} (127.0.0.1:{})\n",
+        warp_snap.state,
+        warp_snap.installed,
+        cfg.warp_routing_mode,
+        cfg.warp_exclude_ru_tlds,
+        cfg.warp_force_masque_h2,
+        if tg_snap.running { "RUNNING" } else { "STOPPED" },
+        if tg_snap.running && tg_snap.port >= 1024 {
+            tg_snap.port
+        } else {
+            cfg.tg_proxy_port
+        },
     ));
 
     if let Some(strat) = cfg.strategies.iter().find(|s| s.id == cfg.active_strategy_id) {
@@ -2184,13 +2337,21 @@ fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> St
             strat.syndata_enabled,
             strat.udp_cutoff,
         ));
+        if !strat.route_overrides.is_empty() {
+            let ovs: Vec<String> = strat
+                .route_overrides
+                .iter()
+                .map(|ov| format!("{}={} ({})", ov.service_key, ov.strategy_id, ov.strategy_name))
+                .collect();
+            out.push_str(&format!("Route Overrides: {}\n", ovs.join(", ")));
+        }
     }
 
     if !filter_summary.is_empty() {
         out.push_str(&format!("WinDivert Filters: {filter_summary}\n"));
     }
     out.push_str(&format!(
-        "Settings: filter_mode={:?} quic_mode={:?} game_filter={} ({}) doh={} ({}) adblock={} auto_hostlist={} youtube_ws={}\n",
+        "Settings: filter_mode={:?} quic_mode={:?} game_filter={} ({}) doh={} ({}) adblock={} hosts_managed={} auto_hostlist={} youtube_ws={}\n",
         cfg.filter_mode,
         cfg.quic_mode,
         cfg.game_filter_enabled,
@@ -2198,9 +2359,16 @@ fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> St
         cfg.doh_enabled,
         cfg.doh_provider,
         cfg.adblock_enabled,
+        cfg.hosts_managed_enabled,
         cfg.auto_hostlist_enabled,
         cfg.youtube_ws_enabled,
     ));
+    let svc = engine.service_status();
+    let ignore_managed_warp = warp.is_managed_active() || warp.is_active_or_connecting();
+    let diag = run_diagnostics(snap.running, cfg.doh_enabled, &svc, ignore_managed_warp);
+    if let Some(dns_check) = diag.checks.iter().find(|c| c.id == "dns") {
+        out.push_str(&format!("System DNS ({}): {}\n", dns_check.status, dns_check.detail));
+    }
 
     let enabled_groups: Vec<String> = cfg
         .site_groups
@@ -2278,13 +2446,25 @@ fn build_network_diagnostic_report(cfg: &AppConfig, engine: &EngineBridge) -> St
 #[tauri::command]
 async fn export_network_report_cmd(state: State<'_, AppState>) -> Result<String, String> {
     let cfg = state.config.lock().await.clone();
-    Ok(build_network_diagnostic_report(&cfg, &state.engine))
+    let eng = Arc::clone(&state.engine);
+    let warp = Arc::clone(&state.warp);
+    let tg = Arc::clone(&state.tg_proxy);
+    tokio::task::spawn_blocking(move || build_network_diagnostic_report(&cfg, &eng, &warp, &tg))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn save_network_report_cmd(state: State<'_, AppState>) -> Result<String, String> {
     let cfg = state.config.lock().await.clone();
-    let report = build_network_diagnostic_report(&cfg, &state.engine);
+    let eng = Arc::clone(&state.engine);
+    let warp = Arc::clone(&state.warp);
+    let tg = Arc::clone(&state.tg_proxy);
+    let report = tokio::task::spawn_blocking(move || {
+        build_network_diagnostic_report(&cfg, &eng, &warp, &tg)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let filename = format!("FoidyOpenWay-network-{stamp}.txt");
 
@@ -2306,8 +2486,11 @@ async fn save_network_report_cmd(state: State<'_, AppState>) -> Result<String, S
 }
 
 #[tauri::command]
-fn get_driver_status(state: State<'_, AppState>) -> DriverStatus {
-    state.engine.check_driver_with_service_state()
+async fn get_driver_status(state: State<'_, AppState>) -> Result<DriverStatus, String> {
+    let eng = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || eng.check_driver_with_service_state())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2875,6 +3058,9 @@ async fn refresh_source_cmd(
 async fn probe_services_cmd(
     state: State<'_, AppState>,
 ) -> Result<Vec<ServiceProbeResult>, String> {
+    if is_strategy_test_busy() {
+        return Ok(Vec::new());
+    }
     let targets: Vec<ProbeTarget> = {
         let cfg = state.config.lock().await;
         cfg.probe_targets.clone()
@@ -2888,6 +3074,9 @@ async fn probe_single_service_cmd(
     state: State<'_, AppState>,
     target_id: String,
 ) -> Result<Option<ServiceProbeResult>, String> {
+    if is_strategy_test_busy() {
+        return Ok(None);
+    }
     let target: Option<ProbeTarget> = {
         let cfg = state.config.lock().await;
         cfg.probe_targets
@@ -2927,7 +3116,11 @@ async fn run_benchmark_cmd(
     cfg_copy.onboarding_completed = true;
     let summary = run_strategy_benchmark(&app, Arc::clone(&state.engine), &mut cfg_copy).await?;
     let mut cfg = state.config.lock().await;
-    *cfg = cfg_copy;
+    cfg.onboarding_completed = true;
+    cfg.first_run_tuned = cfg_copy.first_run_tuned;
+    cfg.benchmark_targets_snapshot = cfg_copy.benchmark_targets_snapshot;
+    cfg.strategies = cfg_copy.strategies;
+    cfg.active_strategy_id = cfg_copy.active_strategy_id;
     save_config(&cfg)?;
     sync_tray_ui(&state, &cfg);
     Ok(summary)
@@ -2956,13 +3149,247 @@ async fn test_single_strategy_cmd(
     let result = test_single_strategy(Arc::clone(&state.engine), &cfg_snapshot, &strategy_id).await?;
     {
         let mut cfg = state.config.lock().await;
-        if let Some(strat) = cfg.strategies.iter_mut().find(|s| s.id == result.strategy_id) {
+        let svc_results = extract_service_results_from_probes(&result.probes);
+        let mut next_cfg = cfg.clone();
+        if let Some(strat) = next_cfg.strategies.iter_mut().find(|s| s.id == result.strategy_id) {
             strat.last_score = Some(result.score);
             strat.last_latency_ms = result.avg_latency_ms;
-            save_config(&cfg)?;
+            strat.service_results.extend(svc_results);
+            save_config(&next_cfg)?;
+            *cfg = next_cfg;
         }
     }
     Ok(result)
+}
+
+#[tauri::command]
+async fn tune_service_strategy_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    service_key: String,
+) -> Result<ServiceTuneResult, String> {
+    let clean_key = service_key.trim().to_ascii_lowercase();
+    if !is_valid_route_override_key(&clean_key) {
+        return Err(loc(
+            "Неподдерживаемый сервис для подбора маршрута",
+            "Unsupported service for route tuning",
+        )
+        .to_string());
+    }
+    if state.warp.is_active_or_connecting() {
+        return Err(loc(
+            "Сначала отключите Cloudflare WARP, чтобы подобрать маршрут",
+            "Disconnect Cloudflare WARP first to tune a service route",
+        )
+        .to_string());
+    }
+    if !check_driver_status().installed {
+        return Err(loc(
+            "Сетевой драйвер ещё не установлен",
+            "Network driver is not installed yet",
+        )
+        .to_string());
+    }
+
+    let cfg_snapshot = state.config.lock().await.clone();
+    let (mut result, was_running) = tune_service_strategy(
+        &app,
+        Arc::clone(&state.engine),
+        &cfg_snapshot,
+        &clean_key,
+    )
+    .await?;
+
+    if result.applied {
+        let mut cfg = state.config.lock().await;
+        if cfg.active_strategy_id != result.active_strategy_id {
+            result.applied = false;
+            if !result.tested_results.is_empty() {
+                let mut next_cfg = cfg.clone();
+                for (strat_id, check) in &result.tested_results {
+                    if let Some(s) = next_cfg.strategies.iter_mut().find(|s| s.id == *strat_id) {
+                        s.service_results.insert(clean_key.clone(), check.clone());
+                    }
+                }
+                if save_config(&next_cfg).is_ok() {
+                    *cfg = next_cfg;
+                }
+            }
+            if was_running && state.engine.is_running() {
+                state.engine.hot_reload_config(&cfg);
+            } else if !was_running {
+                let _ = state.engine.stop();
+            }
+            return Ok(result);
+        }
+
+        if let (Some(ov_id), Some(ov_name)) = (
+            result.override_strategy_id.clone(),
+            result.override_strategy_name.clone(),
+        ) {
+            let mut next_cfg = cfg.clone();
+            for (strat_id, check) in &result.tested_results {
+                if let Some(s) = next_cfg.strategies.iter_mut().find(|s| s.id == *strat_id) {
+                    s.service_results.insert(clean_key.clone(), check.clone());
+                }
+            }
+            if let Some(active) = next_cfg
+                .strategies
+                .iter_mut()
+                .find(|s| s.id == result.active_strategy_id)
+            {
+                active
+                    .route_overrides
+                    .retain(|ov| ov.service_key != clean_key);
+                active.route_overrides.push(ServiceRouteOverride {
+                    service_key: clean_key.clone(),
+                    strategy_id: ov_id,
+                    strategy_name: ov_name.clone(),
+                });
+            }
+            if let Err(err) = save_config(&next_cfg) {
+                if was_running && state.engine.is_running() {
+                    state.engine.hot_reload_config(&cfg);
+                } else if !was_running {
+                    let _ = state.engine.stop();
+                }
+                return Err(err);
+            }
+            *cfg = next_cfg;
+            if was_running {
+                if state.engine.is_running() {
+                    state.engine.hot_reload_config(&cfg);
+                } else {
+                    let _ = state.engine.start(&cfg, None);
+                }
+            } else {
+                let _ = state.engine.stop();
+            }
+            let svc_label = match clean_key.as_str() {
+                "youtube" => "YouTube",
+                "discord" => "Discord",
+                "cloudflare" => "Cloudflare",
+                "spotify" => "Spotify",
+                other => other,
+            };
+            state.engine.push_log(
+                "success",
+                if is_english() {
+                    format!(
+                        "Dedicated route for {svc_label}: \"{ov_name}\"{}",
+                        result
+                            .latency_ms
+                            .map(|ms| format!(" ({ms} ms)"))
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "Отдельный маршрут для {svc_label}: «{ov_name}»{}",
+                        result
+                            .latency_ms
+                            .map(|ms| format!(" ({ms} мс)"))
+                            .unwrap_or_default()
+                    )
+                },
+            );
+            sync_tray_ui(&state, &cfg);
+        }
+    } else if !result.tested_results.is_empty() {
+        let mut cfg = state.config.lock().await;
+        let mut next_cfg = cfg.clone();
+        for (strat_id, check) in &result.tested_results {
+            if let Some(s) = next_cfg.strategies.iter_mut().find(|s| s.id == *strat_id) {
+                s.service_results.insert(clean_key.clone(), check.clone());
+            }
+        }
+        if save_config(&next_cfg).is_ok() {
+            *cfg = next_cfg;
+        }
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+fn cancel_service_tune_cmd() {
+    cancel_service_tune();
+}
+
+#[tauri::command]
+async fn set_service_route_override_cmd(
+    state: State<'_, AppState>,
+    strategy_id: Option<String>,
+    service_key: String,
+    override_strategy_id: Option<String>,
+) -> Result<AppConfig, String> {
+    let clean_key = service_key.trim().to_ascii_lowercase();
+    if !is_valid_route_override_key(&clean_key) {
+        return Err(loc(
+            "Неподдерживаемый сервис для отдельного маршрута",
+            "Unsupported service for route override",
+        )
+        .to_string());
+    }
+
+    let mut guard = state.config.lock().await;
+    let target_id = strategy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| guard.active_strategy_id.clone());
+
+    let resolved_override = match override_strategy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ov_id) => {
+            if ov_id == target_id {
+                return Err(loc(
+                    "Нельзя назначить стратегию самой себе",
+                    "Cannot assign a strategy as its own override",
+                )
+                .to_string());
+            }
+            let Some(ov_strat) = guard
+                .strategies
+                .iter()
+                .find(|s| s.builtin && s.id == ov_id)
+            else {
+                return Err(loc(
+                    "Выбранная стратегия для маршрута не найдена",
+                    "Selected override strategy was not found",
+                )
+                .to_string());
+            };
+            Some((ov_strat.id.clone(), ov_strat.name.clone()))
+        }
+        None => None,
+    };
+
+    let mut next_cfg = guard.clone();
+    let Some(target) = next_cfg.strategies.iter_mut().find(|s| s.id == target_id) else {
+        return Err(loc("Стратегия не найдена", "Strategy not found").to_string());
+    };
+
+    target
+        .route_overrides
+        .retain(|ov| ov.service_key != clean_key);
+    if let Some((ov_id, ov_name)) = resolved_override {
+        target.route_overrides.push(ServiceRouteOverride {
+            service_key: clean_key,
+            strategy_id: ov_id,
+            strategy_name: ov_name,
+        });
+    }
+
+    save_config(&next_cfg)?;
+    *guard = next_cfg;
+    if state.engine.is_running() && guard.active_strategy_id == target_id {
+        state.engine.hot_reload_config(&guard);
+    }
+    Ok(guard.clone())
 }
 
 #[tauri::command]
@@ -3440,6 +3867,9 @@ async fn emergency_reset_cmd(state: State<'_, AppState>) -> Result<String, Strin
     let msg = tokio::task::spawn_blocking(move || eng.emergency_reset_driver())
         .await
         .map_err(|e| e.to_string())??;
+    state.vpn_auto_paused.store(false, Ordering::SeqCst);
+    state.bypass_paused_by_warp.store(false, Ordering::SeqCst);
+    benchmark::clear_youtube_ggc_cache();
     let cfg = state.config.lock().await.clone();
     sync_tray_ui(&state, &cfg);
     Ok(msg)
@@ -3604,14 +4034,19 @@ fn main() {
         JUST_UPDATED.store(true, Ordering::SeqCst);
     }
 
-    let launched_minimized_arg =
-        std::env::args().any(|a| a == "--minimized" || a == "--autostart");
+    let launched_autostart_arg = std::env::args().any(|a| a == "--autostart");
+    let launched_minimized_arg = std::env::args().any(|a| a == "--minimized");
     let initial_cfg = load_config();
     let minimize_to_tray_enabled = initial_cfg.close_action == CloseAction::MinimizeToTray;
+    let should_start_in_tray = match initial_cfg.resolved_start_in_tray_mode() {
+        StartInTrayMode::Always => true,
+        StartInTrayMode::Autostart => launched_autostart_arg || launched_minimized_arg,
+        StartInTrayMode::Never => launched_minimized_arg,
+    };
     let start_in_tray = !launched_updated_arg
         && !initial_cfg.needs_mandatory_retune()
         && minimize_to_tray_enabled
-        && (launched_minimized_arg || initial_cfg.start_minimized);
+        && should_start_in_tray;
     START_HIDDEN_IN_TRAY.store(start_in_tray, Ordering::SeqCst);
 
     let engine = Arc::new(EngineBridge::new());
@@ -3625,20 +4060,63 @@ fn main() {
     let driver_installing = Arc::new(AtomicBool::new(false));
     let driver_already_installed = check_driver_status().installed;
 
+    let mut initial_vpn_auto_paused = false;
+    let mut initial_bypass_paused_by_warp = false;
     if service_ready_init
         && initial_cfg.auto_start_bypass
         && !initial_cfg.needs_mandatory_retune()
         && driver_already_installed
     {
-        if let Err(err) = engine.start(&initial_cfg, None) {
+        let boot_adapters = inspect_windows_up_vpn_adapters();
+        let warp_active_at_boot = warp::detect_warp_cli().is_some()
+            && boot_adapters
+                .iter()
+                .any(|(_, label)| *label == "Cloudflare WARP");
+        if warp_active_at_boot {
+            initial_bypass_paused_by_warp = true;
             engine.push_log(
-                "warn",
-                if is_english() {
-                    format!("Auto-start bypass failed: {err}")
-                } else {
-                    format!("Автозапуск обхода не выполнен: {err}")
-                },
+                "info",
+                loc(
+                    "[WARP] Туннель уже активен при запуске – основной DPI-обход приостановлен до отключения WARP",
+                    "[WARP] Tunnel already active at launch – DPI bypass paused until WARP disconnects",
+                ),
             );
+        } else {
+            let boot_vpn = if initial_cfg.auto_pause_on_vpn {
+                let mut v = detect_active_vpn();
+                if warp::detect_warp_cli().is_some() {
+                    strip_managed_warp_from_vpn_status(&mut v);
+                }
+                if v.active { Some(v) } else { None }
+            } else {
+                None
+            };
+            if let Some(vpn) = boot_vpn {
+                initial_vpn_auto_paused = true;
+                engine.push_log(
+                    "info",
+                    if is_english() {
+                        format!(
+                            "Bypass paused automatically at launch while VPN is active ({})",
+                            vpn.detected_vpns.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "Обход автоматически приостановлен при запуске на время работы VPN ({})",
+                            vpn.detected_vpns.join(", ")
+                        )
+                    },
+                );
+            } else if let Err(err) = engine.start(&initial_cfg, None) {
+                engine.push_log(
+                    "warn",
+                    if is_english() {
+                        format!("Auto-start bypass failed: {err}")
+                    } else {
+                        format!("Автозапуск обхода не выполнен: {err}")
+                    },
+                );
+            }
         }
     }
 
@@ -3653,8 +4131,8 @@ fn main() {
         warp: Arc::clone(&warp_mgr),
         warp_toggle_lock: Mutex::new(()),
         driver_installing: Arc::clone(&driver_installing),
-        vpn_auto_paused: AtomicBool::new(false),
-        bypass_paused_by_warp: AtomicBool::new(false),
+        vpn_auto_paused: AtomicBool::new(initial_vpn_auto_paused),
+        bypass_paused_by_warp: AtomicBool::new(initial_bypass_paused_by_warp),
         pending_warp_action: std::sync::Mutex::new(None),
         adblock_configured_rules: AtomicUsize::new(initial_ab_rules),
         tray: std::sync::Mutex::new(None),
@@ -3663,6 +4141,7 @@ fn main() {
         ui_theme_dark: AtomicBool::new(init_dark),
         ui_theme_hc: AtomicBool::new(init_hc),
         ui_theme_oled: AtomicBool::new(init_oled),
+        close_to_tray: AtomicBool::new(minimize_to_tray_enabled),
         last_update_info: std::sync::Mutex::new(None),
         pending_import_profile_path: std::sync::Mutex::new(None),
     };
@@ -3725,40 +4204,101 @@ fn main() {
                 tauri::async_runtime::spawn(async move {
                     let net_notify = Arc::new(tokio::sync::Notify::new());
                     let registered = register_windows_network_change_notify(Arc::clone(&net_notify));
-                    if !registered {
-                        return;
-                    }
                     let mut prev_vpn_adapters = tokio::task::spawn_blocking(inspect_windows_up_vpn_adapters)
                         .await
                         .unwrap_or_default();
+                    let mut prev_proxy_active = tokio::task::spawn_blocking(has_user_wininet_proxy)
+                        .await
+                        .unwrap_or(false);
+                    let mut last_emitted_vpn: Option<(bool, Vec<String>)> = None;
+                    let mut last_paused_check = std::time::Instant::now();
                     loop {
-                        net_notify.notified().await;
-                        tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                        let woke_by_net_event = if registered {
+                            tokio::select! {
+                                _ = net_notify.notified() => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                                    true
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => false,
+                            }
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            false
+                        };
                         let Some(st) = app_handle.try_state::<AppState>() else {
                             break;
                         };
+                        let was_auto_paused = st.vpn_auto_paused.load(Ordering::SeqCst);
+                        let was_warp_paused = st.bypass_paused_by_warp.load(Ordering::SeqCst);
+                        let engine_running = st.engine.is_running();
+                        let auto_pause_cfg = {
+                            let cfg = st.config.lock().await;
+                            cfg.auto_pause_on_vpn
+                        };
+
                         let Ok(curr_adapters) =
                             tokio::task::spawn_blocking(inspect_windows_up_vpn_adapters).await
                         else {
                             continue;
                         };
-                        let was_auto_paused = st.vpn_auto_paused.load(Ordering::SeqCst);
-                        let was_warp_paused = st.bypass_paused_by_warp.load(Ordering::SeqCst);
-                        if curr_adapters == prev_vpn_adapters && !was_auto_paused && !was_warp_paused
+                        let adapters_changed = curr_adapters != prev_vpn_adapters;
+                        if adapters_changed {
+                            benchmark::clear_youtube_ggc_cache();
+                            prev_vpn_adapters = curr_adapters;
+                        }
+
+                        if !woke_by_net_event {
+                            let need_auto_pause_poll =
+                                auto_pause_cfg && (engine_running || was_auto_paused);
+                            if !need_auto_pause_poll && !was_warp_paused {
+                                continue;
+                            }
+                            let proxy_now = if need_auto_pause_poll {
+                                tokio::task::spawn_blocking(has_user_wininet_proxy)
+                                    .await
+                                    .unwrap_or(false)
+                            } else {
+                                prev_proxy_active
+                            };
+                            let proxy_changed = proxy_now != prev_proxy_active;
+                            let active_proxy_needs_pause = need_auto_pause_poll
+                                && !was_auto_paused
+                                && proxy_now
+                                && engine_running;
+                            let paused_safety_recheck = (was_auto_paused || was_warp_paused)
+                                && last_paused_check.elapsed()
+                                    >= std::time::Duration::from_secs(30);
+                            if !adapters_changed
+                                && !proxy_changed
+                                && !active_proxy_needs_pause
+                                && !paused_safety_recheck
+                            {
+                                continue;
+                            }
+                            prev_proxy_active = proxy_now;
+                            if was_auto_paused || was_warp_paused {
+                                last_paused_check = std::time::Instant::now();
+                            }
+                        } else if !adapters_changed
+                            && !was_auto_paused
+                            && !was_warp_paused
+                            && !auto_pause_cfg
                         {
                             continue;
                         }
-                        if curr_adapters != prev_vpn_adapters {
-                            benchmark::clear_youtube_ggc_cache();
-                        }
-                        prev_vpn_adapters = curr_adapters;
+
                         let Ok(mut vpn) = tokio::task::spawn_blocking(detect_active_vpn).await else {
                             continue;
                         };
+                        prev_proxy_active = vpn.system_proxy.is_some();
                         if st.warp.is_managed_active() || st.warp.is_active_or_connecting() {
                             strip_managed_warp_from_vpn_status(&mut vpn);
                         }
-                        let _ = app_handle.emit("vpn-status-changed", &vpn);
+                        let vpn_sig = (vpn.active, vpn.detected_vpns.clone());
+                        if woke_by_net_event || last_emitted_vpn.as_ref() != Some(&vpn_sig) {
+                            last_emitted_vpn = Some(vpn_sig);
+                            let _ = app_handle.emit("vpn-status-changed", &vpn);
+                        }
 
                         let cfg = st.config.lock().await.clone();
                         if st.bypass_paused_by_warp.load(Ordering::SeqCst) && !st.warp.is_busy() {
@@ -4159,9 +4699,32 @@ fn main() {
                                 cfg.tg_proxy_enabled = !cfg.tg_proxy_enabled;
                                 let _ = save_config(&cfg);
                                 if cfg.tg_proxy_enabled {
-                                    let _ = st.tg_proxy.start(cfg.tg_proxy_port).await;
+                                    match st.tg_proxy.start(cfg.tg_proxy_port).await {
+                                        Ok(s) => st.engine.push_log(
+                                            "success",
+                                            if is_english() {
+                                                format!(
+                                                    "Local Telegram Desktop proxy started on 127.0.0.1:{}",
+                                                    s.port
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Локальный прокси для Telegram Desktop запущен на 127.0.0.1:{}",
+                                                    s.port
+                                                )
+                                            },
+                                        ),
+                                        Err(err) => st.engine.push_log("warn", err),
+                                    }
                                 } else {
                                     st.tg_proxy.stop();
+                                    st.engine.push_log(
+                                        "info",
+                                        loc(
+                                            "Локальный прокси для Telegram Desktop остановлен",
+                                            "Local Telegram Desktop proxy stopped",
+                                        ),
+                                    );
                                 }
                                 sync_tray_ui(&st, &cfg);
                                 let _ = app_handle.emit("tray-state-changed", ());
@@ -4209,8 +4772,16 @@ fn main() {
                     {
                         let app = tray.app_handle();
                         if let Some(w) = app.get_webview_window("main") {
-                            if w.is_visible().unwrap_or(false) {
-                                hide_main_window_to_tray(app);
+                            if w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) {
+                                let close_to_tray = app
+                                    .try_state::<AppState>()
+                                    .map(|s| s.close_to_tray.load(Ordering::SeqCst))
+                                    .unwrap_or(true);
+                                if close_to_tray {
+                                    hide_main_window_to_tray(app);
+                                } else {
+                                    let _ = w.minimize();
+                                }
                             } else {
                                 show_or_create_main_window(app);
                             }
@@ -4229,12 +4800,15 @@ fn main() {
                 );
                 tauri::image::Image::new_owned(small, w, h)
             });
-            let initial_icon_state: u8 =
-                if initial_cfg.show_tray_status_icon && engine.is_running() {
-                    1
-                } else {
-                    0
-                };
+            let initial_icon_state: u8 = if !initial_cfg.show_tray_status_icon {
+                0
+            } else if engine.is_running() {
+                1
+            } else if initial_vpn_auto_paused {
+                2
+            } else {
+                0
+            };
             let icon_active = if initial_icon_state == 1 {
                 icon_base.as_ref().map(|b| {
                     tauri::image::Image::new_owned(
@@ -4246,11 +4820,21 @@ fn main() {
             } else {
                 None
             };
-            let icon_paused = None;
-            if let Some(icon) = if initial_icon_state == 1 {
-                icon_active.as_ref().or(icon_base.as_ref())
+            let icon_paused = if initial_icon_state == 2 {
+                icon_base.as_ref().map(|b| {
+                    tauri::image::Image::new_owned(
+                        render_tray_icon_with_dot(b.rgba(), b.width(), b.height(), [245, 158, 11]),
+                        b.width(),
+                        b.height(),
+                    )
+                })
             } else {
-                icon_base.as_ref()
+                None
+            };
+            if let Some(icon) = match initial_icon_state {
+                1 => icon_active.as_ref().or(icon_base.as_ref()),
+                2 => icon_paused.as_ref().or(icon_base.as_ref()),
+                _ => icon_base.as_ref(),
             } {
                 tray_builder = tray_builder.icon(icon.clone());
             }
@@ -4332,6 +4916,9 @@ fn main() {
             probe_single_service_cmd,
             run_benchmark_cmd,
             test_single_strategy_cmd,
+            tune_service_strategy_cmd,
+            cancel_service_tune_cmd,
+            set_service_route_override_cmd,
             get_hosts_status_cmd,
             reset_hosts_to_default_cmd,
             get_hosts_editor_state_cmd,
@@ -4399,7 +4986,10 @@ fn collect_startup_sync_targets(cfg: &AppConfig) -> (Vec<ExternalSource>, Vec<Ad
 
 #[cfg(test)]
 mod tray_icon_tests {
-    use super::{collect_startup_sync_targets, downsample_rgba_to, render_tray_icon_with_dot};
+    use super::{
+        adblock_rules_config_changed, collect_startup_sync_targets, downsample_rgba_to,
+        engine_runtime_config_changed, render_tray_icon_with_dot,
+    };
     use crate::config::{AdBlockSource, AppConfig, ExternalSource, SiteListKind, SourceKind};
 
     #[test]
@@ -4504,5 +5094,54 @@ mod tray_icon_tests {
         assert_eq!(with_dot[idx + 1], 197);
         assert_eq!(with_dot[idx + 2], 94);
         assert_eq!(with_dot[idx + 3], 255);
+    }
+
+    #[test]
+    fn ui_only_config_changes_do_not_trigger_engine_or_adblock_reload() {
+        let base = AppConfig::default();
+        let mut ui_only = base.clone();
+        ui_only.theme = "oled".into();
+        ui_only.theme_mode = "light".into();
+        ui_only.language = "en".into();
+        ui_only.high_contrast = true;
+        ui_only.reduce_motion = true;
+        ui_only.show_tray_status_icon = true;
+        assert!(!engine_runtime_config_changed(&base, &ui_only));
+        assert!(!adblock_rules_config_changed(&base, &ui_only));
+
+        // Probe target and draft hosts changes must NOT trigger engine hot-reload
+        let mut probe_only = base.clone();
+        probe_only.probe_targets[0].enabled = !probe_only.probe_targets[0].enabled;
+        probe_only.hosts_custom_entries.push(crate::config::HostsCustomEntry {
+            id: "h1".into(),
+            ip: "1.1.1.1".into(),
+            domain: "example.com".into(),
+            comment: String::new(),
+            enabled: true,
+        });
+        assert!(!engine_runtime_config_changed(&base, &probe_only));
+
+        // Changing game_filter_ports while game_filter_enabled == false must NOT reload engine
+        let mut ports_while_off = base.clone();
+        ports_while_off.game_filter_enabled = false;
+        ports_while_off.game_filter_ports = "3074,27000-27050".into();
+        assert!(!engine_runtime_config_changed(&base, &ports_while_off));
+
+        // Changing game_filter_ports while game_filter_enabled == true MUST reload engine
+        let mut gf_on = base.clone();
+        gf_on.game_filter_enabled = true;
+        let mut gf_on_ports = gf_on.clone();
+        gf_on_ports.game_filter_ports = "3074,27000-27050".into();
+        assert!(engine_runtime_config_changed(&gf_on, &gf_on_ports));
+
+        let mut engine_edit = base.clone();
+        engine_edit.doh_provider = "cloudflare".into();
+        assert!(engine_runtime_config_changed(&base, &engine_edit));
+        assert!(!adblock_rules_config_changed(&base, &engine_edit));
+
+        let mut ab_edit = base.clone();
+        ab_edit.adblock_groups[0].enabled = !ab_edit.adblock_groups[0].enabled;
+        assert!(engine_runtime_config_changed(&base, &ab_edit));
+        assert!(adblock_rules_config_changed(&base, &ab_edit));
     }
 }

@@ -37,9 +37,14 @@ struct PooledWs {
 }
 
 #[derive(Default)]
+struct WsPoolInner {
+    buckets: HashMap<(u8, bool), VecDeque<PooledWs>>,
+    inflight: HashMap<(u8, bool), usize>,
+}
+
+#[derive(Default)]
 struct WsStreamPool {
-    buckets: Mutex<HashMap<(u8, bool), VecDeque<PooledWs>>>,
-    inflight: Mutex<HashMap<(u8, bool), usize>>,
+    inner: Mutex<WsPoolInner>,
     blacklist: Mutex<HashMap<(u8, bool), Instant>>,
 }
 
@@ -61,14 +66,15 @@ impl WsStreamPool {
         if let Ok(mut g) = self.blacklist.lock() {
             g.insert((dc, is_media), Instant::now());
         }
-        if let Ok(mut b) = self.buckets.lock() {
-            b.remove(&(dc, is_media));
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.buckets.remove(&(dc, is_media));
         }
     }
+
     fn take(&self, dc: u8, is_media: bool) -> Option<TgTlsStream> {
         let now = Instant::now();
-        let mut guard = self.buckets.lock().ok()?;
-        let q = guard.get_mut(&(dc, is_media))?;
+        let mut inner = self.inner.lock().ok()?;
+        let q = inner.buckets.get_mut(&(dc, is_media))?;
         while let Some(item) = q.pop_front() {
             if now.duration_since(item.created_at) < WS_POOL_FRESH_TTL {
                 return Some(item.stream);
@@ -79,8 +85,8 @@ impl WsStreamPool {
 
     fn push(&self, dc: u8, is_media: bool, stream: TgTlsStream) {
         let now = Instant::now();
-        if let Ok(mut guard) = self.buckets.lock() {
-            let q = guard.entry((dc, is_media)).or_default();
+        if let Ok(mut inner) = self.inner.lock() {
+            let q = inner.buckets.entry((dc, is_media)).or_default();
             q.retain(|item| now.duration_since(item.created_at) < WS_POOL_FRESH_TTL);
             if q.len() < WS_POOL_MAX_PER_KEY {
                 q.push_back(PooledWs {
@@ -91,56 +97,40 @@ impl WsStreamPool {
         }
     }
 
-    fn current_plus_inflight(&self, dc: u8, is_media: bool) -> usize {
+    fn try_reserve_refill(&self, dc: u8, is_media: bool, target: usize) -> bool {
         let now = Instant::now();
-        let queued = self
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let queued = inner
             .buckets
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.get(&(dc, is_media)).map(|q| {
-                    q.iter()
-                        .filter(|i| now.duration_since(i.created_at) < WS_POOL_FRESH_TTL)
-                        .count()
-                })
+            .get(&(dc, is_media))
+            .map(|q| {
+                q.iter()
+                    .filter(|i| now.duration_since(i.created_at) < WS_POOL_FRESH_TTL)
+                    .count()
             })
             .unwrap_or(0);
-        let active = self
-            .inflight
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&(dc, is_media)).copied())
-            .unwrap_or(0);
-        queued + active
-    }
-
-    fn try_reserve_refill(&self, dc: u8, is_media: bool, target: usize) -> bool {
-        if self.current_plus_inflight(dc, is_media) >= target {
+        let active = inner.inflight.get(&(dc, is_media)).copied().unwrap_or(0);
+        if queued + active >= target {
             return false;
         }
-        if let Ok(mut g) = self.inflight.lock() {
-            let cnt = g.entry((dc, is_media)).or_insert(0);
-            *cnt += 1;
-            true
-        } else {
-            false
-        }
+        *inner.inflight.entry((dc, is_media)).or_insert(0) += 1;
+        true
     }
 
     fn release_refill(&self, dc: u8, is_media: bool) {
-        if let Ok(mut g) = self.inflight.lock() {
-            if let Some(cnt) = g.get_mut(&(dc, is_media)) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(cnt) = inner.inflight.get_mut(&(dc, is_media)) {
                 *cnt = cnt.saturating_sub(1);
             }
         }
     }
 
     fn clear(&self) {
-        if let Ok(mut g) = self.buckets.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.inflight.lock() {
-            g.clear();
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.buckets.clear();
+            inner.inflight.clear();
         }
         if let Ok(mut g) = self.blacklist.lock() {
             g.clear();
@@ -1033,6 +1023,23 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     write_ws_frame_buf(writer, opcode, payload, &mut frame_buf).await
 }
 
+#[inline]
+fn apply_ws_mask(data: &mut [u8], mask: [u8; 4]) {
+    let mask8 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let mut chunks = data.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let v = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        chunk.copy_from_slice(&(v ^ mask8).to_ne_bytes());
+    }
+    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
+}
+
 /// Encodes and writes an RFC 6455 masked client frame into a single reusable buffer
 /// (one `write_all` / one TLS record, zero per-frame heap allocation).
 async fn write_ws_frame_buf<W: AsyncWrite + Unpin>(
@@ -1063,9 +1070,7 @@ async fn write_ws_frame_buf<W: AsyncWrite + Unpin>(
     if !payload.is_empty() {
         let start = frame_buf.len();
         frame_buf.extend_from_slice(payload);
-        for (i, b) in frame_buf[start..].iter_mut().enumerate() {
-            *b ^= mask[i & 3];
-        }
+        apply_ws_mask(&mut frame_buf[start..], mask);
     }
 
     writer
@@ -1125,9 +1130,7 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(
     if payload_len > 0 {
         reader.read_exact(out).await.map_err(|e| e.to_string())?;
         if masked {
-            for (i, b) in out.iter_mut().enumerate() {
-                *b ^= mask[i & 3];
-            }
+            apply_ws_mask(out, mask);
         }
     }
 
@@ -1500,5 +1503,20 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             8080
         )));
+    }
+
+    #[test]
+    fn fast_ws_mask_matches_bytewise_xor_for_all_lengths() {
+        let mask = [0xA3, 0x5C, 0x19, 0xE7];
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1029] {
+            let orig: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+            let mut fast = orig.clone();
+            let mut expected = orig.clone();
+            apply_ws_mask(&mut fast, mask);
+            for (i, b) in expected.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            assert_eq!(fast, expected, "mismatch at len={len}");
+        }
     }
 }

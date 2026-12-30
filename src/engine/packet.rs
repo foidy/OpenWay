@@ -254,12 +254,13 @@ pub fn read_tcp_window(pkt: &[u8], parsed: &ParsedPacket) -> Option<u16> {
 }
 
 /// Rewrites TCP `th_win` and/or clamps TCP Window Scale option (`kind=3`) down to `max_scale`
-/// (never increasing it). Recalculates checksums if modified.
-pub fn rewrite_tcp_window_and_scale_in_place(
+/// (never increasing it). Recalculates checksums when `recalc_csum` is true.
+pub fn rewrite_tcp_window_and_scale_in_place_opts(
     pkt: &mut [u8],
     parsed: &ParsedPacket,
     new_win: Option<u16>,
     max_scale: Option<u8>,
+    recalc_csum: bool,
 ) -> bool {
     let TransportKind::Tcp { header_len, .. } = parsed.transport else {
         return false;
@@ -311,7 +312,7 @@ pub fn rewrite_tcp_window_and_scale_in_place(
         }
     }
 
-    if changed {
+    if changed && recalc_csum {
         recalc_checksums(pkt, false);
     }
     changed
@@ -1034,19 +1035,45 @@ pub fn build_icmp_port_unreachable(orig_pkt: &[u8], parsed: &ParsedPacket) -> Op
     }
 }
 
+#[cfg(test)]
 #[inline]
 pub fn rewrite_tcp_seq_in_place(pkt: &mut [u8], parsed: &ParsedPacket, new_seq: u32) {
+    rewrite_tcp_seq_in_place_opts(pkt, parsed, new_seq, true);
+}
+
+#[inline]
+pub fn rewrite_tcp_seq_in_place_opts(
+    pkt: &mut [u8],
+    parsed: &ParsedPacket,
+    new_seq: u32,
+    recalc_csum: bool,
+) {
     let off = parsed.ip_header_len + 4;
     if off + 4 <= pkt.len() {
         pkt[off..off + 4].copy_from_slice(&new_seq.to_be_bytes());
-        recalc_checksums(pkt, false);
+        if recalc_csum {
+            recalc_checksums(pkt, false);
+        }
     }
 }
 
+#[cfg(test)]
 pub fn rewrite_tcp_ack_and_sack_in_place<F>(
     pkt: &mut [u8],
     parsed: &ParsedPacket,
     translate: F,
+) -> bool
+where
+    F: Fn(u32) -> u32,
+{
+    rewrite_tcp_ack_and_sack_in_place_opts(pkt, parsed, translate, true)
+}
+
+pub fn rewrite_tcp_ack_and_sack_in_place_opts<F>(
+    pkt: &mut [u8],
+    parsed: &ParsedPacket,
+    translate: F,
+    recalc_csum: bool,
 ) -> bool
 where
     F: Fn(u32) -> u32,
@@ -1115,7 +1142,7 @@ where
         }
     }
 
-    if changed {
+    if changed && recalc_csum {
         recalc_checksums(pkt, false);
     }
     changed

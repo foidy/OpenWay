@@ -473,6 +473,11 @@ impl WinDivertApi {
         }
     }
 
+    #[inline]
+    pub fn has_calc_checksums(&self) -> bool {
+        self.calc_checksums.is_some()
+    }
+
     pub fn calc_checksums(&self, packet: &mut [u8], addr: &mut WinDivertAddress) {
         if let Some(f) = self.calc_checksums {
             unsafe {

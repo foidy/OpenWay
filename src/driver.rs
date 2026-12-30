@@ -109,21 +109,21 @@ fn write_driver_file_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> 
     Ok(())
 }
 
-pub fn ensure_driver_migrated() {
+pub fn ensure_driver_migrated() -> bool {
     if is_service_mode() {
-        return;
+        return false;
     }
     let target_dll = get_driver_dll_path();
     let target_sys = get_driver_sys_path();
     if verify_driver_file_hash(&target_dll, WINDIVERT_DLL_SHA256)
         && verify_driver_file_hash(&target_sys, WINDIVERT_SYS_SHA256)
     {
-        return;
+        return true;
     }
 
     let legacy_dir = get_legacy_driver_dir();
     if legacy_dir == get_driver_dir() {
-        return;
+        return false;
     }
     let legacy_dll = legacy_dir.join("WinDivert.dll");
     let legacy_sys = legacy_dir.join("WinDivert64.sys");
@@ -131,13 +131,17 @@ pub fn ensure_driver_migrated() {
         && verify_driver_file_hash(&legacy_sys, WINDIVERT_SYS_SHA256)
         && ensure_hardened_driver_dir().is_ok()
     {
+        let mut dll_ok = false;
+        let mut sys_ok = false;
         if let Ok(bytes) = fs::read(&legacy_dll) {
-            let _ = write_driver_file_atomic(&target_dll, &bytes);
+            dll_ok = write_driver_file_atomic(&target_dll, &bytes).is_ok();
         }
         if let Ok(bytes) = fs::read(&legacy_sys) {
-            let _ = write_driver_file_atomic(&target_sys, &bytes);
+            sys_ok = write_driver_file_atomic(&target_sys, &bytes).is_ok();
         }
+        return dll_ok && sys_ok;
     }
+    false
 }
 
 pub fn get_driver_dll_path() -> PathBuf {
@@ -164,8 +168,16 @@ pub fn verify_installed_driver_integrity() -> Result<(), String> {
 }
 
 pub fn check_driver_status() -> DriverStatus {
-    ensure_driver_migrated();
     let dir = get_driver_dir();
+    if ensure_driver_migrated() {
+        return DriverStatus {
+            installed: true,
+            elevated: is_process_elevated(),
+            driver_dir: dir.to_string_lossy().to_string(),
+            dll_exists: true,
+            sys_exists: true,
+        };
+    }
     let dll = get_driver_dll_path();
     let sys = get_driver_sys_path();
 

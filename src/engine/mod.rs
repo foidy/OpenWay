@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -41,13 +41,13 @@ use crate::engine::doh::{
     DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_HTTPS, PREWARM_DOH_DOMAINS,
 };
 use crate::engine::fast_hash::{FastHashMap, FastHashSet};
-use crate::engine::hop_cache::HopCache;
+use crate::engine::hop_cache::{HopCache, HopLookup};
 use crate::engine::matcher::{parse_port_ranges, AdBlockMatcher, TrafficMatcher};
 use crate::engine::packet::{
     build_icmp_port_unreachable_into, build_tcp_rst_into, build_udp_packet_into,
     build_udp_reply_packet, build_udp_reply_packet_into, parse_packet, parse_tcp_mss_option,
-    rewrite_tcp_ack_and_sack_in_place, rewrite_tcp_seq_in_place, ParsedPacket, TransportKind,
-    TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN,
+    rewrite_tcp_ack_and_sack_in_place_opts, rewrite_tcp_seq_in_place_opts, ParsedPacket,
+    TransportKind, TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 use crate::engine::youtube_ws::{is_googlevideo_domain, ClientHelloWsAction, YoutubeWsManager};
 use crate::engine::proto::{
@@ -78,10 +78,12 @@ const CLEAN_RU_IP_TTL: Duration = Duration::from_secs(15 * 60);
 const CLEAN_RU_IP_MAX_ENTRIES: usize = 4096;
 const CLEAN_RU_IP_MAX_TAINTED: usize = 2048;
 const MAX_CONCURRENT_DOH: usize = 32;
+const SEND_WARN_LOG_COOLDOWN: Duration = Duration::from_secs(10);
 
 const YOUTUBE_SUFFIXES: &[&str] = &[
     "youtube.com",
     "youtu.be",
+    "yt.be",
     "googlevideo.com",
     "ytimg.com",
     "ggpht.com",
@@ -92,6 +94,8 @@ const YOUTUBE_SUFFIXES: &[&str] = &[
     "gvt1.com",
     "gvt2.com",
     "youtube-nocookie.com",
+    "youtubekids.com",
+    "withyoutube.com",
 ];
 
 const DISCORD_SUFFIXES: &[&str] = &[
@@ -103,8 +107,17 @@ const DISCORD_SUFFIXES: &[&str] = &[
     "discordcdn.com",
     "discord.app",
     "discord.co",
+    "discord-attachments-uploads-prd.storage.googleapis.com",
     "cloudflare-ech.com",
     "encryptedsni.com",
+];
+
+const SPOTIFY_SUFFIXES: &[&str] = &[
+    "spotify.com",
+    "scdn.co",
+    "spotifycdn.com",
+    "spotifycdn.net",
+    "audio-ak-spotify-com.akamaized.net",
 ];
 
 const CLOUDFLARE_SUFFIXES: &[&str] = &[
@@ -226,6 +239,7 @@ struct ActiveRuntime {
     youtube_strat: Option<Arc<CompiledStrategy>>,
     discord_strat: Option<Arc<CompiledStrategy>>,
     cloudflare_strat: Option<Arc<CompiledStrategy>>,
+    spotify_strat: Option<Arc<CompiledStrategy>>,
     matcher: TrafficMatcher,
     adblock: Arc<AdBlockMatcher>,
     effective_quic_mode: QuicMode,
@@ -247,6 +261,7 @@ impl ActiveRuntime {
         let mut youtube_strat = None;
         let mut discord_strat = None;
         let mut cloudflare_strat = None;
+        let mut spotify_strat = None;
         for ov in &strategy.route_overrides {
             if let Some(target) = cfg.strategies.iter().find(|s| s.id == ov.strategy_id) {
                 match ov.service_key.as_str() {
@@ -259,6 +274,9 @@ impl ActiveRuntime {
                     "cloudflare" => {
                         cloudflare_strat =
                             Some(Arc::new(CompiledStrategy::compile(target.clone())));
+                    }
+                    "spotify" => {
+                        spotify_strat = Some(Arc::new(CompiledStrategy::compile(target.clone())));
                     }
                     _ => {}
                 }
@@ -274,6 +292,9 @@ impl ActiveRuntime {
                 .is_some_and(|s| s.strategy.syndata_enabled)
             || cloudflare_strat
                 .as_ref()
+                .is_some_and(|s| s.strategy.syndata_enabled)
+            || spotify_strat
+                .as_ref()
                 .is_some_and(|s| s.strategy.syndata_enabled);
 
         Self {
@@ -281,6 +302,7 @@ impl ActiveRuntime {
             youtube_strat,
             discord_strat,
             cloudflare_strat,
+            spotify_strat,
             matcher,
             adblock,
             effective_quic_mode,
@@ -309,18 +331,27 @@ impl ActiveRuntime {
                 .cloudflare_strat
                 .as_ref()
                 .is_some_and(|s| s.strategy.tcp_method.uses_tlsrec())
+            || self
+                .spotify_strat
+                .as_ref()
+                .is_some_and(|s| s.strategy.tcp_method.uses_tlsrec())
     }
 
     #[inline]
     fn select_for_domain(&self, domain: &str, dst_ip: IpAddr) -> &CompiledStrategy {
+        if let Some(ref dc) = self.discord_strat {
+            if matches_any_suffix(domain, DISCORD_SUFFIXES) {
+                return dc;
+            }
+        }
         if let Some(ref yt) = self.youtube_strat {
             if matches_any_suffix(domain, YOUTUBE_SUFFIXES) {
                 return yt;
             }
         }
-        if let Some(ref dc) = self.discord_strat {
-            if matches_any_suffix(domain, DISCORD_SUFFIXES) {
-                return dc;
+        if let Some(ref sp) = self.spotify_strat {
+            if matches_any_suffix(domain, SPOTIFY_SUFFIXES) {
+                return sp;
             }
         }
         if let Some(ref cf) = self.cloudflare_strat {
@@ -356,6 +387,7 @@ struct PendingPqAssembly {
     expected_total_len: usize,
     accumulated_payload_len: usize,
     expected_next_seq: u32,
+    tlsrec_already_shifted: bool,
     created_at: Instant,
 }
 
@@ -507,9 +539,16 @@ impl CleanRuIpCache {
 
     #[inline]
     fn contains(&mut self, ip: IpAddr) -> bool {
-        self.contains_at(ip, Instant::now())
+        if let Some(&ts) = self.clean.get(&ip) {
+            if Instant::now().duration_since(ts) < CLEAN_RU_IP_TTL {
+                return true;
+            }
+            self.clean.remove(&ip);
+        }
+        false
     }
 
+    #[cfg(test)]
     fn contains_at(&mut self, ip: IpAddr, now: Instant) -> bool {
         if let Some(&ts) = self.clean.get(&ip) {
             if now.duration_since(ts) < CLEAN_RU_IP_TTL {
@@ -763,8 +802,19 @@ impl EngineManager {
             return;
         }
         let strat_name = strategy.name.clone();
+        let route_summary = format_route_summary(&next_rt);
+        let prev_doh_provider = self
+            .runtime
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.doh_provider.clone()));
         if let Ok(mut dc) = self.doh_cache.lock() {
             dc.clear();
+        }
+        if prev_doh_provider.as_deref() != Some(next_rt.doh_provider.as_str()) {
+            if let Ok(mut b) = self.doh_breaker.lock() {
+                b.record_success();
+            }
         }
         if let Ok(mut guard) = self.runtime.write() {
             *guard = Some(next_rt);
@@ -773,9 +823,9 @@ impl EngineManager {
         self.push_log(
             "info",
             if is_english() {
-                format!("Configuration updated (strategy: {strat_name})")
+                format!("Configuration updated (strategy: {strat_name}{route_summary})")
             } else {
-                format!("Конфигурация обновлена (стратегия: {strat_name})")
+                format!("Конфигурация обновлена (стратегия: {strat_name}{route_summary})")
             },
         );
     }
@@ -849,7 +899,7 @@ impl EngineManager {
                 .to_string()
             })?;
 
-        ensure_driver_migrated();
+        let driver_verified = ensure_driver_migrated();
         let dll_path = get_driver_dll_path();
         if !dll_path.exists() {
             let msg = loc(
@@ -861,11 +911,13 @@ impl EngineManager {
             }
             return Err(msg.to_string());
         }
-        if let Err(msg) = verify_installed_driver_integrity() {
-            if let Ok(mut err) = self.last_error.lock() {
-                *err = Some(msg.clone());
+        if !driver_verified {
+            if let Err(msg) = verify_installed_driver_integrity() {
+                if let Ok(mut err) = self.last_error.lock() {
+                    *err = Some(msg.clone());
+                }
+                return Err(msg);
             }
-            return Err(msg);
         }
 
         repair_stopped_windivert_service(false);
@@ -893,13 +945,6 @@ impl EngineManager {
         let needs_syndata = next_rt.syndata_enabled;
         let needs_youtube_ws = next_rt.youtube_ws_enabled;
         let filter_plan = DynamicFilterPlan::from_config(cfg, next_rt.effective_quic_mode);
-        let filter_sig = compute_filter_signature(
-            cfg,
-            next_rt.effective_quic_mode,
-            needs_tlsrec,
-            needs_syndata,
-            needs_youtube_ws,
-        );
 
         let open_tcp_outbound = || -> Result<isize, String> {
             if needs_tlsrec {
@@ -1003,6 +1048,9 @@ impl EngineManager {
             api.set_param(sniff_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 4_096);
             api.set_param(sniff_handle, WINDIVERT_PARAM_QUEUE_TIME, 2_000);
         }
+        // Only enable YouTube WS window shrinking when inbound SYN-ACK sniffing is active;
+        // otherwise window scaling confirmation would never arrive and flows would stay capped.
+        let youtube_ws_ready = needs_youtube_ws && sniff_handle != 0;
 
         let tlsrec_handle = if needs_tlsrec {
             let h = api
@@ -1024,7 +1072,8 @@ impl EngineManager {
         };
         let tlsrec_ready = needs_tlsrec && tlsrec_handle != 0;
 
-        let dns_handle = if cfg.doh_enabled || cfg.adblock_enabled {
+        let dns_needed = config_needs_dns_handle(cfg, next_rt.effective_quic_mode);
+        let dns_handle = if dns_needed {
             let h = api
                 .open_handle(
                     "!impostor and outbound and !loopback and udp and udp.DstPort == 53 and udp.PayloadLength >= 17",
@@ -1041,9 +1090,15 @@ impl EngineManager {
         } else {
             0
         };
+        let filter_sig = compute_filter_signature(
+            cfg,
+            next_rt.effective_quic_mode,
+            tlsrec_ready,
+            needs_syndata,
+            youtube_ws_ready,
+        );
 
-        let tg_web_enabled = cfg.filter_mode != FilterMode::IncludeLists
-            || cfg.site_groups.iter().any(|g| g.id == "grp-telegram" && g.enabled);
+        let tg_web_enabled = config_needs_tg_web_nat(cfg);
         let tg_web_nat_handle = if tg_web_enabled {
             let h = api
                 .open_handle(
@@ -1074,6 +1129,9 @@ impl EngineManager {
         }
         if let Ok(mut c) = self.doh_cache.lock() {
             c.clear();
+        }
+        if let Ok(mut b) = self.doh_breaker.lock() {
+            b.record_success();
         }
 
         let route_summary = format_route_summary(&next_rt);
@@ -1201,7 +1259,8 @@ impl EngineManager {
                     api_c,
                     out_handle,
                     tlsrec_ready,
-                    needs_youtube_ws,
+                    youtube_ws_ready,
+                    sniff_handle != 0,
                     running_c,
                     runtime_c,
                     runtime_gen_c,
@@ -1268,11 +1327,18 @@ impl EngineManager {
             let logs_c = Arc::clone(&self.logs);
             let recent_c = Arc::clone(&self.recent_domains);
 
+            let sniff_affinity_mask = core_plan.non_cpu0_mask;
+
             handles.push(thread::spawn(move || {
+                pin_worker_thread_priority_and_core(
+                    WorkerThreadClass::Tcp,
+                    sniff_affinity_mask,
+                    None,
+                );
                 inbound_sniff_loop(
                     api_c,
                     sniff_handle,
-                    needs_youtube_ws,
+                    youtube_ws_ready,
                     running_c,
                     runtime_c,
                     hop_cache_c,
@@ -1337,6 +1403,8 @@ impl EngineManager {
                 let youtube_ws_c = Arc::clone(&self.youtube_ws);
                 let desynced_c = Arc::clone(&self.packets_desynced);
                 let recent_c = Arc::clone(&self.recent_domains);
+                let logs_c = Arc::clone(&self.logs);
+                let doh_breaker_was_open = Arc::new(AtomicBool::new(false));
 
                 tauri::async_runtime::spawn(async move {
                     let Ok(client) = build_doh_client() else {
@@ -1428,6 +1496,8 @@ impl EngineManager {
                         let ws_t = Arc::clone(&youtube_ws_c);
                         let desync_t = Arc::clone(&desynced_c);
                         let recent_t = Arc::clone(&recent_c);
+                        let logs_t = Arc::clone(&logs_c);
+                        let breaker_was_open_t = Arc::clone(&doh_breaker_was_open);
 
                         tauri::async_runtime::spawn(async move {
                             let _permit = permit;
@@ -1444,6 +1514,17 @@ impl EngineManager {
                             {
                                 if let Ok(mut b) = breaker_t.lock() {
                                     b.record_success();
+                                }
+                                if breaker_was_open_t.swap(false, Ordering::SeqCst) {
+                                    push_log_locked(
+                                        &logs_t,
+                                        "info",
+                                        loc(
+                                            "Защита DNS (DoH) восстановлена",
+                                            "DNS Protection (DoH) recovered",
+                                        )
+                                        .to_string(),
+                                    );
                                 }
                                 let (ips, raw_ttl_secs) = extract_dns_ips_and_min_ttl(&resp_bytes);
                                 let ttl_secs = if !ips.is_empty()
@@ -1489,7 +1570,18 @@ impl EngineManager {
                                         &reply_addr,
                                     ) {
                                         desync_t.fetch_add(1, Ordering::Relaxed);
-                                        if job.qtype == DNS_TYPE_A {
+                                        if matches!(job.qtype, DNS_TYPE_A | DNS_TYPE_AAAA) {
+                                            let detail = if first_ip.is_empty() {
+                                                if job.qtype == DNS_TYPE_AAAA {
+                                                    "aaaa_empty"
+                                                } else {
+                                                    "empty"
+                                                }
+                                            } else if job.qtype == DNS_TYPE_AAAA {
+                                                "aaaa"
+                                            } else {
+                                                "resolved"
+                                            };
                                             record_recent_domain_try(
                                                 &recent_t,
                                                 &job.qname,
@@ -1498,11 +1590,7 @@ impl EngineManager {
                                                 &first_ip,
                                                 53,
                                                 "doh",
-                                                if first_ip.is_empty() {
-                                                    "empty"
-                                                } else {
-                                                    "resolved"
-                                                },
+                                                detail,
                                                 &now_hms,
                                             );
                                         }
@@ -1510,7 +1598,22 @@ impl EngineManager {
                                     }
                                 }
                             } else if let Ok(mut b) = breaker_t.lock() {
+                                let was_open = b.is_open();
                                 b.record_failure();
+                                if !was_open
+                                    && b.is_open()
+                                    && !breaker_was_open_t.swap(true, Ordering::SeqCst)
+                                {
+                                    push_log_locked(
+                                        &logs_t,
+                                        "warn",
+                                        loc(
+                                            "Защита DNS (DoH) временно недоступна – переключение на системный DNS на 60 сек.",
+                                            "DNS Protection (DoH) temporarily unavailable – falling back to system DNS for 60s",
+                                        )
+                                        .to_string(),
+                                    );
+                                }
                             }
 
                             reinject_dns_packet(&api_t, &send_guard_t, &job.orig_pkt, &job.orig_addr);
@@ -1691,6 +1794,9 @@ fn format_route_summary(rt: &ActiveRuntime) -> String {
     if let Some(ref cf) = rt.cloudflare_strat {
         parts.push(format!("Cloudflare: {}", cf.strategy.name));
     }
+    if let Some(ref sp) = rt.spotify_strat {
+        parts.push(format!("Spotify: {}", sp.strategy.name));
+    }
     if parts.is_empty() {
         String::new()
     } else {
@@ -1713,6 +1819,12 @@ struct WorkerCorePlan {
 
 #[cfg(windows)]
 fn select_worker_cores() -> WorkerCorePlan {
+    static CACHED_PLAN: OnceLock<WorkerCorePlan> = OnceLock::new();
+    *CACHED_PLAN.get_or_init(compute_worker_cores)
+}
+
+#[cfg(windows)]
+fn compute_worker_cores() -> WorkerCorePlan {
     use sysinfo::{CpuRefreshKind, RefreshKind, System};
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
 
@@ -1896,6 +2008,15 @@ fn is_roblox_as22697_ip(ip: IpAddr) -> bool {
 
 const ROBLOX_WINDIVERT_UDP_CLAUSE: &str = "((udp.DstPort >= 1024 and udp.DstPort <= 65535) and ((ip.DstAddr >= 128.116.0.0 and ip.DstAddr <= 128.116.127.255) or (ip.DstAddr >= 103.140.28.0 and ip.DstAddr <= 103.140.29.255) or (ip.DstAddr >= 141.193.3.0 and ip.DstAddr <= 141.193.3.255) or (ip.DstAddr >= 205.201.62.0 and ip.DstAddr <= 205.201.62.255)))";
 
+#[inline]
+pub fn config_needs_tg_web_nat(cfg: &AppConfig) -> bool {
+    cfg.filter_mode != FilterMode::IncludeLists
+        || cfg
+            .site_groups
+            .iter()
+            .any(|g| g.id == "grp-telegram" && g.enabled)
+}
+
 pub fn config_needs_roblox_udp(cfg: &AppConfig) -> bool {
     cfg.site_groups.iter().any(|g| {
         g.enabled
@@ -1921,27 +2042,6 @@ fn config_has_photon_include_cidrs(cfg: &AppConfig) -> bool {
                 && g.subgroups
                     .iter()
                     .any(|s| s.enabled && s.id != "sub-roblox" && !s.cidrs.is_empty())
-        })
-        || cfg.sources.iter().any(|s| {
-            s.enabled
-                && s.effective_list_kind() == SiteListKind::Include
-                && (s.cidr_count > 0 || !s.cached_cidrs.is_empty())
-        })
-}
-
-pub fn config_has_include_cidrs(cfg: &AppConfig) -> bool {
-    cfg.ip_rules
-        .iter()
-        .any(|r| r.enabled && r.list_kind == SiteListKind::Include)
-        || cfg.ip_groups.iter().any(|g| {
-            g.enabled
-                && g.list_kind == SiteListKind::Include
-                && g.subgroups.iter().any(|s| s.enabled)
-        })
-        || cfg.site_groups.iter().any(|g| {
-            g.enabled
-                && g.list_kind == SiteListKind::Include
-                && g.subgroups.iter().any(|s| s.enabled && !s.cidrs.is_empty())
         })
         || cfg.sources.iter().any(|s| {
             s.enabled
@@ -2086,8 +2186,8 @@ impl DynamicFilterPlan {
         } else {
             Vec::new()
         };
-        let need_photon_ports = !cfg.game_filter_enabled && config_has_photon_include_cidrs(cfg);
-        let need_roblox_ports = !cfg.game_filter_enabled && config_needs_roblox_udp(cfg);
+        let need_photon_ports = config_has_photon_include_cidrs(cfg);
+        let need_roblox_ports = config_needs_roblox_udp(cfg);
 
         Self {
             need_http_80,
@@ -2155,6 +2255,19 @@ impl DynamicFilterPlan {
     }
 }
 
+#[inline]
+fn config_needs_dns_handle(cfg: &AppConfig, effective_quic_mode: QuicMode) -> bool {
+    cfg.doh_enabled
+        || cfg.adblock_enabled
+        || effective_quic_mode == QuicMode::DropFallbackTcp
+        || cfg.youtube_ws_enabled
+}
+
+#[inline]
+fn port_range_covered(ranges: &[(u16, u16)], start: u16, end: u16) -> bool {
+    ranges.iter().any(|&(rs, re)| rs <= start && re >= end)
+}
+
 fn compute_filter_signature(
     cfg: &AppConfig,
     effective_quic_mode: QuicMode,
@@ -2169,9 +2282,10 @@ fn compute_filter_signature(
         build_tcp_outbound_filter_with_syn(&plan, true, needs_syndata, needs_youtube_ws)
     };
     let udp = build_udp_outbound_filter(&plan, true).unwrap_or_default();
-    let dns_needed = cfg.doh_enabled || cfg.adblock_enabled;
+    let dns_needed = config_needs_dns_handle(cfg, effective_quic_mode);
+    let tg_nat = config_needs_tg_web_nat(cfg);
     format!(
-        "tlsrec={needs_tlsrec}|syn={needs_syndata}|ytws={needs_youtube_ws}|dns={dns_needed}|tcp={tcp}|udp={udp}"
+        "tlsrec={needs_tlsrec}|syn={needs_syndata}|ytws={needs_youtube_ws}|dns={dns_needed}|tgnat={tg_nat}|tcp={tcp}|udp={udp}"
     )
 }
 
@@ -2225,14 +2339,24 @@ fn build_tcp_outbound_filter_with_syn(
                 tcp_clauses.push(format!("(tcp.DstPort >= {start} and tcp.DstPort <= {end})"));
             }
         }
+        if plan.need_photon_ports {
+            if !port_range_covered(&plan.game_port_ranges, 4530, 4533) {
+                tcp_clauses.push("(tcp.DstPort >= 4530 and tcp.DstPort <= 4533)".to_string());
+            }
+            if !port_range_covered(&plan.game_port_ranges, 19090, 19093) {
+                tcp_clauses.push("(tcp.DstPort >= 19090 and tcp.DstPort <= 19093)".to_string());
+            }
+        }
     } else if plan.need_photon_ports {
         tcp_clauses.push("(tcp.DstPort >= 4530 and tcp.DstPort <= 4533)".to_string());
         tcp_clauses.push("(tcp.DstPort >= 19090 and tcp.DstPort <= 19093)".to_string());
     }
 
     // WinDivert 2.2 does not support `!(compound_expr)` — use De Morgan equivalent verified against WinDivertHelperCompileFilter.
+    // Exclude TLS Application Data (0x17 0x03 0x03) in kernel, but keep ChangeCipherSpec (0x14) eligible
+    // so TLS 1.3 middlebox-compat HelloRetryRequest flights (6B CCS + ClientHello #2) are still desynced.
     let tcp_appdata_guard = if exclude_tls_appdata_in_kernel {
-        " and (tcp.PayloadLength < 3 or (tcp.Payload[0] != 0x17 and tcp.Payload[0] != 0x14) or tcp.Payload[1] != 0x03 or tcp.Payload[2] != 0x03)"
+        " and (tcp.PayloadLength < 3 or tcp.Payload[0] != 0x17 or tcp.Payload[1] != 0x03 or tcp.Payload[2] != 0x03)"
     } else {
         ""
     };
@@ -2308,6 +2432,14 @@ fn build_tcp_outbound_filter_tlsrec(plan: &DynamicFilterPlan) -> String {
                 other_tcp_clauses.push(format!("(tcp.DstPort >= {start} and tcp.DstPort <= {end})"));
             }
         }
+        if plan.need_photon_ports {
+            if !port_range_covered(&plan.game_port_ranges, 4530, 4533) {
+                other_tcp_clauses.push("(tcp.DstPort >= 4530 and tcp.DstPort <= 4533)".to_string());
+            }
+            if !port_range_covered(&plan.game_port_ranges, 19090, 19093) {
+                other_tcp_clauses.push("(tcp.DstPort >= 19090 and tcp.DstPort <= 19093)".to_string());
+            }
+        }
     } else if plan.need_photon_ports {
         other_tcp_clauses.push("(tcp.DstPort >= 4530 and tcp.DstPort <= 4533)".to_string());
         other_tcp_clauses.push("(tcp.DstPort >= 19090 and tcp.DstPort <= 19093)".to_string());
@@ -2346,6 +2478,17 @@ fn build_udp_outbound_filter(plan: &DynamicFilterPlan, optimized_voice_guard: bo
             } else {
                 udp_clauses.push(format!("(udp.DstPort >= {start} and udp.DstPort <= {end})"));
             }
+        }
+        if plan.need_photon_ports {
+            if !port_range_covered(&plan.game_port_ranges, 5055, 5058) {
+                udp_clauses.push("(udp.DstPort >= 5055 and udp.DstPort <= 5058)".to_string());
+            }
+            if !port_range_covered(&plan.game_port_ranges, 27000, 27003) {
+                udp_clauses.push("(udp.DstPort >= 27000 and udp.DstPort <= 27003)".to_string());
+            }
+        }
+        if plan.need_roblox_ports && !port_range_covered(&plan.game_port_ranges, 1024, 65535) {
+            udp_clauses.push(ROBLOX_WINDIVERT_UDP_CLAUSE.to_string());
         }
     } else {
         if plan.need_photon_ports {
@@ -2400,6 +2543,17 @@ fn send_desync_arena(
 }
 
 #[inline]
+fn allow_rate_limited_warn(last_warn: &mut Option<Instant>) -> bool {
+    let now = Instant::now();
+    if last_warn.is_none_or(|prev| now.duration_since(prev) >= SEND_WARN_LOG_COOLDOWN) {
+        *last_warn = Some(now);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
 fn send_udp_desync_and_original(
     api: &WinDivertApi,
     handle: isize,
@@ -2407,6 +2561,7 @@ fn send_udp_desync_and_original(
     orig_addr: &WinDivertAddress,
     arena: &mut DesyncArena,
     logs: &Mutex<VecDeque<LogEntry>>,
+    last_warn_at: &mut Option<Instant>,
 ) -> bool {
     let mut fake_err: Option<std::io::Error> = None;
     for &entry in &arena.entries {
@@ -2424,28 +2579,32 @@ fn send_udp_desync_and_original(
         }
     }
     if let Some(e) = fake_err {
-        push_log_try(
-            logs,
-            "warn",
-            if is_english() {
-                format!("UDP decoy warning: failed to send packet ({e})")
-            } else {
-                format!("Предупреждение UDP-декоя: не удалось отправить пакет ({e})")
-            },
-        );
-    }
-    match api.send(handle, orig_packet, orig_addr) {
-        Ok(_) => true,
-        Err(e) => {
+        if allow_rate_limited_warn(last_warn_at) {
             push_log_try(
                 logs,
                 "warn",
                 if is_english() {
-                    format!("UDP warning: failed to forward original packet ({e})")
+                    format!("UDP decoy warning: failed to send packet ({e})")
                 } else {
-                    format!("Предупреждение UDP: не удалось отправить исходный пакет ({e})")
+                    format!("Предупреждение UDP-декоя: не удалось отправить пакет ({e})")
                 },
             );
+        }
+    }
+    match api.send(handle, orig_packet, orig_addr) {
+        Ok(_) => true,
+        Err(e) => {
+            if allow_rate_limited_warn(last_warn_at) {
+                push_log_try(
+                    logs,
+                    "warn",
+                    if is_english() {
+                        format!("UDP warning: failed to forward original packet ({e})")
+                    } else {
+                        format!("Предупреждение UDP: не удалось отправить исходный пакет ({e})")
+                    },
+                );
+            }
             false
         }
     }
@@ -2464,6 +2623,7 @@ fn flush_passthrough_batch(
     passthrough_addrs: &mut Vec<WinDivertAddress>,
     running: &AtomicBool,
     logs: &Mutex<VecDeque<LogEntry>>,
+    last_warn_at: &mut Option<Instant>,
 ) {
     if passthrough_addrs.is_empty() {
         return;
@@ -2472,6 +2632,7 @@ fn flush_passthrough_batch(
         .send_batch(handle, passthrough_buf, passthrough_addrs)
         .is_err()
         && running.load(Ordering::Relaxed)
+        && allow_rate_limited_warn(last_warn_at)
     {
         push_log_locked(
             logs,
@@ -2555,6 +2716,7 @@ fn outbound_tcp_loop(
     handle: isize,
     tlsrec_mode: bool,
     youtube_ws_mode: bool,
+    sniff_active: bool,
     running: Arc<AtomicBool>,
     runtime: Arc<RwLock<Option<Arc<ActiveRuntime>>>>,
     runtime_gen: Arc<AtomicU64>,
@@ -2577,10 +2739,9 @@ fn outbound_tcp_loop(
     let mut passthrough_addrs: Vec<WinDivertAddress> = Vec::with_capacity(RECV_BATCH_MAX);
     let mut desync_addrs: Vec<WinDivertAddress> = Vec::with_capacity(16);
     let mut arena = DesyncArena::new();
-    let mut tlsrec_out_scratch: Vec<u8> = Vec::with_capacity(2048);
-    let mut ws_pkt_scratch: Vec<u8> = Vec::with_capacity(2048);
     let mut rst_scratch: Vec<u8> = Vec::with_capacity(64);
     let mut pq_reasm_scratch: Vec<u8> = Vec::with_capacity(4096);
+    let recalc_sw_csum = !api.has_calc_checksums();
 
     let mut established_tcp_flows: FastHashMap<(IpAddr, u16, u16), u8> = FastHashMap::default();
     let mut pending_pq: FastHashMap<(IpAddr, u16, u16), PendingPqAssembly> = FastHashMap::default();
@@ -2591,6 +2752,7 @@ fn outbound_tcp_loop(
     let mut boundary_scratch: Vec<u8> = Vec::with_capacity(640);
     let mut dst_ip_buf = String::with_capacity(48);
     let mut time_cache = TimeCache::new();
+    let mut last_tcp_warn_at: Option<Instant> = None;
 
     let mut local_gen: u64 = 0;
     let mut local_rt: Option<Arc<ActiveRuntime>> = None;
@@ -2619,20 +2781,33 @@ fn outbound_tcp_loop(
     };
 
     let lookup_hop_mss = |uses_autottl: bool, dst_ip: IpAddr| -> (Option<u8>, Option<u16>) {
-        hop_cache
-            .lock()
-            .ok()
-            .map(|c| {
-                (
-                    if uses_autottl {
-                        c.lookup_hops(dst_ip)
+        if !uses_autottl {
+            let mss = hop_cache.lock().ok().and_then(|c| c.lookup_mss(dst_ip));
+            return (None, mss);
+        }
+        // On a cold IP/subnet for AutoTtl, passive SNIFF thread (`inbound_sniff_loop`) may still
+        // be recording the SYN-ACK that arrived microseconds before this ClientHello. Wait briefly
+        // (up to 3ms) so nearby ISP caches (1-4 hops) do not fall back to unsafe TTL=5 fakes.
+        let max_attempts: u8 = if sniff_active { 4 } else { 1 };
+        for attempt in 0..max_attempts {
+            let (state, mss) = hop_cache
+                .lock()
+                .ok()
+                .map(|c| (c.lookup_hops_state(dst_ip), c.lookup_mss(dst_ip)))
+                .unwrap_or((HopLookup::ObservedAmbiguous, None));
+            match state {
+                HopLookup::Known(h) => return (Some(h), mss),
+                HopLookup::ObservedAmbiguous => return (None, mss),
+                HopLookup::Miss => {
+                    if attempt + 1 < max_attempts {
+                        thread::sleep(Duration::from_millis(1));
                     } else {
-                        None
-                    },
-                    c.lookup_mss(dst_ip),
-                )
-            })
-            .unwrap_or((None, None))
+                        return (None, mss);
+                    }
+                }
+            }
+        }
+        (None, None)
     };
 
     while running.load(Ordering::Relaxed) {
@@ -2700,22 +2875,23 @@ fn outbound_tcp_loop(
                     None => break,
                 }
             };
-            let pkt = &recv_buf[offset..offset + pkt_len];
+            let pkt = &mut recv_buf[offset..offset + pkt_len];
             offset += pkt_len;
 
             let mut handled = false;
 
             if !addr.is_loopback() && addr.is_outbound() {
-                if let (Some(parsed), Some(rt)) = (parse_packet(pkt), local_rt.as_deref()) {
+                if let (Some(mut parsed), Some(rt)) = (parse_packet(pkt), local_rt.as_deref()) {
                     if let TransportKind::Tcp {
                         src_port,
                         dst_port,
-                        seq,
+                        mut seq,
                         flags,
                         ..
                     } = parsed.transport
                     {
                         let flow_key = (parsed.dst_ip, src_port, dst_port);
+                        let mut tlsrec_already_shifted = false;
 
                         if tlsrec_mode
                             && dst_port == 443
@@ -2732,72 +2908,82 @@ fn outbound_tcp_loop(
                                         tlsrec_active_count.store(m.len(), Ordering::Relaxed);
                                     }
                                 } else if let Some(new_seq) = shift.translate_outbound_seq(seq) {
-                                    tlsrec_out_scratch.clear();
-                                    tlsrec_out_scratch.extend_from_slice(pkt);
-                                    rewrite_tcp_seq_in_place(
-                                        &mut tlsrec_out_scratch,
+                                    rewrite_tcp_seq_in_place_opts(
+                                        pkt,
                                         &parsed,
                                         new_seq,
+                                        recalc_sw_csum,
                                     );
-                                    if youtube_ws_mode {
-                                        if let Ok(mut ws) = youtube_ws.lock() {
-                                            ws.process_outbound_tcp_in_place(
-                                                &mut tlsrec_out_scratch,
-                                                &parsed,
-                                                false,
-                                            );
+                                    let is_pq_cont = pending_pq.contains_key(&flow_key);
+                                    let is_hrr_ch = !is_pq_cont
+                                        && parsed.payload_len >= 43
+                                        && is_tls_client_hello_start(
+                                            &pkt[parsed.payload_offset
+                                                ..parsed.payload_offset + parsed.payload_len],
+                                        );
+                                    if is_pq_cont || is_hrr_ch {
+                                        seq = new_seq;
+                                        if let TransportKind::Tcp { seq: ref mut s, .. } =
+                                            parsed.transport
+                                        {
+                                            *s = new_seq;
                                         }
+                                        tlsrec_already_shifted = true;
+                                    } else {
+                                        if youtube_ws_mode {
+                                            if let Ok(mut ws) = youtube_ws.lock() {
+                                                ws.process_outbound_tcp_in_place_opts(
+                                                    pkt,
+                                                    &parsed,
+                                                    false,
+                                                    recalc_sw_csum,
+                                                );
+                                            }
+                                        }
+                                        let mut mod_addr = addr;
+                                        mod_addr.clear_checksum_flags();
+                                        api.calc_checksums(pkt, &mut mod_addr);
+                                        passthrough_buf.extend_from_slice(pkt);
+                                        passthrough_addrs.push(mod_addr);
+                                        handled = true;
                                     }
-                                    let mut mod_addr = addr;
-                                    mod_addr.clear_checksum_flags();
-                                    api.calc_checksums(&mut tlsrec_out_scratch, &mut mod_addr);
-                                    passthrough_buf.extend_from_slice(&tlsrec_out_scratch);
-                                    passthrough_addrs.push(mod_addr);
-                                    handled = true;
                                 }
                             }
                         }
 
-                        let mut pkt_ref: &[u8] = pkt;
-                        let mut active_parsed = parsed;
                         let mut ws_modified_pkt = false;
 
                         if !handled && youtube_ws_mode && dst_port == 443 {
-                            ws_pkt_scratch.clear();
-                            ws_pkt_scratch.extend_from_slice(pkt);
                             let is_pq_cont = pending_pq.contains_key(&flow_key);
-                            let modified = youtube_ws
-                                .lock()
-                                .ok()
-                                .is_some_and(|mut ws| {
-                                    ws.process_outbound_tcp_in_place(
-                                        &mut ws_pkt_scratch,
-                                        &active_parsed,
-                                        is_pq_cont,
-                                    )
-                                });
+                            let modified = youtube_ws.lock().ok().is_some_and(|mut ws| {
+                                ws.process_outbound_tcp_in_place_opts(
+                                    pkt,
+                                    &parsed,
+                                    is_pq_cont,
+                                    recalc_sw_csum,
+                                )
+                            });
                             if modified {
-                                if active_parsed.payload_len == 0 {
+                                if parsed.payload_len == 0 {
                                     let mut mod_addr = addr;
                                     mod_addr.clear_checksum_flags();
-                                    api.calc_checksums(&mut ws_pkt_scratch, &mut mod_addr);
-                                    passthrough_buf.extend_from_slice(&ws_pkt_scratch);
+                                    api.calc_checksums(pkt, &mut mod_addr);
+                                    passthrough_buf.extend_from_slice(pkt);
                                     passthrough_addrs.push(mod_addr);
                                     handled = true;
-                                } else if let Some(re_parsed) = parse_packet(&ws_pkt_scratch) {
-                                    pkt_ref = &ws_pkt_scratch;
-                                    active_parsed = re_parsed;
+                                } else {
                                     ws_modified_pkt = true;
                                 }
                             }
                         }
 
-                        let payload = &pkt_ref[active_parsed.payload_offset
-                            ..active_parsed.payload_offset + active_parsed.payload_len];
+                        let active_parsed = parsed;
+                        let payload_start = active_parsed.payload_offset;
+                        let payload_end = payload_start + active_parsed.payload_len;
                         if !handled
                             && rt.syndata_enabled
                             && dst_port == 443
-                            && payload.is_empty()
+                            && active_parsed.payload_len == 0
                             && (flags & TCP_FLAG_SYN) != 0
                             && (flags & TCP_FLAG_ACK) == 0
                             && !clean_ru_ips.contains(active_parsed.dst_ip)
@@ -2808,22 +2994,27 @@ fn outbound_tcp_loop(
                                 syndata_attempted.clear();
                             }
                             if syndata_attempted.insert(syn_key) {
+                                let cached_dom = recent_sni_by_ip
+                                    .try_lock()
+                                    .ok()
+                                    .and_then(|m| m.get(&active_parsed.dst_ip).cloned());
                                 let known_target =
                                     rt.matcher.should_desync_syn_ip(active_parsed.dst_ip)
-                                        || recent_sni_by_ip
-                                            .try_lock()
-                                            .ok()
-                                            .and_then(|m| m.get(&active_parsed.dst_ip).cloned())
-                                            .is_some_and(|dom| {
-                                                rt.matcher
-                                                    .should_desync_domain(&dom, active_parsed.dst_ip)
-                                            });
+                                        || cached_dom.as_deref().is_some_and(|dom| {
+                                            rt.matcher
+                                                .should_desync_domain(dom, active_parsed.dst_ip)
+                                        });
+                                let chosen_strat = cached_dom
+                                    .as_deref()
+                                    .map(|dom| rt.select_for_domain(dom, active_parsed.dst_ip))
+                                    .unwrap_or(rt.default_strat.as_ref());
                                 if known_target
+                                    && chosen_strat.strategy.syndata_enabled
                                     && apply_tcp_syndata_into(
-                                        pkt_ref,
+                                        pkt,
                                         &active_parsed,
-                                        &rt.default_strat.strategy,
-                                        &rt.default_strat.fakes,
+                                        &chosen_strat.strategy,
+                                        &chosen_strat.fakes,
                                         &mut arena,
                                     )
                                     .is_some()
@@ -2835,6 +3026,7 @@ fn outbound_tcp_loop(
                                         &mut passthrough_addrs,
                                         &running,
                                         &logs,
+                                        &mut last_tcp_warn_at,
                                     );
                                     if send_desync_arena(
                                         &api,
@@ -2851,11 +3043,12 @@ fn outbound_tcp_loop(
                         }
 
                         if !handled
-                            && !payload.is_empty()
+                            && active_parsed.payload_len > 0
                             && !clean_ru_ips.contains(active_parsed.dst_ip)
                         {
                             if let Some(mut assembly) = pending_pq.remove(&flow_key) {
                                 if seq == assembly.expected_next_seq {
+                                    let payload = &pkt[payload_start..payload_end];
                                     let cur_tls = scan_sni_extension_bytes(payload);
                                     let boundary_tls = if cur_tls.is_none() {
                                         if let Some(prev) = assembly.segments.last() {
@@ -2876,10 +3069,8 @@ fn outbound_tcp_loop(
                                         None
                                     };
 
-                                    let domain_opt = cur_tls
-                                        .as_ref()
-                                        .or(boundary_tls.as_ref())
-                                        .map(|t| t.sni.as_str());
+                                    let domain_tls_opt = cur_tls.as_ref().or(boundary_tls.as_ref());
+                                    let domain_opt = domain_tls_opt.map(|t| t.sni.as_str());
 
                                     let next_accum =
                                         assembly.accumulated_payload_len.saturating_add(payload.len());
@@ -2892,17 +3083,19 @@ fn outbound_tcp_loop(
                                         )
                                     {
                                         let mut seg_addr = addr;
-                                        if ws_modified_pkt {
+                                        if ws_modified_pkt || tlsrec_already_shifted {
                                             seg_addr.clear_checksum_flags();
+                                            api.calc_checksums(pkt, &mut seg_addr);
                                         }
                                         assembly.segments.push(BufferedPqPacket {
-                                            bytes: pq_pool.alloc_from(pkt_ref),
+                                            bytes: pq_pool.alloc_from(pkt),
                                             addr: seg_addr,
                                             parsed: active_parsed,
                                         });
                                         assembly.accumulated_payload_len = next_accum;
                                         assembly.expected_next_seq =
-                                            seq.wrapping_add(payload.len() as u32);
+                                            seq.wrapping_add(active_parsed.payload_len as u32);
+                                        assembly.tlsrec_already_shifted |= tlsrec_already_shifted;
                                         pending_pq.insert(flow_key, assembly);
                                         handled = true;
                                     } else {
@@ -2944,17 +3137,38 @@ fn outbound_tcp_loop(
                                                 active_parsed.dst_ip,
                                                 &mut dst_ip_buf,
                                             );
-                                            record_recent_domain(
-                                                &recent_domains,
-                                                domain,
-                                                "TLS",
-                                                should,
-                                                dst_ip_str,
-                                                dst_port,
-                                                if should { "bypass" } else { "direct" },
-                                                "pq_tls",
-                                                time_cache.now_hms(),
-                                            );
+                                            let pq_proto = if domain_tls_opt
+                                                .is_some_and(|t| t.has_ech)
+                                            {
+                                                "TLS-ECH"
+                                            } else {
+                                                "TLS"
+                                            };
+                                            if ws_reset_pq {
+                                                record_recent_domain(
+                                                    &recent_domains,
+                                                    domain,
+                                                    "RST",
+                                                    false,
+                                                    dst_ip_str,
+                                                    dst_port,
+                                                    "rst",
+                                                    "ws_retry",
+                                                    time_cache.now_hms(),
+                                                );
+                                            } else {
+                                                record_recent_domain(
+                                                    &recent_domains,
+                                                    domain,
+                                                    pq_proto,
+                                                    should,
+                                                    dst_ip_str,
+                                                    dst_port,
+                                                    if should { "bypass" } else { "direct" },
+                                                    "pq_tls",
+                                                    time_cache.now_hms(),
+                                                );
+                                            }
                                             desync_pq = should;
                                             if should {
                                                 chosen_strat = rt.select_for_domain(domain, active_parsed.dst_ip);
@@ -2975,6 +3189,7 @@ fn outbound_tcp_loop(
                                                     &mut passthrough_addrs,
                                                     &running,
                                                     &logs,
+                                                    &mut last_tcp_warn_at,
                                                 );
                                                 send_bidirectional_ws_rst(
                                                     &api,
@@ -3025,7 +3240,10 @@ fn outbound_tcp_loop(
                                                             hops,
                                                             mss,
                                                             true,
-                                                            tlsrec_mode && dst_port == 443,
+                                                            !(assembly.tlsrec_already_shifted
+                                                                || tlsrec_already_shifted)
+                                                                && tlsrec_mode
+                                                                && dst_port == 443,
                                                             &mut arena,
                                                         )
                                                     {
@@ -3044,6 +3262,7 @@ fn outbound_tcp_loop(
                                                             &mut passthrough_addrs,
                                                             &running,
                                                             &logs,
+                                                            &mut last_tcp_warn_at,
                                                         );
                                                         if send_desync_arena(
                                                             &api,
@@ -3084,12 +3303,16 @@ fn outbound_tcp_loop(
                             }
 
                             if !handled {
-                                let first_byte = payload[0];
+                                let first_byte = pkt[payload_start];
+                                let maybe_ccs_ch = first_byte == 0x14
+                                    && active_parsed.payload_len >= 49
+                                    && pkt[payload_start + 6] == 0x16;
                                 if first_byte != 0x17
-                                    && first_byte != 0x14
                                     && first_byte != 0x15
+                                    && (first_byte != 0x14 || maybe_ccs_ch)
                                 {
-                                    let is_ch_start = is_tls_client_hello_start(payload);
+                                    let is_ch_start =
+                                        is_tls_client_hello_start(&pkt[payload_start..payload_end]);
                                     let already_established = !is_ch_start
                                         && established_tcp_flows
                                             .get(&flow_key)
@@ -3099,17 +3322,19 @@ fn outbound_tcp_loop(
 
                                     if !already_established {
                                         let tls = if is_ch_start {
-                                            parse_tls_client_hello(payload)
+                                            parse_tls_client_hello(&pkt[payload_start..payload_end])
                                         } else {
                                             None
                                         };
 
                                         if is_ch_start && tls.is_none() {
                                             if let Some(expected_len) =
-                                                tls_client_hello_expected_len(payload)
+                                                tls_client_hello_expected_len(
+                                                    &pkt[payload_start..payload_end],
+                                                )
                                             {
-                                                if expected_len > payload.len()
-                                                    && payload.len() >= 100
+                                                if expected_len > active_parsed.payload_len
+                                                    && active_parsed.payload_len >= 100
                                                 {
                                                     if pending_pq.len() >= 64 {
                                                         flush_passthrough_batch(
@@ -3119,6 +3344,7 @@ fn outbound_tcp_loop(
                                                             &mut passthrough_addrs,
                                                             &running,
                                                             &logs,
+                                                            &mut last_tcp_warn_at,
                                                         );
                                                         for (_, old) in pending_pq.drain() {
                                                             for seg in &old.segments {
@@ -3132,13 +3358,14 @@ fn outbound_tcp_loop(
                                                         }
                                                     }
                                                     let mut seg_addr = addr;
-                                                    if ws_modified_pkt {
+                                                    if ws_modified_pkt || tlsrec_already_shifted {
                                                         seg_addr.clear_checksum_flags();
+                                                        api.calc_checksums(pkt, &mut seg_addr);
                                                     }
                                                     let mut segs =
                                                         Vec::with_capacity(PQ_MAX_SEGMENTS);
                                                     segs.push(BufferedPqPacket {
-                                                        bytes: pq_pool.alloc_from(pkt_ref),
+                                                        bytes: pq_pool.alloc_from(pkt),
                                                         addr: seg_addr,
                                                         parsed: active_parsed,
                                                     });
@@ -3147,10 +3374,12 @@ fn outbound_tcp_loop(
                                                         PendingPqAssembly {
                                                             segments: segs,
                                                             expected_total_len: expected_len,
-                                                            accumulated_payload_len: payload.len(),
+                                                            accumulated_payload_len: active_parsed
+                                                                .payload_len,
                                                             expected_next_seq: seq.wrapping_add(
-                                                                payload.len() as u32,
+                                                                active_parsed.payload_len as u32,
                                                             ),
+                                                            tlsrec_already_shifted,
                                                             created_at: Instant::now(),
                                                         },
                                                     );
@@ -3160,6 +3389,7 @@ fn outbound_tcp_loop(
                                         }
 
                                         if !handled {
+                                            let payload = &pkt[payload_start..payload_end];
                                             let http = if tls.is_none()
                                                 && !is_ch_start
                                                 && maybe_http_first_byte(first_byte)
@@ -3212,32 +3442,57 @@ fn outbound_tcp_loop(
                                                 );
                                                 record_flow_sni(&recent_flow_sni, flow_key, domain);
 
+                                                let ws_reset_now = youtube_ws_mode
+                                                    && tls.is_some()
+                                                    && dst_port == 443
+                                                    && youtube_ws.lock().ok().is_some_and(|mut ws| {
+                                                        ws.on_outbound_client_hello(
+                                                            pkt,
+                                                            &active_parsed,
+                                                            domain,
+                                                        ) == ClientHelloWsAction::ResetAndDrop
+                                                    });
+
                                                 let dst_ip_str = format_ip_into(
                                                     active_parsed.dst_ip,
                                                     &mut dst_ip_buf,
                                                 );
-                                                record_recent_domain(
-                                                    &recent_domains,
-                                                    domain,
-                                                    proto_name,
-                                                    should,
-                                                    dst_ip_str,
-                                                    dst_port,
-                                                    if should { "bypass" } else { "direct" },
-                                                    if should {
-                                                        if rt
-                                                            .matcher
-                                                            .is_ip_included(active_parsed.dst_ip)
-                                                        {
-                                                            "cidr"
+                                                if ws_reset_now {
+                                                    record_recent_domain(
+                                                        &recent_domains,
+                                                        domain,
+                                                        "RST",
+                                                        false,
+                                                        dst_ip_str,
+                                                        dst_port,
+                                                        "rst",
+                                                        "ws_retry",
+                                                        time_cache.now_hms(),
+                                                    );
+                                                } else {
+                                                    record_recent_domain(
+                                                        &recent_domains,
+                                                        domain,
+                                                        proto_name,
+                                                        should,
+                                                        dst_ip_str,
+                                                        dst_port,
+                                                        if should { "bypass" } else { "direct" },
+                                                        if should {
+                                                            if rt
+                                                                .matcher
+                                                                .is_ip_included(active_parsed.dst_ip)
+                                                            {
+                                                                "cidr"
+                                                            } else {
+                                                                "list"
+                                                            }
                                                         } else {
-                                                            "list"
-                                                        }
-                                                    } else {
-                                                        "pass"
-                                                    },
-                                                    time_cache.now_hms(),
-                                                );
+                                                            "pass"
+                                                        },
+                                                        time_cache.now_hms(),
+                                                    );
+                                                }
 
                                                 if tls.is_some() {
                                                     if established_tcp_flows.len() > 8192 {
@@ -3245,17 +3500,6 @@ fn outbound_tcp_loop(
                                                     }
                                                     established_tcp_flows.insert(flow_key, 2);
                                                 }
-
-                                                let ws_reset_now = youtube_ws_mode
-                                                    && tls.is_some()
-                                                    && dst_port == 443
-                                                    && youtube_ws.lock().ok().is_some_and(|mut ws| {
-                                                        ws.on_outbound_client_hello(
-                                                            pkt_ref,
-                                                            &active_parsed,
-                                                            domain,
-                                                        ) == ClientHelloWsAction::ResetAndDrop
-                                                    });
 
                                                 if ws_reset_now {
                                                     flush_passthrough_batch(
@@ -3265,11 +3509,12 @@ fn outbound_tcp_loop(
                                                         &mut passthrough_addrs,
                                                         &running,
                                                         &logs,
+                                                        &mut last_tcp_warn_at,
                                                     );
                                                     send_bidirectional_ws_rst(
                                                         &api,
                                                         handle,
-                                                        pkt_ref,
+                                                        pkt,
                                                         &active_parsed,
                                                         &addr,
                                                         &mut rst_scratch,
@@ -3284,7 +3529,7 @@ fn outbound_tcp_loop(
                                                     );
 
                                                     if let Some(outcome) = apply_tcp_desync_into(
-                                                        pkt_ref,
+                                                        pkt,
                                                         &active_parsed,
                                                         &chosen_strat.strategy,
                                                         &chosen_strat.fakes,
@@ -3293,7 +3538,9 @@ fn outbound_tcp_loop(
                                                         hops,
                                                         mss,
                                                         true,
-                                                        tlsrec_mode && dst_port == 443,
+                                                        !tlsrec_already_shifted
+                                                            && tlsrec_mode
+                                                            && dst_port == 443,
                                                         &mut arena,
                                                     ) {
                                                         // Register shift before sending so inbound ACK cannot race
@@ -3312,6 +3559,7 @@ fn outbound_tcp_loop(
                                                             &mut passthrough_addrs,
                                                             &running,
                                                             &logs,
+                                                            &mut last_tcp_warn_at,
                                                         );
                                                         if send_desync_arena(
                                                             &api,
@@ -3354,7 +3602,7 @@ fn outbound_tcp_loop(
                                                         active_parsed.dst_ip,
                                                     );
                                                     if apply_tcp_desync_into(
-                                                        pkt_ref,
+                                                        pkt,
                                                         &active_parsed,
                                                         &chosen_strat.strategy,
                                                         &chosen_strat.fakes,
@@ -3375,6 +3623,7 @@ fn outbound_tcp_loop(
                                                             &mut passthrough_addrs,
                                                             &running,
                                                             &logs,
+                                                            &mut last_tcp_warn_at,
                                                         );
                                                         if send_desync_arena(
                                                             &api,
@@ -3395,11 +3644,11 @@ fn outbound_tcp_loop(
                             }
                         }
 
-                        if !handled && ws_modified_pkt {
+                        if !handled && (ws_modified_pkt || tlsrec_already_shifted) {
                             let mut mod_addr = addr;
                             mod_addr.clear_checksum_flags();
-                            api.calc_checksums(&mut ws_pkt_scratch, &mut mod_addr);
-                            passthrough_buf.extend_from_slice(&ws_pkt_scratch);
+                            api.calc_checksums(pkt, &mut mod_addr);
+                            passthrough_buf.extend_from_slice(pkt);
                             passthrough_addrs.push(mod_addr);
                             handled = true;
                         }
@@ -3420,6 +3669,7 @@ fn outbound_tcp_loop(
             &mut passthrough_addrs,
             &running,
             &logs,
+            &mut last_tcp_warn_at,
         );
     }
 
@@ -3486,6 +3736,7 @@ fn outbound_udp_loop(
     let mut voice_flow_counts: FastHashMap<(IpAddr, u16, u16), u16> = FastHashMap::default();
     let mut voice_last_decoy: FastHashMap<(IpAddr, u16, u16), Instant> = FastHashMap::default();
     let mut time_cache = TimeCache::new();
+    let mut last_udp_warn_at: Option<Instant> = None;
 
     let mut local_gen: u64 = 0;
     let mut local_rt: Option<Arc<ActiveRuntime>> = None;
@@ -3550,7 +3801,8 @@ fn outbound_udp_loop(
                         let is_quic_drop_flow = !is_own_decoy
                             && !is_quic
                             && dst_port == 443
-                            && rt.effective_quic_mode == QuicMode::DropFallbackTcp;
+                            && (rt.effective_quic_mode == QuicMode::DropFallbackTcp
+                                || rt.youtube_ws_enabled);
                         let is_voice = !is_own_decoy
                             && !is_quic
                             && !is_quic_drop_flow
@@ -3612,6 +3864,7 @@ fn outbound_udp_loop(
                                         &addr,
                                         &mut arena,
                                         &logs,
+                                        &mut last_udp_warn_at,
                                     )
                                 {
                                     handled = true;
@@ -3678,6 +3931,7 @@ fn outbound_udp_loop(
                                         &addr,
                                         &mut arena,
                                         &logs,
+                                        &mut last_udp_warn_at,
                                     )
                                 {
                                     handled = true;
@@ -3789,7 +4043,7 @@ fn outbound_udp_loop(
                                             }
                                             (should, Some(dom))
                                         } else {
-                                            (!rt.matcher.is_ip_excluded(parsed.dst_ip), None)
+                                            (rt.matcher.should_desync_ip_only(parsed.dst_ip), None)
                                         }
                                     }
                                     QuicSniResult::NotInitial => {
@@ -3885,6 +4139,7 @@ fn outbound_udp_loop(
                                                     &fwd_addr,
                                                     &mut arena,
                                                     &logs,
+                                                    &mut last_udp_warn_at,
                                                 ) {
                                                     handled = true;
                                                     desynced.fetch_add(1, Ordering::Relaxed);
@@ -3935,7 +4190,11 @@ fn outbound_udp_loop(
                             let mut should_drop_flow = false;
                             if let Ok(m) = recent_sni_by_ip.try_lock() {
                                 if let Some(dom) = m.get(&parsed.dst_ip) {
-                                    if !is_quic_required_domain(dom)
+                                    if quic_mode_for_domain(
+                                        rt.effective_quic_mode,
+                                        Some(dom),
+                                        rt.youtube_ws_enabled,
+                                    ) == QuicMode::DropFallbackTcp
                                         && rt.matcher.should_desync_domain(dom, parsed.dst_ip)
                                     {
                                         should_drop_flow = true;
@@ -3996,6 +4255,7 @@ fn outbound_udp_loop(
                 .send_batch(handle, &passthrough_buf, &passthrough_addrs)
                 .is_err()
             && running.load(Ordering::Relaxed)
+            && allow_rate_limited_warn(&mut last_udp_warn_at)
         {
             push_log_try(
                 &logs,
@@ -4020,6 +4280,8 @@ fn inbound_tlsrec_loop(
     let mut recv_buf = vec![0u8; RECV_BATCH_BUF_SIZE];
     let mut recv_addrs = vec![WinDivertAddress::default(); RECV_BATCH_MAX];
     let mut batch_ctrl = AdaptiveBatchController::new();
+    let recalc_sw_csum = !api.has_calc_checksums();
+    let mut last_prune_at = Instant::now();
 
     while running.load(Ordering::Relaxed) {
         let batch_limit = batch_ctrl.batch_limit();
@@ -4037,42 +4299,56 @@ fn inbound_tlsrec_loop(
         batch_ctrl.record_batch(pkt_count);
 
         if tlsrec_active_count.load(Ordering::Relaxed) > 0 {
-            let mut offset = 0usize;
-            for addr in recv_addrs.iter_mut().take(pkt_count) {
-                if offset >= recv_len {
-                    break;
-                }
-                let pkt_len = if pkt_count == 1 {
-                    recv_len - offset
-                } else {
-                    match ip_packet_wire_len(&recv_buf[offset..recv_len]) {
-                        Some(len) => len,
-                        None => break,
+            if let Ok(flow_guard) = tlsrec_flows.read() {
+                let mut offset = 0usize;
+                for addr in recv_addrs.iter_mut().take(pkt_count) {
+                    if offset >= recv_len {
+                        break;
                     }
-                };
-                let pkt = &mut recv_buf[offset..offset + pkt_len];
-                offset += pkt_len;
+                    let pkt_len = if pkt_count == 1 {
+                        recv_len - offset
+                    } else {
+                        match ip_packet_wire_len(&recv_buf[offset..recv_len]) {
+                            Some(len) => len,
+                            None => break,
+                        }
+                    };
+                    let pkt = &mut recv_buf[offset..offset + pkt_len];
+                    offset += pkt_len;
 
-                if let Some(parsed) = parse_packet(pkt) {
-                    if let TransportKind::Tcp {
-                        src_port,
-                        dst_port,
-                        ..
-                    } = parsed.transport
-                    {
-                        let flow_key = (parsed.src_ip, dst_port, src_port);
-                        let shift_opt = tlsrec_flows
-                            .read()
-                            .ok()
-                            .and_then(|m| m.get(&flow_key).map(|e| e.shift));
-                        if let Some(shift) = shift_opt {
-                            if rewrite_tcp_ack_and_sack_in_place(pkt, &parsed, |a| {
-                                shift.translate_inbound_ack(a)
-                            }) {
-                                addr.clear_checksum_flags();
-                                api.calc_checksums(pkt, addr);
+                    if let Some(parsed) = parse_packet(pkt) {
+                        if let TransportKind::Tcp {
+                            src_port,
+                            dst_port,
+                            ..
+                        } = parsed.transport
+                        {
+                            let flow_key = (parsed.src_ip, dst_port, src_port);
+                            if let Some(entry) = flow_guard.get(&flow_key) {
+                                let shift = entry.shift;
+                                if rewrite_tcp_ack_and_sack_in_place_opts(
+                                    pkt,
+                                    &parsed,
+                                    |a| shift.translate_inbound_ack(a),
+                                    recalc_sw_csum,
+                                ) {
+                                    addr.clear_checksum_flags();
+                                    api.calc_checksums(pkt, addr);
+                                }
                             }
                         }
+                    }
+                }
+            }
+
+            if last_prune_at.elapsed() >= Duration::from_secs(30) {
+                last_prune_at = Instant::now();
+                if let Ok(mut map) = tlsrec_flows.try_write() {
+                    let now = last_prune_at;
+                    let before = map.len();
+                    map.retain(|_, v| now.duration_since(v.updated_at) < TLSREC_FLOW_IDLE_TTL);
+                    if map.len() != before {
+                        tlsrec_active_count.store(map.len(), Ordering::Relaxed);
                     }
                 }
             }
@@ -4199,25 +4475,38 @@ fn dns_doh_loop(
                                 ) {
                                     intercepted = true;
                                     desynced.fetch_add(1, Ordering::Relaxed);
+                                    record_recent_domain_try(
+                                        &recent_domains,
+                                        &qname_scratch,
+                                        "DNS",
+                                        true,
+                                        "",
+                                        53,
+                                        "dns_h3",
+                                        "h3_strip",
+                                        time_cache.now_hms(),
+                                    );
                                 }
                             }
                         } else if rt.doh_enabled && rt.matcher.should_doh_domain(&qname_scratch) {
                             let breaker_open = doh_breaker.lock().ok().is_some_and(|b| b.is_open());
                             if !breaker_open {
-                                let has_instant_reply = build_telegram_smart_dns_reply_into(
+                                let is_tg_smart = build_telegram_smart_dns_reply_into(
                                     payload,
                                     &qname_scratch,
                                     qtype,
                                     &mut dns_reply_scratch,
-                                ) || doh_cache.lock().ok().is_some_and(|c| {
-                                    c.get_patched_into(
-                                        &qname_scratch,
-                                        qtype,
-                                        txid,
-                                        &mut dns_reply_scratch,
-                                    )
-                                });
-                                if has_instant_reply {
+                                );
+                                let is_cache_hit = !is_tg_smart
+                                    && doh_cache.lock().ok().is_some_and(|c| {
+                                        c.get_patched_into(
+                                            &qname_scratch,
+                                            qtype,
+                                            txid,
+                                            &mut dns_reply_scratch,
+                                        )
+                                    });
+                                if is_tg_smart || is_cache_hit {
                                     if build_udp_reply_packet_into(
                                         pkt,
                                         &parsed,
@@ -4237,6 +4526,32 @@ fn dns_doh_loop(
                                         ) {
                                             intercepted = true;
                                             desynced.fetch_add(1, Ordering::Relaxed);
+                                            if matches!(qtype, DNS_TYPE_A | DNS_TYPE_AAAA) {
+                                                let (ips, _) =
+                                                    extract_dns_ips_and_min_ttl(&dns_reply_scratch);
+                                                let first_ip = ips
+                                                    .first()
+                                                    .map(|ip| ip.to_string())
+                                                    .unwrap_or_default();
+                                                let detail = if is_tg_smart {
+                                                    "tg_smart"
+                                                } else if qtype == DNS_TYPE_AAAA {
+                                                    "aaaa_cache"
+                                                } else {
+                                                    "cache"
+                                                };
+                                                record_recent_domain_try(
+                                                    &recent_domains,
+                                                    &qname_scratch,
+                                                    "DNS",
+                                                    true,
+                                                    &first_ip,
+                                                    53,
+                                                    "doh",
+                                                    detail,
+                                                    time_cache.now_hms(),
+                                                );
+                                            }
                                         }
                                     }
                                 } else {
@@ -4435,6 +4750,8 @@ fn inbound_sniff_loop(
                                 if let Ok(rt_guard) = runtime.read() {
                                     if let Some(rt_arc) = rt_guard.as_ref() {
                                         if rt_arc.auto_hostlist_enabled
+                                            && rt_arc.matcher.filter_mode()
+                                                == FilterMode::IncludeLists
                                             && rt_arc.matcher.add_auto_domain(&domain)
                                         {
                                             auto_fail_history.remove(&domain);
@@ -4539,10 +4856,12 @@ fn update_recent_domain_deque(
     detail: &str,
     time_hms: &str,
 ) {
-    if let Some(pos) = guard
-        .iter()
-        .position(|e| e.domain == domain && e.protocol == protocol && e.dst_port == dst_port)
-    {
+    if let Some(pos) = guard.iter().position(|e| {
+        e.domain == domain
+            && e.protocol == protocol
+            && e.dst_port == dst_port
+            && e.action == action
+    }) {
         if let Some(mut existing) = guard.remove(pos) {
             existing.hits = existing.hits.saturating_add(1);
             existing.desynced = desynced;
@@ -4614,6 +4933,9 @@ fn rewrite_tg_web_nat_packet(
             let now = Instant::now();
             if nat_map.len() > 256 {
                 nat_map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
+                if nat_map.len() > 256 {
+                    nat_map.clear();
+                }
             }
             nat_map.insert((src_port, dst_port), (orig_dst, now));
             pkt[16..20].copy_from_slice(&TG_WEB_EDGE_IP);
@@ -4891,6 +5213,11 @@ mod tests {
         // Port 443 must capture ALL outbound TCP/443 packets (including 0x17/0x14 AppData)
         // so post-handshake window scaling compensation never misses HTTP/2 requests.
         assert!(f_on.contains("and tcp and (tcp.DstPort == 443 or (tcp.PayloadLength > 0"));
+
+        // Standard filter must exclude TLS AppData (0x17) in kernel while keeping
+        // ChangeCipherSpec (0x14) eligible for TLS 1.3 HelloRetryRequest ClientHello #2.
+        assert!(f_off.contains("tcp.Payload[0] != 0x17"));
+        assert!(!f_off.contains("tcp.Payload[0] != 0x14"));
     }
 
     #[test]
@@ -4899,5 +5226,187 @@ mod tests {
         assert!(is_early_or_dpi_rst(t0, t0 + Duration::from_secs(1), 56, Some(56)));
         assert!(!is_early_or_dpi_rst(t0, t0 + Duration::from_secs(30), 56, Some(56)));
         assert!(is_early_or_dpi_rst(t0, t0 + Duration::from_secs(30), 60, Some(54)));
+    }
+
+    #[test]
+    fn filter_signature_tracks_telegram_nat_toggle() {
+        let mut cfg = AppConfig {
+            filter_mode: FilterMode::IncludeLists,
+            ..Default::default()
+        };
+        for g in &mut cfg.site_groups {
+            if g.id == "grp-telegram" {
+                g.enabled = true;
+            }
+        }
+        let sig_on = compute_filter_signature(&cfg, QuicMode::DropFallbackTcp, false, false, false);
+
+        for g in &mut cfg.site_groups {
+            if g.id == "grp-telegram" {
+                g.enabled = false;
+            }
+        }
+        let sig_off =
+            compute_filter_signature(&cfg, QuicMode::DropFallbackTcp, false, false, false);
+        assert_ne!(sig_on, sig_off);
+    }
+
+    #[test]
+    fn route_overrides_support_spotify_extended_youtube_and_discord_precedence() {
+        let cfg = AppConfig::default();
+        let mut base = cfg
+            .strategies
+            .iter()
+            .find(|s| s.id == "ow-fakedsplit-ts")
+            .unwrap()
+            .clone();
+        base.route_overrides = vec![
+            crate::config::ServiceRouteOverride {
+                service_key: "youtube".to_string(),
+                strategy_id: "ow-disorder2".to_string(),
+                strategy_name: "Disorder2".to_string(),
+            },
+            crate::config::ServiceRouteOverride {
+                service_key: "discord".to_string(),
+                strategy_id: "ow-multisplit".to_string(),
+                strategy_name: "MultiSplit".to_string(),
+            },
+            crate::config::ServiceRouteOverride {
+                service_key: "spotify".to_string(),
+                strategy_id: "ow-tlsrec".to_string(),
+                strategy_name: "TlsRec".to_string(),
+            },
+        ];
+
+        let rt = ActiveRuntime::build(&cfg, base);
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(35, 186, 224, 25));
+
+        // Spotify override matches core Spotify & CDN domains and enables uses_tlsrec()
+        assert!(rt.uses_tlsrec());
+        assert_eq!(rt.select_for_domain("open.spotify.com", pub_ip).strategy.id, "ow-tlsrec");
+        assert_eq!(rt.select_for_domain("audio-fa.scdn.co", pub_ip).strategy.id, "ow-tlsrec");
+        assert_eq!(
+            rt.select_for_domain("audio-ak-spotify-com.akamaized.net", pub_ip)
+                .strategy
+                .id,
+            "ow-tlsrec"
+        );
+        assert!(format_route_summary(&rt).contains("Spotify:"));
+
+        // Extended YouTube suffixes route to youtube_strat
+        for yt_dom in ["youtubekids.com", "withyoutube.com", "yt.be", "rr1---sn.googlevideo.com"] {
+            assert_eq!(
+                rt.select_for_domain(yt_dom, pub_ip).strategy.id,
+                "ow-disorder2",
+                "{yt_dom} must match youtube override"
+            );
+        }
+
+        // Discord attachments on storage.googleapis.com must NOT be hijacked by YouTube's googleapis.com
+        assert_eq!(
+            rt.select_for_domain(
+                "discord-attachments-uploads-prd.storage.googleapis.com",
+                pub_ip
+            )
+            .strategy
+            .id,
+            "ow-multisplit"
+        );
+
+        // Unmatched domain stays on default strategy
+        assert_eq!(
+            rt.select_for_domain("example.org", pub_ip).strategy.id,
+            "ow-fakedsplit-ts"
+        );
+    }
+
+    #[test]
+    fn custom_game_filter_ports_preserve_photon_and_roblox_udp_clauses() {
+        let mut cfg = AppConfig {
+            game_filter_enabled: true,
+            game_filter_ports: "27015-27050".to_string(),
+            ..Default::default()
+        };
+        for g in &mut cfg.site_groups {
+            if g.id == "grp-games" {
+                g.enabled = true;
+                for sub in &mut g.subgroups {
+                    if sub.id == "sub-roblox" || sub.id == "sub-photon" {
+                        sub.enabled = true;
+                    }
+                }
+            }
+        }
+        let plan = DynamicFilterPlan::from_config(&cfg, QuicMode::DropFallbackTcp);
+        assert!(plan.need_photon_ports);
+        assert!(plan.need_roblox_ports);
+        let tcp_f = build_tcp_outbound_filter(&plan, true);
+        assert!(tcp_f.contains("tcp.DstPort >= 27015 and tcp.DstPort <= 27050"));
+        assert!(tcp_f.contains("tcp.DstPort >= 4530 and tcp.DstPort <= 4533"));
+        assert!(tcp_f.contains("tcp.DstPort >= 19090 and tcp.DstPort <= 19093"));
+        let tlsrec_f = build_tcp_outbound_filter_tlsrec(&plan);
+        assert!(tlsrec_f.contains("tcp.DstPort >= 4530 and tcp.DstPort <= 4533"));
+        assert!(tlsrec_f.contains("tcp.DstPort >= 19090 and tcp.DstPort <= 19093"));
+        let udp_f = build_udp_outbound_filter(&plan, true).expect("udp filter");
+        assert!(udp_f.contains("udp.DstPort >= 27015 and udp.DstPort <= 27050"));
+        assert!(udp_f.contains("udp.DstPort >= 5055 and udp.DstPort <= 5058"));
+        assert!(udp_f.contains("udp.DstPort >= 27000 and udp.DstPort <= 27003"));
+        assert!(udp_f.contains("128.116.0.0"));
+
+        // When game_filter_ports already covers 1024-65535, do not duplicate Photon/Roblox clauses
+        cfg.game_filter_ports = "1024-65535".to_string();
+        let plan_wide = DynamicFilterPlan::from_config(&cfg, QuicMode::DropFallbackTcp);
+        let tcp_wide = build_tcp_outbound_filter(&plan_wide, true);
+        assert!(!tcp_wide.contains("tcp.DstPort >= 4530"));
+        let udp_wide = build_udp_outbound_filter(&plan_wide, true).expect("udp wide");
+        assert!(!udp_wide.contains("128.116.0.0"));
+        assert!(!udp_wide.contains("udp.DstPort >= 5055"));
+    }
+
+    #[test]
+    fn dns_handle_needed_for_h3_stripping_and_recent_domain_dedup_keeps_distinct_actions() {
+        let mut cfg = AppConfig {
+            doh_enabled: false,
+            adblock_enabled: false,
+            youtube_ws_enabled: false,
+            quic_mode: QuicMode::DropFallbackTcp,
+            ..Default::default()
+        };
+        assert!(config_needs_dns_handle(&cfg, QuicMode::DropFallbackTcp));
+        assert!(!config_needs_dns_handle(&cfg, QuicMode::Desync));
+
+        cfg.youtube_ws_enabled = true;
+        assert!(config_needs_dns_handle(&cfg, QuicMode::Desync));
+
+        let mut deque = VecDeque::new();
+        update_recent_domain_deque(
+            &mut deque,
+            "youtube.com",
+            "TLS",
+            true,
+            "142.250.74.46",
+            443,
+            "bypass",
+            "list",
+            "12:00:00",
+        );
+        update_recent_domain_deque(
+            &mut deque,
+            "youtube.com",
+            "TLS",
+            false,
+            "142.250.74.46",
+            443,
+            "direct",
+            "pass",
+            "12:00:01",
+        );
+        assert_eq!(
+            deque.len(),
+            2,
+            "distinct actions for the same domain must not overwrite each other"
+        );
+        assert_eq!(deque[0].action, "direct");
+        assert_eq!(deque[1].action, "bypass");
     }
 }

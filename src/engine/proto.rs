@@ -25,36 +25,56 @@ pub struct HttpRequestInfo {
 
 #[inline]
 pub fn is_ech_outer_sni(sni: &str) -> bool {
-    let lower = sni.trim().to_ascii_lowercase();
-    lower == "cloudflare-ech.com"
-        || lower.ends_with(".cloudflare-ech.com")
-        || lower == "encryptedsni.com"
-        || lower.ends_with(".encryptedsni.com")
-        || lower == "public.tls-ech.dev"
+    let b = sni.trim().as_bytes();
+    let ends_ci = |suf: &[u8]| b.len() >= suf.len() && b[b.len() - suf.len()..].eq_ignore_ascii_case(suf);
+    b.eq_ignore_ascii_case(b"cloudflare-ech.com")
+        || ends_ci(b".cloudflare-ech.com")
+        || b.eq_ignore_ascii_case(b"encryptedsni.com")
+        || ends_ci(b".encryptedsni.com")
+        || b.eq_ignore_ascii_case(b"public.tls-ech.dev")
+}
+
+/// Returns the byte offset where a TLS `ClientHello` record (`0x16 0x03 ... 0x01`) starts.
+/// Usually `0`, or `6` when TLS 1.3 middlebox compatibility mode coalesces a 6-byte
+/// `ChangeCipherSpec` record (`14 03 xx 00 01 01`) ahead of a `HelloRetryRequest` second `ClientHello`.
+#[inline]
+pub fn tls_client_hello_record_offset(payload: &[u8]) -> Option<usize> {
+    if payload.len() >= 43 && payload[0] == 0x16 && payload[1] == 0x03 && payload[5] == 0x01 {
+        return Some(0);
+    }
+    if payload.len() >= 49
+        && payload[0] == 0x14
+        && payload[1] == 0x03
+        && payload[3] == 0x00
+        && payload[4] == 0x01
+        && payload[5] == 0x01
+        && payload[6] == 0x16
+        && payload[7] == 0x03
+        && payload[11] == 0x01
+    {
+        return Some(6);
+    }
+    None
 }
 
 #[inline]
 pub fn is_tls_client_hello_start(payload: &[u8]) -> bool {
-    payload.len() >= 43 && payload[0] == 0x16 && payload[1] == 0x03 && payload[5] == 0x01
+    tls_client_hello_record_offset(payload).is_some()
 }
 
 #[inline]
 pub fn tls_client_hello_expected_len(payload: &[u8]) -> Option<usize> {
-    if !is_tls_client_hello_start(payload) {
-        return None;
-    }
-    let rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-    Some(5 + rec_len)
+    let ch_off = tls_client_hello_record_offset(payload)?;
+    let rec_len = u16::from_be_bytes([payload[ch_off + 3], payload[ch_off + 4]]) as usize;
+    Some(ch_off + 5 + rec_len)
 }
 
 pub fn parse_tls_client_hello(payload: &[u8]) -> Option<TlsClientHelloInfo> {
-    if is_tls_client_hello_start(payload) {
-        if let Some(info) = parse_tls_client_hello_structured_at(payload, 5) {
-            return Some(info);
-        }
-        return scan_sni_extension_bytes(payload);
+    let ch_off = tls_client_hello_record_offset(payload)?;
+    if let Some(info) = parse_tls_client_hello_structured_at(payload, ch_off + 5) {
+        return Some(info);
     }
-    None
+    scan_sni_extension_bytes(payload)
 }
 
 pub fn parse_tls_handshake_sni(handshake: &[u8]) -> Option<String> {
@@ -96,7 +116,9 @@ fn parse_tls_client_hello_structured_at(
 
     let ext_total_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
     pos += 2;
-    let ext_end = (pos + ext_total_len).min(payload.len());
+    let ext_expected_end = pos.saturating_add(ext_total_len);
+    let extensions_complete = ext_expected_end <= payload.len();
+    let ext_end = ext_expected_end.min(payload.len());
 
     let mut found_sni: Option<TlsClientHelloInfo> = None;
     let mut ech_ext_offset: Option<usize> = None;
@@ -155,18 +177,24 @@ fn parse_tls_client_hello_structured_at(
         return Some(info);
     }
 
-    if let Some(ech_off) = ech_ext_offset {
-        let sni_pos = (ech_off + 4).min(payload.len().saturating_sub(1));
-        return Some(TlsClientHelloInfo {
-            sni: "cloudflare-ech.com".to_string(),
-            sni_offset: sni_pos,
-            sni_ext_offset: ech_off,
-            sld_offset: sni_pos,
-            midsld_offset: (sni_pos + 4).min(payload.len().saturating_sub(1)),
-            endhost_offset: (sni_pos + 8).min(payload.len()),
-            has_ech: true,
-            ech_ext_offset: Some(ech_off),
-        });
+    // Only synthesize an ECH fallback SNI when the full extensions block is present.
+    // On a truncated first segment of a Post-Quantum ClientHello, Chromium's GREASE ECH
+    // (0xFE0D) often precedes a large key_share while the real SNI (0x0000) sits in segment 2;
+    // returning None here lets outbound_tcp_loop reassemble segment 1 + segment 2 first.
+    if extensions_complete {
+        if let Some(ech_off) = ech_ext_offset {
+            let sni_pos = (ech_off + 4).min(payload.len().saturating_sub(1));
+            return Some(TlsClientHelloInfo {
+                sni: "cloudflare-ech.com".to_string(),
+                sni_offset: sni_pos,
+                sni_ext_offset: ech_off,
+                sld_offset: sni_pos,
+                midsld_offset: (sni_pos + 4).min(payload.len().saturating_sub(1)),
+                endhost_offset: (sni_pos + 8).min(payload.len()),
+                has_ech: true,
+                ech_ext_offset: Some(ech_off),
+            });
+        }
     }
 
     None
@@ -343,12 +371,11 @@ pub fn is_discord_or_stun_udp(payload: &[u8]) -> bool {
 
 fn compute_host_offsets(domain: &str, base_offset: usize) -> (usize, usize, usize) {
     let endhost = base_offset + domain.len();
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() >= 2 {
-        let sld_index = labels.len() - 2;
-        let prefix_len: usize = labels[..sld_index].iter().map(|s| s.len() + 1).sum();
-        let sld_len = labels[sld_index].len();
-        let sld = base_offset + prefix_len;
+    if let Some(last_dot) = domain.rfind('.') {
+        let prefix = &domain[..last_dot];
+        let sld_rel = prefix.rfind('.').map(|i| i + 1).unwrap_or(0);
+        let sld_len = last_dot - sld_rel;
+        let sld = base_offset + sld_rel;
         let midsld = sld + (sld_len / 2).max(1);
         (sld, midsld, endhost)
     } else {
@@ -372,14 +399,14 @@ pub fn fill_fake_tls_with_dupsid(
             *b ^= (state >> 24) as u8;
         }
     }
-    if out.len() >= 76
-        && out[43] == 32
-        && real_payload.len() >= 76
-        && real_payload[0] == 0x16
-        && real_payload[5] == 0x01
-        && real_payload[43] == 32
-    {
-        out[44..76].copy_from_slice(&real_payload[44..76]);
+    if let Some(ch_off) = tls_client_hello_record_offset(real_payload) {
+        if out.len() >= 76
+            && out[43] == 32
+            && real_payload.len() >= ch_off + 76
+            && real_payload[ch_off + 43] == 32
+        {
+            out[44..76].copy_from_slice(&real_payload[ch_off + 44..ch_off + 76]);
+        }
     }
 }
 
@@ -394,9 +421,10 @@ pub fn fill_cloned_tls_client_hello(
     if new_sni.is_empty() || !new_sni.is_ascii() || new_sni.len() > 250 {
         return false;
     }
-    if !is_tls_client_hello_start(orig_payload) {
+    let Some(ch_off) = tls_client_hello_record_offset(orig_payload) else {
         return false;
-    }
+    };
+    let orig_payload = &orig_payload[ch_off..];
     let rec_len = u16::from_be_bytes([orig_payload[3], orig_payload[4]]) as usize;
     if 5 + rec_len != orig_payload.len() || rec_len < 42 {
         return false;
@@ -761,6 +789,100 @@ mod tests {
     }
 
     #[test]
+    fn truncated_pq_client_hello_with_grease_ech_before_sni_waits_for_reassembly() {
+        // Build a synthetic 2-segment Chromium-like Post-Quantum ClientHello where
+        // GREASE ECH (0xFE0D) + a 1200B key_share (0x0033) appear BEFORE SNI (0x0000).
+        let sni = b"rr2---sn-example.googlevideo.com";
+        let mut exts = Vec::with_capacity(1500);
+
+        // 1) GREASE ECH extension (0xFE0D) early in segment 1
+        exts.extend_from_slice(&0xFE0Du16.to_be_bytes());
+        exts.extend_from_slice(&160u16.to_be_bytes());
+        exts.push(0x00);
+        exts.resize(exts.len() + 159, 0xAB);
+
+        // 2) Large PQ ML-KEM key_share (0x0033) pushing SNI past TCP segment 1 (~1440B)
+        exts.extend_from_slice(&0x0033u16.to_be_bytes());
+        exts.extend_from_slice(&1216u16.to_be_bytes());
+        exts.resize(exts.len() + 1216, 0xCD);
+
+        // 3) Real SNI extension (0x0000) in segment 2
+        let list_len = (3 + sni.len()) as u16;
+        let ext_len = 2 + list_len;
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&ext_len.to_be_bytes());
+        exts.extend_from_slice(&list_len.to_be_bytes());
+        exts.push(0x00);
+        exts.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        exts.extend_from_slice(sni);
+
+        let mut body = Vec::with_capacity(128 + exts.len());
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(32);
+        body.extend_from_slice(&[0x22; 32]); // session_id
+        let ciphers: &[u8] = &[0x13, 0x01, 0x13, 0x02];
+        body.extend_from_slice(&(ciphers.len() as u16).to_be_bytes());
+        body.extend_from_slice(ciphers);
+        body.extend_from_slice(&[0x01, 0x00]); // compression
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let body_len = body.len();
+        let mut ch = Vec::with_capacity(9 + body_len);
+        ch.extend_from_slice(&[0x16, 0x03, 0x01]);
+        ch.extend_from_slice(&((4 + body_len) as u16).to_be_bytes());
+        ch.push(0x01);
+        ch.push(((body_len >> 16) & 0xFF) as u8);
+        ch.push(((body_len >> 8) & 0xFF) as u8);
+        ch.push((body_len & 0xFF) as u8);
+        ch.extend_from_slice(&body);
+
+        // Segment 1 (truncated inside key_share, after 0xFE0D, before 0x0000 SNI):
+        // MUST return None instead of fabricating "cloudflare-ech.com"!
+        let seg1 = &ch[..1380];
+        assert!(
+            parse_tls_client_hello(seg1).is_none(),
+            "truncated PQ ClientHello with GREASE ECH must return None so pending_pq can reassemble"
+        );
+
+        // Full reassembled ClientHello MUST return the real googlevideo.com SNI + has_ech=true.
+        let full = parse_tls_client_hello(&ch).expect("reassembled PQ ClientHello must parse");
+        assert_eq!(full.sni, "rr2---sn-example.googlevideo.com");
+        assert!(full.has_ech);
+        assert!(full.ech_ext_offset.is_some());
+
+        // A genuinely COMPLETE ClientHello with 0xFE0D and NO SNI extension still falls back to ECH.
+        let mut sni_less_exts = Vec::new();
+        sni_less_exts.extend_from_slice(&0xFE0Du16.to_be_bytes());
+        sni_less_exts.extend_from_slice(&24u16.to_be_bytes());
+        sni_less_exts.push(0x00);
+        sni_less_exts.resize(sni_less_exts.len() + 23, 0xEF);
+        let mut sl_body = Vec::new();
+        sl_body.extend_from_slice(&[0x03, 0x03]);
+        sl_body.extend_from_slice(&[0x33; 32]);
+        sl_body.push(0);
+        sl_body.extend_from_slice(&(ciphers.len() as u16).to_be_bytes());
+        sl_body.extend_from_slice(ciphers);
+        sl_body.extend_from_slice(&[0x01, 0x00]);
+        sl_body.extend_from_slice(&(sni_less_exts.len() as u16).to_be_bytes());
+        sl_body.extend_from_slice(&sni_less_exts);
+        let sl_len = sl_body.len();
+        let mut sl_ch = Vec::with_capacity(9 + sl_len);
+        sl_ch.extend_from_slice(&[0x16, 0x03, 0x01]);
+        sl_ch.extend_from_slice(&((4 + sl_len) as u16).to_be_bytes());
+        sl_ch.push(0x01);
+        sl_ch.push(((sl_len >> 16) & 0xFF) as u8);
+        sl_ch.push(((sl_len >> 8) & 0xFF) as u8);
+        sl_ch.push((sl_len & 0xFF) as u8);
+        sl_ch.extend_from_slice(&sl_body);
+
+        let sl_parsed = parse_tls_client_hello(&sl_ch).expect("complete SNI-less ECH must parse");
+        assert_eq!(sl_parsed.sni, "cloudflare-ech.com");
+        assert!(sl_parsed.has_ech);
+    }
+
+    #[test]
     fn detects_websocket_and_h2c_http_upgrade_requests() {
         let ws_req = b"GET /?v=10&encoding=json HTTP/1.1\r\nHost: gateway.discord.gg:8443\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
         let info = parse_http_request(ws_req).expect("should parse WS upgrade");
@@ -776,5 +898,43 @@ mod tests {
 
         let utf8_req = "GET /🚀 HTTP/1.1\r\nX-aaф: 1\r\nHost: example.com\r\n\r\n".as_bytes();
         assert_eq!(parse_http_request(utf8_req).unwrap().host, "example.com");
+    }
+
+    #[test]
+    fn parses_tls13_hrr_ccs_prefixed_client_hello_and_rejects_plain_ccs() {
+        let ch = build_fake_tls_client_hello("rr3---sn-example.googlevideo.com");
+        let base_info = parse_tls_client_hello(&ch).expect("base CH must parse");
+
+        // RFC 8446 middlebox compat: 6-byte ChangeCipherSpec + ClientHello #2
+        let mut hrr_pkt = Vec::with_capacity(6 + ch.len());
+        hrr_pkt.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        hrr_pkt.extend_from_slice(&ch);
+
+        assert_eq!(tls_client_hello_record_offset(&hrr_pkt), Some(6));
+        assert!(is_tls_client_hello_start(&hrr_pkt));
+        assert_eq!(tls_client_hello_expected_len(&hrr_pkt), Some(hrr_pkt.len()));
+
+        let info = parse_tls_client_hello(&hrr_pkt).expect("CCS-prefixed CH must parse");
+        assert_eq!(info.sni, "rr3---sn-example.googlevideo.com");
+        assert_eq!(info.sni_offset, base_info.sni_offset + 6);
+        assert_eq!(info.midsld_offset, base_info.midsld_offset + 6);
+        assert_eq!(info.endhost_offset, base_info.endhost_offset + 6);
+
+        // dupsid copies the 32-byte session ID from offset 6+44..6+76
+        let base_fake = build_fake_tls_client_hello("www.google.com");
+        let mut fake_out = Vec::new();
+        fill_fake_tls_with_dupsid(&base_fake, &hrr_pkt, 0x1234, &mut fake_out);
+        assert_eq!(&fake_out[44..76], &ch[44..76]);
+
+        // clone works cleanly on CCS-prefixed CH
+        let mut cloned = Vec::new();
+        assert!(fill_cloned_tls_client_hello(&hrr_pkt, "yastatic.net", 0x5678, true, &mut cloned));
+        assert_eq!(parse_tls_client_hello(&cloned).unwrap().sni, "yastatic.net");
+
+        // Standalone 6-byte CCS and CCS + TLS 1.3 Finished (0x17) must NOT match
+        assert!(!is_tls_client_hello_start(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]));
+        let mut ccs_finished = vec![0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 0x35];
+        ccs_finished.resize(64, 0xAA);
+        assert!(!is_tls_client_hello_start(&ccs_finished));
     }
 }

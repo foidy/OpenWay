@@ -1,7 +1,11 @@
-use std::net::{IpAddr, Ipv4Addr};
+#[cfg(not(windows))]
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
-use sysinfo::{Networks, System};
+#[cfg(not(windows))]
+use sysinfo::Networks;
+use sysinfo::System;
 
 use crate::driver::{check_driver_status, DriverStatus};
 #[cfg(windows)]
@@ -940,32 +944,67 @@ fn collect_running_processes_for_vpn(
 }
 
 fn collect_active_vpn_adapters() -> Vec<(String, &'static str)> {
-    let mut adapter_matches = inspect_windows_up_vpn_adapters();
-
-    let networks = Networks::new_with_refreshed_list();
-    for (iface_name, data) in &networks {
-        let ipv4s: Vec<Ipv4Addr> = data
-            .ip_networks()
-            .iter()
-            .filter_map(|net| match net.addr {
-                IpAddr::V4(v4) => Some(v4),
-                IpAddr::V6(_) => None,
-            })
-            .collect();
-        if ipv4s.is_empty() {
-            continue;
-        }
-        if let Some(label) = classify_vpn_adapter(iface_name, "", false, &ipv4s) {
-            if !adapter_matches
+    #[cfg(windows)]
+    {
+        inspect_windows_up_vpn_adapters()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut adapter_matches = inspect_windows_up_vpn_adapters();
+        let networks = Networks::new_with_refreshed_list();
+        for (iface_name, data) in &networks {
+            let ipv4s: Vec<Ipv4Addr> = data
+                .ip_networks()
                 .iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case(iface_name))
-            {
-                adapter_matches.push((iface_name.clone(), label));
+                .filter_map(|net| match net.addr {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                })
+                .collect();
+            if ipv4s.is_empty() {
+                continue;
+            }
+            if let Some(label) = classify_vpn_adapter(iface_name, "", false, &ipv4s) {
+                if !adapter_matches
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(iface_name))
+                {
+                    adapter_matches.push((iface_name.clone(), label));
+                }
+            }
+        }
+        adapter_matches
+    }
+}
+
+/// Refreshes process names cheaply first and queries `.exe()` paths only for the
+/// handful of matching VPN daemon processes (and their parents), avoiding
+/// `OpenProcess`/`QueryFullProcessImageNameW` on hundreds of unrelated processes.
+fn refresh_system_processes_for_vpn() -> System {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        sysinfo::ProcessRefreshKind::new(),
+    );
+    let mut pids_needing_exe: Vec<sysinfo::Pid> = Vec::new();
+    for (&pid, proc) in sys.processes() {
+        let name = proc.name().to_string_lossy().to_ascii_lowercase();
+        if VPN_DAEMON_SPECS.iter().any(|s| s.exe == name) {
+            pids_needing_exe.push(pid);
+            if let Some(ppid) = proc.parent() {
+                pids_needing_exe.push(ppid);
             }
         }
     }
-
-    adapter_matches
+    if !pids_needing_exe.is_empty() {
+        pids_needing_exe.sort_unstable();
+        pids_needing_exe.dedup();
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&pids_needing_exe),
+            sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+        );
+    }
+    sys
 }
 
 #[cfg(windows)]
@@ -1129,11 +1168,17 @@ fn build_vpn_status(
             if !proxy_client_labels.contains(&c.label) {
                 proxy_client_labels.push(c.label);
             }
-            push_unique(&mut detected_vpn_exes, c.exe.clone());
-            if !stop_plan.client_exes.iter().any(|(e, _)| e == &c.exe) {
-                stop_plan
-                    .client_exes
-                    .push((c.exe.clone(), c.label.to_string()));
+            // When only a Windows system proxy is active (no active TUN adapter),
+            // report running VPN clients in UI details for visibility, but do NOT
+            // add unrelated/possibly-idle GUI clients to stop_plan.client_exes;
+            // resetting the system proxy itself resolves proxy-only conflicts safely.
+            if has_active_tun {
+                push_unique(&mut detected_vpn_exes, c.exe.clone());
+                if !stop_plan.client_exes.iter().any(|(e, _)| e == &c.exe) {
+                    stop_plan
+                        .client_exes
+                        .push((c.exe.clone(), c.label.to_string()));
+                }
             }
         }
 
@@ -1252,11 +1297,7 @@ fn collect_running_vpn_services() -> Vec<(String, String, &'static [&'static str
 }
 
 pub fn detect_active_vpn() -> VpnStatus {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::All,
-        sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
-    );
+    let sys = refresh_system_processes_for_vpn();
     detect_active_vpn_with_system(&sys)
 }
 
@@ -1297,11 +1338,7 @@ pub fn stop_conflicting_vpn_tools(user_proxy_active: bool) -> Result<Vec<String>
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::All,
-        sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
-    );
+    let sys = refresh_system_processes_for_vpn();
     let (detected_dpi_tools, detected_dpi_exes, running_daemons, running_clients) =
         collect_running_processes_for_vpn(&sys);
     let adapter_matches = collect_active_vpn_adapters();
@@ -1400,22 +1437,62 @@ fn is_warp_label(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     lower.contains("cloudflare warp")
         || lower.contains("cloudflarewarp")
-        || lower == "warp-svc.exe"
-        || lower == "cloudflare warp.exe"
+        || lower.contains("warp-svc.exe")
+        || lower.contains("cloudflare warp.exe")
 }
 
 pub fn strip_managed_warp_from_vpn_status(vpn: &mut VpnStatus) {
+    let had_non_warp_vpn_service =
+        vpn.can_stop_conflict && (!vpn.detected_adapters.is_empty() || !vpn.detected_vpns.is_empty());
+    let prev_adapters_len = vpn.detected_adapters.len();
+    let prev_exes_len = vpn.detected_vpn_exes.len();
+    let had_details = !vpn.conflict_details.is_empty();
+
     vpn.detected_vpns.retain(|v| !is_warp_label(v));
     vpn.detected_adapters.retain(|a| !is_warp_label(a));
     vpn.detected_vpn_exes.retain(|e| !is_warp_label(e));
     vpn.conflict_details.retain(|d| !is_warp_label(d));
+
+    if had_details && vpn.detected_adapters.len() < prev_adapters_len && !vpn.detected_adapters.is_empty() {
+        let adapter_preview = vpn
+            .detected_adapters
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        vpn.conflict_details.push(format!(
+            "{} {adapter_preview}",
+            loc("адаптер", "adapter")
+        ));
+    }
+    if had_details && vpn.detected_vpn_exes.len() < prev_exes_len && !vpn.detected_vpn_exes.is_empty() {
+        let exes_preview = vpn
+            .detected_vpn_exes
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let proc_word = if vpn.detected_vpn_exes.len() == 1 {
+            loc("процесс", "process")
+        } else {
+            loc("процессы", "processes")
+        };
+        vpn.conflict_details
+            .push(format!("{proc_word} {exes_preview}"));
+    }
+
+    vpn.has_dpi_conflict = !vpn.detected_dpi_tools.is_empty();
     vpn.active = !vpn.detected_vpns.is_empty()
         || !vpn.detected_adapters.is_empty()
-        || !vpn.detected_dpi_tools.is_empty()
+        || vpn.has_dpi_conflict
         || vpn.system_proxy.is_some();
-    vpn.can_stop_conflict = !vpn.detected_dpi_exes.is_empty()
+    vpn.can_stop_conflict = vpn.has_dpi_conflict
+        || !vpn.detected_dpi_exes.is_empty()
         || !vpn.detected_vpn_exes.is_empty()
-        || vpn.system_proxy.is_some();
+        || vpn.system_proxy.is_some()
+        || (had_non_warp_vpn_service && !vpn.detected_adapters.is_empty());
 }
 
 pub fn run_diagnostics(
@@ -1430,11 +1507,7 @@ pub fn run_diagnostics(
     driver.elevated = elevated;
     let windivert_service_active = is_windivert_service_running();
 
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::All,
-        sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
-    );
+    let sys = refresh_system_processes_for_vpn();
     let mut conflicts = detect_conflicting_processes_with_system(&sys);
     let mut vpn = detect_active_vpn_with_system(&sys);
     if ignore_managed_warp {
@@ -1608,7 +1681,7 @@ pub fn run_diagnostics(
     let windivert_health = if engine_running {
         WinDivertHealth::Healthy
     } else {
-        inspect_windivert_health(driver.installed)
+        inspect_windivert_health_with_service(driver.installed, service_status.connected || service_status.running)
     };
     let stray_service = windivert_service_active && !engine_running && !conflicts.is_empty();
     let windivert_issue = stray_service || windivert_health != WinDivertHealth::Healthy;
@@ -1687,7 +1760,12 @@ pub fn run_diagnostics(
             || d.starts_with("8.8.")
             || d.starts_with("9.9.9.")
             || d.starts_with("94.140.")
+            || d.starts_with("2606:4700:4700::")
+            || d.starts_with("2001:4860:4860::")
+            || d.starts_with("2620:fe::")
+            || d.starts_with("2a10:50c0::")
     });
+    let openway_doh_active = openway_doh_enabled && engine_running;
     checks.push(DiagnosticCheck {
         id: "dns".into(),
         status: if doh_configured || uses_public_dns || openway_doh_enabled {
@@ -1709,22 +1787,34 @@ pub fn run_diagnostics(
                 format!("{dns_summary}. Защищённый DNS включён.")
             }
         } else if uses_public_dns {
-            if openway_doh_enabled {
+            if openway_doh_active {
                 if en {
                     format!("{dns_summary}. Built-in OpenWay DNS Protection is active.")
                 } else {
                     format!("{dns_summary}. Встроенная защита DNS OpenWay активна.")
+                }
+            } else if openway_doh_enabled {
+                if en {
+                    format!("{dns_summary}. OpenWay DNS Protection is enabled in settings and will activate when bypass starts.")
+                } else {
+                    format!("{dns_summary}. Защита DNS OpenWay включена в настройках – активируется после запуска обхода.")
                 }
             } else if en {
                 format!("{dns_summary}. For better reliability, enable DNS Protection in OpenWay or encrypted DNS in Windows.")
             } else {
                 format!("{dns_summary}. Для лучшей стабильности можно включить защищённый DNS в OpenWay или Windows.")
             }
+        } else if openway_doh_active {
+            if en {
+                format!("{dns_summary}. Built-in OpenWay DNS Protection is active – encrypted DNS is used for non-excluded international domains.")
+            } else {
+                format!("{dns_summary}. Встроенная защита DNS OpenWay активна – для неисключённых зарубежных доменов используется защищённый DNS.")
+            }
         } else if openway_doh_enabled {
             if en {
-                format!("{dns_summary}. Built-in OpenWay DNS Protection is active – encrypted DNS is used for bypass lists.")
+                format!("{dns_summary}. OpenWay DNS Protection is enabled in settings – activates when bypass starts.")
             } else {
-                format!("{dns_summary}. Встроенная защита DNS OpenWay активна – для сайтов из списков используется защищённый DNS.")
+                format!("{dns_summary}. Защита DNS OpenWay включена в настройках – активируется после запуска обхода.")
             }
         } else if en {
             format!("{dns_summary}. Enable \"DNS Protection\" in OpenWay settings or set 1.1.1.1 / 8.8.8.8 in Windows.")
@@ -1761,6 +1851,12 @@ pub fn run_diagnostics(
                     "В файле hosts найдены переопределения для: {list_text} (всего нестандартных записей: {}). Старые прокси-записи могут ломать загрузку видео и сайтов в обход OpenWay.",
                     hosts.custom_entries_count
                 )
+            }
+        } else if hosts.custom_entries_count == 0 {
+            if en {
+                "Failed to read the system hosts file (it may be locked by antivirus or permissions). Check access permissions.".to_string()
+            } else {
+                "Не удалось прочитать системный файл hosts (возможно, доступ ограничен антивирусом или правами доступа). Проверьте права доступа.".to_string()
             }
         } else if en {
             format!(
@@ -1840,11 +1936,18 @@ const WATCHED_HOSTS_SUFFIXES: &[&str] = &[
     "ttvnw.net",
     "live-video.net",
     "youtube.com",
+    "youtu.be",
     "googlevideo.com",
     "ytimg.com",
+    "ggpht.com",
     "discord.com",
     "discordapp.com",
     "telegram.org",
+    "spotify.com",
+    "scdn.co",
+    "roblox.com",
+    "rbxcdn.com",
+    "cloudflare.com",
     "chatgpt.com",
     "openai.com",
     "claude.ai",
@@ -1903,16 +2006,12 @@ fn parse_hosts_status(content: &str) -> HostsStatus {
 
         custom_entries_count += hosts.len();
 
-        let is_local_or_sinkhole =
-            ip == "0.0.0.0" || ip.starts_with("127.") || ip == "::1" || ip == "::";
-        if !is_local_or_sinkhole {
-            for dom in hosts {
-                let matches_watched = WATCHED_HOSTS_SUFFIXES
-                    .iter()
-                    .any(|sfx| dom == *sfx || dom.ends_with(&format!(".{sfx}")));
-                if matches_watched && !conflicting_domains.iter().any(|x| x == &dom) {
-                    conflicting_domains.push(dom);
-                }
+        for dom in hosts {
+            let matches_watched = WATCHED_HOSTS_SUFFIXES
+                .iter()
+                .any(|sfx| dom == *sfx || dom.ends_with(&format!(".{sfx}")));
+            if matches_watched && !conflicting_domains.iter().any(|x| x == &dom) {
+                conflicting_domains.push(dom);
             }
         }
     }
@@ -1948,8 +2047,15 @@ fn decode_hosts_bytes(bytes: &[u8]) -> String {
 pub fn inspect_hosts_file() -> HostsStatus {
     match std::fs::read(WINDOWS_HOSTS_PATH) {
         Ok(bytes) => parse_hosts_status(&decode_hosts_bytes(&bytes)),
-        Err(_) => HostsStatus {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsStatus {
             is_default: true,
+            custom_entries_count: 0,
+            managed_entries_count: 0,
+            conflicting_domains: Vec::new(),
+            path: WINDOWS_HOSTS_PATH.to_string(),
+        },
+        Err(_) => HostsStatus {
+            is_default: false,
             custom_entries_count: 0,
             managed_entries_count: 0,
             conflicting_domains: Vec::new(),
@@ -2178,22 +2284,41 @@ fn probe_windivert_minimal_open_error() -> Option<u32> {
 }
 
 #[cfg(windows)]
-pub fn inspect_windivert_health(driver_installed: bool) -> WinDivertHealth {
+fn inspect_windivert_health_with_service(
+    driver_installed: bool,
+    service_active: bool,
+) -> WinDivertHealth {
     let (pending_delete, start_disabled) = read_windivert_registry_flags();
     if !pending_delete && !start_disabled {
         return WinDivertHealth::Healthy;
     }
     let running = is_windivert_service_running();
-    let live_err = if driver_installed && is_process_elevated() {
-        probe_windivert_minimal_open_error()
+    if is_process_elevated() {
+        let live_err = if driver_installed {
+            probe_windivert_minimal_open_error()
+        } else {
+            None
+        };
+        classify_windivert_health(running, pending_delete, start_disabled, live_err)
+    } else if service_active {
+        // In unelevated Service mode, we cannot probe WinDivert directly from the GUI process.
+        // Do not emit a false PendingDeleteBlocked warning from a stale DeleteFlag=1 while the
+        // elevated service is healthy; still report an explicitly Disabled (Start=4) driver.
+        if start_disabled && !running {
+            WinDivertHealth::Disabled
+        } else {
+            WinDivertHealth::Healthy
+        }
     } else {
-        None
-    };
-    classify_windivert_health(running, pending_delete, start_disabled, live_err)
+        classify_windivert_health(running, pending_delete, start_disabled, None)
+    }
 }
 
 #[cfg(not(windows))]
-pub fn inspect_windivert_health(_driver_installed: bool) -> WinDivertHealth {
+fn inspect_windivert_health_with_service(
+    _driver_installed: bool,
+    _service_active: bool,
+) -> WinDivertHealth {
     WinDivertHealth::Healthy
 }
 
@@ -2450,13 +2575,14 @@ fn is_windows_doh_configured_registry() -> bool {
 
 #[cfg(windows)]
 fn inspect_windows_dns() -> (Vec<String>, bool) {
+    use std::net::Ipv6Addr;
     use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
         IP_ADAPTER_ADDRESSES_LH,
     };
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
 
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut buf_len: u32 = 32 * 1024;
@@ -2465,7 +2591,7 @@ fn inspect_windows_dns() -> (Vec<String>, bool) {
     for _ in 0..3 {
         let rc = unsafe {
             GetAdaptersAddresses(
-                AF_INET.0 as u32,
+                AF_UNSPEC.0 as u32,
                 flags,
                 None,
                 Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
@@ -2487,15 +2613,46 @@ fn inspect_windows_dns() -> (Vec<String>, bool) {
     while !ptr.is_null() {
         let adapter = unsafe { &*ptr };
         if adapter.OperStatus == IfOperStatusUp {
+            let friendly = unsafe { adapter.FriendlyName.to_string().unwrap_or_default() };
+            let desc = unsafe { adapter.Description.to_string().unwrap_or_default() };
+            let name_lower = friendly.trim().to_ascii_lowercase();
+            let desc_lower = desc.trim().to_ascii_lowercase();
+            if is_excluded_adapter(&name_lower, &desc_lower) {
+                ptr = adapter.Next;
+                continue;
+            }
             let mut dptr = adapter.FirstDnsServerAddress;
             while !dptr.is_null() {
                 let da = unsafe { &*dptr };
                 let sa = da.Address.lpSockaddr;
-                if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET {
-                    let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
-                    let ip = Ipv4Addr::from(u32::from_be(unsafe { sin.sin_addr.S_un.S_addr }));
-                    if !ip.is_loopback() && !ip.is_unspecified() {
-                        let ip_str = ip.to_string();
+                if !sa.is_null() {
+                    let family = unsafe { (*sa).sa_family };
+                    let ip_opt = if family == AF_INET {
+                        let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
+                        let ip = Ipv4Addr::from(u32::from_be(unsafe { sin.sin_addr.S_un.S_addr }));
+                        if !ip.is_loopback() && !ip.is_unspecified() {
+                            Some(ip.to_string())
+                        } else {
+                            None
+                        }
+                    } else if family == AF_INET6 {
+                        let sin6 = unsafe { &*(sa as *const SOCKADDR_IN6) };
+                        let octets = unsafe { sin6.sin6_addr.u.Byte };
+                        let ip = Ipv6Addr::from(octets);
+                        let is_site_local_fec0 = (ip.segments()[0] & 0xFFC0) == 0xFEC0;
+                        if !ip.is_loopback()
+                            && !ip.is_unspecified()
+                            && !is_site_local_fec0
+                            && !ip.is_unicast_link_local()
+                        {
+                            Some(ip.to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ip_str) = ip_opt {
                         if !dns_servers.contains(&ip_str) {
                             dns_servers.push(ip_str);
                             if dns_servers.len() >= 6 {
@@ -2617,6 +2774,10 @@ pub fn emergency_reset_network_driver() -> Result<String, String> {
 
     let still_running = is_windivert_service_running();
     if !still_running {
+        let _ = Command::new("sc")
+            .args(["config", "WinDivert", "start=", "demand"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
         let _ = Command::new("sc")
             .args(["delete", "WinDivert"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -2943,7 +3104,11 @@ mod tests {
             detected_vpns: vec!["Cloudflare WARP".into()],
             detected_adapters: vec!["CloudflareWARP (Cloudflare WARP)".into()],
             detected_vpn_exes: vec!["warp-svc.exe".into()],
-            conflict_details: vec!["VPN: Cloudflare WARP".into()],
+            conflict_details: vec![
+                "VPN: Cloudflare WARP".into(),
+                "процесс warp-svc.exe".into(),
+                "process warp-svc.exe".into(),
+            ],
             can_stop_conflict: true,
             ..Default::default()
         };
@@ -2952,6 +3117,7 @@ mod tests {
         assert!(vpn.detected_vpns.is_empty());
         assert!(vpn.detected_adapters.is_empty());
         assert!(vpn.detected_vpn_exes.is_empty());
+        assert!(vpn.conflict_details.is_empty());
         assert!(!vpn.can_stop_conflict);
 
         let mut mixed = VpnStatus {
@@ -2959,6 +3125,10 @@ mod tests {
             detected_vpns: vec!["Cloudflare WARP".into(), "Xray".into()],
             detected_adapters: vec!["CloudflareWARP".into(), "Wintun VPN".into()],
             detected_vpn_exes: vec!["warp-svc.exe".into(), "xray.exe".into()],
+            conflict_details: vec![
+                "адаптер CloudflareWARP, Wintun VPN".into(),
+                "процессы warp-svc.exe, xray.exe".into(),
+            ],
             can_stop_conflict: true,
             ..Default::default()
         };
@@ -2966,5 +3136,64 @@ mod tests {
         assert!(mixed.active);
         assert_eq!(mixed.detected_vpns, vec!["Xray".to_string()]);
         assert_eq!(mixed.detected_vpn_exes, vec!["xray.exe".to_string()]);
+        assert!(mixed.conflict_details.iter().all(|d| !d.contains("warp-svc.exe") && !d.contains("CloudflareWARP")));
+        assert!(mixed.conflict_details.iter().any(|d| d.contains("xray.exe")));
+        assert!(mixed.conflict_details.iter().any(|d| d.contains("Wintun VPN")));
+
+        // DPI Windows service without exe must remain stoppable after stripping WARP
+        let mut dpi_svc_only = VpnStatus {
+            active: true,
+            detected_vpns: vec!["Cloudflare WARP".into()],
+            detected_adapters: vec!["CloudflareWARP".into()],
+            detected_dpi_tools: vec!["GoodbyeDPI Service".into()],
+            has_dpi_conflict: true,
+            can_stop_conflict: true,
+            ..Default::default()
+        };
+        strip_managed_warp_from_vpn_status(&mut dpi_svc_only);
+        assert!(dpi_svc_only.active);
+        assert!(dpi_svc_only.has_dpi_conflict);
+        assert!(dpi_svc_only.can_stop_conflict);
+    }
+
+    #[test]
+    fn system_proxy_only_does_not_force_kill_unrelated_idle_vpn_clients() {
+        let clients = vec![RunningClient {
+            exe: "flclash.exe".into(),
+            label: "FlClash",
+            pat: "flclash",
+        }];
+        let (status, plan) = build_vpn_status(
+            Vec::new(),
+            Vec::new(),
+            &[],
+            &clients,
+            &[],
+            Some("127.0.0.1:8080".into()),
+            &[],
+        );
+        assert!(status.active);
+        assert!(status.can_stop_conflict);
+        assert!(
+            plan.client_exes.is_empty(),
+            "proxy-only conflict must not add idle GUI VPN clients to taskkill plan"
+        );
+    }
+
+    #[test]
+    fn hosts_status_flags_external_sinkholes_and_new_watched_services() {
+        let sample = "127.0.0.1 localhost\r\n\
+                      0.0.0.0 youtube.com\r\n\
+                      127.0.0.1 open.spotify.com\r\n\
+                      5.6.7.8 rbxcdn.com\r\n";
+        let status = parse_hosts_status(sample);
+        assert!(!status.is_default);
+        assert_eq!(status.custom_entries_count, 3);
+        assert!(status.conflicting_domains.iter().any(|d| d == "youtube.com"));
+        assert!(status
+            .conflicting_domains
+            .iter()
+            .any(|d| d == "open.spotify.com"));
+        assert!(status.conflicting_domains.iter().any(|d| d == "rbxcdn.com"));
     }
 }
